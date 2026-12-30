@@ -4,9 +4,10 @@ Keep code, documentation, comments and commits in English. Keep the executable
 in Blood. Use one package, explicit visibility and small functions. Shell is
 for bootstrap, builds, black-box CLI tests, and the differential conformance
 runner. M1 covers CLI dispatch, direct passthrough and separate-stream capture,
-`bypass`, and Git filters (`git status`, `git diff`, `git log`); non-Git
-commands (such as `ls`, `find`, `grep`, `rg`) remain on safe passthrough until
-M2.
+`bypass`, and Git filters (`git status`, `git diff`, `git log`). M2 adds
+pure Blood system and search filters (`ls`, `find`, `grep`, `rg`) while keeping
+stdin-reading searches, side-effect actions, machine-readable flags, and all
+other commands on safe zero-buffering passthrough.
 
 ## Twelve invariants
 

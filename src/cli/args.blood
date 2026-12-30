@@ -6,7 +6,7 @@ pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass] <command> 
 
 pub const BYPASS_USAGE: str = "btk: bypass requires a command\nusage: btk bypass <command> [args...]\n"
 
-pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported git output)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nM1 filtered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n\nAll other commands and machine-readable flags pass through directly.\n"
+pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
 
 /// Execution decision produced by CLI argument parsing.
 pub enum Dispatch {
@@ -22,7 +22,7 @@ pub enum Dispatch {
     },
 }
 
-priv struct GitMatch {
+priv struct FilterMatch {
     filter: btk.registry.FilterId,
     subcommand: str,
     subcommand_args: Vec<str>,
@@ -35,8 +35,19 @@ priv fn decode_arg(word: std.bytes.Bytes) -> Option<str> {
     .Some(s)
 }
 
-priv fn is_git_program(prog: str) -> bool {
-    prog == "git" || prog.ends_with("/git")
+priv fn is_program_name(prog: str, name: str) -> bool {
+    prog == name || prog.ends_with("/$name")
+}
+
+priv fn decode_tail_args(argv: [std.bytes.Bytes], from: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(argv.len - from)
+    for k in from..argv.len {
+        match decode_arg(argv[k]) {
+            .Some(s) => out.push(s),
+            .None => return .None,
+        }
+    }
+    .Some(out)
 }
 
 priv fn slice_tail(argv: [std.bytes.Bytes], from: u64) -> Vec<std.bytes.Bytes> {
@@ -51,7 +62,7 @@ priv fn slice_tail(argv: [std.bytes.Bytes], from: u64) -> Vec<std.bytes.Bytes> {
 
 /// Scans safe Git global flags (`-C <dir>`, `--no-pager`) before the subcommand.
 /// Any unrecognized global flag (e.g. `-c`, `-p`, `--paginate`, `--git-dir`, `-C<dir>`) falls back safely.
-priv fn classify_git(argv: [std.bytes.Bytes]) -> Option<GitMatch> {
+priv fn classify_git(argv: [std.bytes.Bytes]) -> Option<FilterMatch> {
     let i: u64 = 1u64
     while i < argv.len {
         let tok = match decode_arg(argv[i]) {
@@ -72,24 +83,51 @@ priv fn classify_git(argv: [std.bytes.Bytes]) -> Option<GitMatch> {
         if tok.starts_with("-") {
             return .None
         }
-        let sub_args: Vec<str> = Vec.with_capacity(argv.len - i - 1u64)
-        for k in i + 1u64..argv.len {
-            match decode_arg(argv[k]) {
-                .Some(s) => sub_args.push(s),
-                .None => return .None,
-            }
+        let sub_args = match decode_tail_args(argv, i + 1u64) {
+            .Some(a) => a,
+            .None => return .None,
         }
         let filter = match btk.registry.resolve_git(tok, sub_args.view_of()) {
             .Some(id) => id,
             .None => return .None,
         }
-        return .Some(GitMatch {
+        return .Some(FilterMatch {
             filter,
             subcommand: tok,
             subcommand_args: sub_args,
         })
     }
     .None
+}
+
+priv fn match_standalone_command(prog: str) -> Option<str> {
+    if is_program_name(prog, "ls") {
+        .Some("ls")
+    } else if is_program_name(prog, "find") {
+        .Some("find")
+    } else if is_program_name(prog, "grep") {
+        .Some("grep")
+    } else if is_program_name(prog, "rg") {
+        .Some("rg")
+    } else {
+        .None
+    }
+}
+
+priv fn classify_standalone(cmd: str, argv: [std.bytes.Bytes]) -> Option<FilterMatch> {
+    let cmd_args = match decode_tail_args(argv, 1u64) {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let filter = match btk.registry.resolve_command(cmd, cmd_args.view_of()) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    .Some(FilterMatch {
+        filter,
+        subcommand: cmd.clone(),
+        subcommand_args: cmd_args,
+    })
 }
 
 /// Classifies raw POSIX argv (excluding BTK's own argv[0]) into an execution plan.
@@ -114,8 +152,17 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
         let rest = slice_tail(argv.view_of(), 1u64)
         return .Passthrough { argv: rest }
     }
-    if is_git_program(first) {
+    if is_program_name(first, "git") {
         if classify_git(argv.view_of()) is .Some(m) {
+            return .Filtered {
+                filter: m.filter,
+                subcommand: m.subcommand,
+                subcommand_args: m.subcommand_args,
+                argv,
+            }
+        }
+    } else if match_standalone_command(first) is .Some(cmd) {
+        if classify_standalone(cmd, argv.view_of()) is .Some(m) {
             return .Filtered {
                 filter: m.filter,
                 subcommand: m.subcommand,
@@ -125,4 +172,105 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
         }
     }
     .Passthrough { argv }
+}
+
+priv fn env_is_non_empty(name: str) -> bool needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(b) => b.len() > 0u64,
+        .None => false,
+    }
+}
+
+priv fn is_real_directory(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is .Dir
+}
+
+/// Verifies every search path operand on the host filesystem: rejects pipes/FIFOs/devices
+/// (`FileKind.Other`), symlinks targeting stdin/fd aliases, and unstatable paths.
+priv fn search_paths_safe_on_host(paths: [str]) -> bool needs { std.sys.Fs } {
+    for p in paths {
+        let lst = std.sys.Fs.lstat(p) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if lst.kind is .Symlink {
+            let target = std.sys.Fs.read_link(p) catch {
+                std.sys.IoError { .. } => return false,
+            }
+            if btk.filters.search.is_stdin_or_fd_path(target) {
+                return false
+            }
+        }
+        let st = std.sys.Fs.stat(p) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if !(st.kind is .File || st.kind is .Dir) {
+            return false
+        }
+    }
+    true
+}
+
+/// Applies host-environment and filesystem pre-capture safety guards to a parsed dispatch:
+/// - Routes `rg` to passthrough when `RIPGREP_CONFIG_PATH` is set and non-empty.
+/// - Routes `grep` to passthrough when `GREP_OPTIONS` is set and non-empty.
+/// - Routes `ls` to passthrough when `TIME_STYLE` or `QUOTING_STYLE` is set and non-empty.
+/// - Routes single-path `grep`/`rg` without `-H` to passthrough unless `lstat(path)` confirms
+///   a real directory, and rejects FIFOs/devices or symlinks pointing to stdin/fd paths.
+pub fn apply_host_guards(move dispatch: Dispatch) -> Dispatch needs { std.sys.Env, std.sys.Fs } {
+    match dispatch {
+        .Filtered { filter, subcommand, subcommand_args, argv } => {
+            match filter {
+                .SystemLs => {
+                    if env_is_non_empty("TIME_STYLE") || env_is_non_empty("QUOTING_STYLE") {
+                        return .Passthrough { argv }
+                    }
+                },
+                .SearchGrep => {
+                    if env_is_non_empty("GREP_OPTIONS") {
+                        return .Passthrough { argv }
+                    }
+                    let cfg = match btk.filters.search.parse_grep_args(subcommand_args.view_of()) {
+                        .Some(c) => c,
+                        .None => return .Passthrough { argv },
+                    }
+                    if !search_paths_safe_on_host(cfg.paths.view_of()) {
+                        return .Passthrough { argv }
+                    }
+                    if btk.filters.search.grep_single_dir_check_path(subcommand_args.view_of()) is .Some(p) {
+                        if !is_real_directory(p) {
+                            return .Passthrough { argv }
+                        }
+                    }
+                },
+                .SearchRg => {
+                    if env_is_non_empty("RIPGREP_CONFIG_PATH") {
+                        return .Passthrough { argv }
+                    }
+                    let cfg = match btk.filters.search.parse_rg_args(subcommand_args.view_of()) {
+                        .Some(c) => c,
+                        .None => return .Passthrough { argv },
+                    }
+                    if !search_paths_safe_on_host(cfg.paths.view_of()) {
+                        return .Passthrough { argv }
+                    }
+                    if btk.filters.search.rg_single_dir_check_path(subcommand_args.view_of()) is .Some(p) {
+                        if !is_real_directory(p) {
+                            return .Passthrough { argv }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            .Filtered { filter, subcommand, subcommand_args, argv }
+        },
+        other => other,
+    }
+}
+
+/// Parses raw POSIX argv and applies host environment and filesystem pre-capture guards.
+pub fn parse_with_host(move argv: Vec<std.bytes.Bytes>) -> Dispatch needs { std.sys.Env, std.sys.Fs } {
+    apply_host_guards(parse(move argv))
 }

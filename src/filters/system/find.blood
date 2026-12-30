@@ -1,0 +1,261 @@
+namespace btk.filters.system
+
+priv struct FindParsedArgs {
+    start_paths: Vec<str>,
+}
+
+priv fn is_find_symlink_opt(arg: str) -> bool {
+    arg == "-H" || arg == "-L" || arg == "-P"
+}
+
+priv fn is_find_zero_arg_expr(arg: str) -> bool {
+    arg == "!"
+        || arg == "-not"
+        || arg == "-a"
+        || arg == "-and"
+        || arg == "-o"
+        || arg == "-or"
+        || arg == "-print"
+}
+
+priv fn is_find_pattern_pred(arg: str) -> bool {
+    arg == "-name" || arg == "-iname" || arg == "-path" || arg == "-ipath"
+}
+
+priv fn is_find_allowed_type(val: str) -> bool {
+    val == "f" || val == "d" || val == "l"
+}
+
+/// Parses `find` arguments against a strict conservative allowlist of pure read-only listing
+/// options and predicates. Any side-effect action (`-exec`, `-execdir`, `-ok`, `-okdir`,
+/// `-delete`, `-fprint*`, `-fls`) or custom/binary output action (`-ls`, `-printf`, `-print0`,
+/// `-quit`, etc.) is rejected and routed directly to zero-buffering passthrough.
+priv fn parse_find_args(args: [str]) -> Option<FindParsedArgs> {
+    let start_paths: Vec<str> = Vec.new()
+    let in_expr = false
+    let saw_path = false
+    let paren_depth: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < args.len {
+        let a = args[i]
+        if !in_expr {
+            if !saw_path && is_find_symlink_opt(a) {
+                i += 1u64
+                continue
+            }
+            if a == "(" || a == ")" || a == "!" || a.starts_with("-") {
+                in_expr = true
+                // Fall through to expression parser at the same index `i`.
+            } else {
+                if a.len() == 0u64 {
+                    return .None
+                }
+                start_paths.push(a.clone())
+                saw_path = true
+                i += 1u64
+                continue
+            }
+        }
+
+        if a == "(" {
+            paren_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if a == ")" {
+            if paren_depth == 0u64 {
+                return .None
+            }
+            paren_depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if is_find_zero_arg_expr(a) {
+            i += 1u64
+            continue
+        }
+        if a == "-maxdepth" || a == "-mindepth" {
+            if i + 1u64 >= args.len || !btk.filters.is_ascii_digits(args[i + 1u64]) {
+                return .None
+            }
+            i += 2u64
+            continue
+        }
+        if a == "-type" {
+            if i + 1u64 >= args.len || !is_find_allowed_type(args[i + 1u64]) {
+                return .None
+            }
+            i += 2u64
+            continue
+        }
+        if is_find_pattern_pred(a) {
+            if i + 1u64 >= args.len {
+                return .None
+            }
+            i += 2u64
+            continue
+        }
+        return .None
+    }
+
+    if paren_depth != 0u64 {
+        return .None
+    }
+    if start_paths.is_empty() {
+        start_paths.push(".")
+    }
+    .Some(FindParsedArgs { start_paths })
+}
+
+/// Returns true when `find` arguments contain only pure read-only listing options/predicates.
+pub fn find_flags_supported(args: [str]) -> bool {
+    parse_find_args(args) is .Some { .. }
+}
+
+priv fn find_last_slash_in_path(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compresses `find` output by grouping paths under their parent directory prefix (`dir/:\n  file`)
+/// whenever grouping strictly saves bytes, while preserving every exact path verbatim. Fails closed
+/// on CRLF, ANSI/NUL, invalid UTF-8, embedded-newline continuations, non-zero exit codes, and
+/// non-shrinking output.
+pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    let parsed = match parse_find_args(input.args.view_of()) {
+        .Some(p) => p,
+        .None => return .Passthrough { reason: .UnsupportedFlags },
+    }
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    if !text.ends_with("\n") {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+
+    let operands = parsed.start_paths.view_of()
+    let groups: std.Map<str, Vec<str>> = std.Map.new()
+    let seen_paths: std.Map<str, bool> = std.Map.new()
+    for line in lines {
+        if line.len() == 0u64 || line.byte(0u64) == ' ' || line.ends_with("/:") {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        if !btk.filters.path_matches_operands(line, operands) {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        // Fail closed on duplicate paths (catches duplicate roots and embedded-newline replays
+        // such as a directory named `bucket\n.` emitting `./src/bucket` multiple times).
+        if seen_paths.contains_str(line) {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        seen_paths.insert(line.clone(), true)
+        match find_last_slash_in_path(line) {
+            .Some(slash) => {
+                if slash + 1u64 < line.len() {
+                    let prefix = line[0u64..slash + 1u64].clone()
+                    let base = line[slash + 1u64..line.len()].clone()
+                    // Reject `.` or `..` basenames under a parent prefix (catches forged
+                    // newline files like `./dir/.\n.` where both halves exist as directories).
+                    if base == "." || base == ".." {
+                        return .Passthrough { reason: .UnsupportedFormat }
+                    }
+                    groups.push_entry(prefix, base)
+                } else {
+                    groups.push_entry("", line.clone())
+                }
+            },
+            .None => {
+                groups.push_entry("", line.clone())
+            },
+        }
+    }
+
+    let out = std.text.Builder.with_capacity(text.len())
+    let keys = groups.keys_view()
+    let vals = groups.values_view()
+    for idx in 0u64..keys.len {
+        let prefix = keys[idx]
+        let items = vals[idx].view_of()
+        let k = items.len
+        let flat_overhead = k * prefix.len()
+        let grouped_overhead = prefix.len() + 2u64 + 2u64 * k
+        if prefix.len() > 0u64 && grouped_overhead < flat_overhead {
+            out.push_str(prefix)
+            out.push_str(":\n")
+            for item in items {
+                out.push_str("  ")
+                out.push_line(item)
+            }
+        } else {
+            for item in items {
+                out.push_str(prefix)
+                out.push_line(item)
+            }
+        }
+    }
+
+    btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}
+
+/// Host-boundary post-validation for rewritten `find` output: reconstructs every emitted path
+/// and verifies it exists via `lstat`. Performs strictly O(emitted paths) `lstat` calls with no
+/// parent-directory scans so tiny `find` outputs under huge directories (such as `/nix/store`)
+/// remain bounded in time and memory. Residual embedded-newline paths whose every split fragment
+/// resolves to a distinct existing path cannot be distinguished from line-delimited output;
+/// callers requiring newline-safe traversal should use `find ... -print0` (always passthrough).
+pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    let text = std.text.from_utf8_slice(filtered_stdout) catch {
+        std.Malformed { .. } => return false,
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return false
+    }
+    let prefix = ""
+    let verified: u64 = 0u64
+
+    for line in lines {
+        if line.starts_with("  ") {
+            if prefix.len() == 0u64 {
+                return false
+            }
+            let full = "$prefix${line[2u64..line.len()]}"
+            let _st = std.sys.Fs.lstat(full) catch {
+                std.sys.IoError { .. } => return false,
+            }
+            verified += 1u64
+            continue
+        }
+        if line.len() >= 2u64 && line.ends_with("/:") {
+            prefix = line[0u64..line.len() - 1u64].clone()
+            continue
+        }
+        prefix = ""
+        let _st = std.sys.Fs.lstat(line) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        verified += 1u64
+    }
+    verified > 0u64
+}

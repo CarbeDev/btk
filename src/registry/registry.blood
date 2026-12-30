@@ -1,11 +1,15 @@
 namespace btk.registry
 
-/// Identified filter target in the M1 registry.
+/// Identified filter target in the BTK registry (M1 Git + M2 system/search).
 @derive(std.Eq, std.Show, Copy)
 pub enum FilterId {
     GitStatus,
     GitDiff,
     GitLog,
+    SystemLs,
+    SystemFind,
+    SearchGrep,
+    SearchRg,
 }
 
 /// Resolves a Git subcommand and argument slice to an eligible filter, or `.None` for passthrough.
@@ -26,11 +30,57 @@ pub fn resolve_git(subcommand: str, args: [str]) -> Option<FilterId> {
     }
 }
 
+/// Resolves an M2 standalone command (`ls`, `find`, `grep`, `rg`) and its arguments to an
+/// eligible filter, or `.None` for zero-buffering passthrough.
+pub fn resolve_command(command: str, args: [str]) -> Option<FilterId> {
+    if command == "ls" {
+        if btk.filters.system.ls_flags_supported(args) {
+            return .Some(.SystemLs)
+        }
+        return .None
+    }
+    if command == "find" {
+        if btk.filters.system.find_flags_supported(args) {
+            return .Some(.SystemFind)
+        }
+        return .None
+    }
+    if command == "grep" {
+        if btk.filters.search.grep_flags_supported(args) {
+            return .Some(.SearchGrep)
+        }
+        return .None
+    }
+    if command == "rg" {
+        if btk.filters.search.rg_flags_supported(args) {
+            return .Some(.SearchRg)
+        }
+        return .None
+    }
+    .None
+}
+
 /// Applies the selected filter purely to captured command output.
 pub fn apply(id: FilterId, input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     match id {
         .GitStatus => btk.filters.git.filter_status(input),
         .GitDiff => btk.filters.git.filter_diff(input),
         .GitLog => btk.filters.git.filter_log(input),
+        .SystemLs => btk.filters.system.filter_ls(input),
+        .SystemFind => btk.filters.system.filter_find(input),
+        .SearchGrep => btk.filters.search.filter_grep(input),
+        .SearchRg => btk.filters.search.filter_rg(input),
+    }
+}
+
+/// Host-boundary post-validation for rewritten M2 outputs. Verifies emitted filesystem paths
+/// via `lstat` before committing a rewrite so forged newline records or ambiguous colon-split
+/// prefixes fail closed to original captured stdout bytes.
+pub fn verify_filtered_on_host(id: FilterId, args: [str], filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    match id {
+        .SystemLs => btk.filters.system.verify_ls_on_host(args, filtered_stdout),
+        .SystemFind => btk.filters.system.verify_find_on_host(filtered_stdout),
+        .SearchGrep | .SearchRg => btk.filters.search.verify_search_on_host(filtered_stdout),
+        .GitStatus | .GitDiff | .GitLog => true,
     }
 }

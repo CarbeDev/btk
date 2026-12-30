@@ -5,7 +5,7 @@ scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 expect_status() {
     local expected=$1 actual=0
     shift
@@ -83,7 +83,7 @@ cmp -s "$tmp/raw_nonutf8" "$tmp/out"
 ls "$tmp/repo" >"$tmp/raw_ls"
 expect_status 0 ls "$tmp/repo"
 cmp -s "$tmp/raw_ls" "$tmp/out"
-echo 'PASS git -C filtering, -c color passthrough, non-UTF-8 diff fallback, and non-M1 passthrough'
+echo 'PASS git -C filtering, -c color passthrough, non-UTF-8 diff fallback, and bare ls fallback'
 
 # Regression: stdin-consuming `git diff -- - <file>` must preserve stdin, stdout, stderr, and exit status.
 raw_rc=0
@@ -102,5 +102,324 @@ build/btk git -C / diff -- - "$PWD/README.md" </dev/null >"$tmp/btk_stdin_diff.o
 cmp -s "$tmp/raw_stdin_diff.out" "$tmp/btk_stdin_diff.out"
 cmp -s "$tmp/raw_stdin_diff.err" "$tmp/btk_stdin_diff.err"
 echo 'PASS stdin-consuming git diff -- - preserves stdin, streams, and exit code'
+
+# --- M2 black-box CLI suites ---
+mkdir -p "$tmp/m2/sub" "$tmp/m2/nl" "$tmp/m2_find" "$tmp/m2_perm/locked" "$tmp/m2_large/pkg"
+printf 'alpha\nmatch here\nomega\n' >"$tmp/m2/a.txt"
+printf 'needle one\nother\nneedle two\n' >"$tmp/m2/sub/café_日本語.txt"
+printf 'needle lead\nneedle lead 2\n' >"$tmp/m2/sub/ lead.txt"
+printf 'needle dash\nneedle dash 2\n' >"$tmp/m2/sub/-dash.txt"
+printf 'needle space\nneedle space 2\n' >"$tmp/m2/sub/old file.txt"
+ln -s "old file.txt" "$tmp/m2/sub/link space"
+printf 'hi\n' >"$tmp/m2/nl/line1"$'\n'"line2.txt"
+
+# 1. Stdin preservation for both grep and rg (implicit stdin, explicit `-` after `--`, `-e`, `-f -`, `--file=-`, exit 1).
+stdin_payload=$'alpha\nmatch here\nomega\n'
+for tool in grep rg; do
+    rc=0
+    printf '%s' "$stdin_payload" | build/btk "$tool" match >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    printf 'match here\n' | cmp - "$tmp/out"
+
+    rc=0
+    printf '%s' "$stdin_payload" | build/btk "$tool" -n match >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    printf '2:match here\n' | cmp - "$tmp/out"
+
+    rc=0
+    printf '%s' "$stdin_payload" | build/btk "$tool" -n -- match - >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    printf '2:match here\n' | cmp - "$tmp/out"
+
+    rc=0
+    printf '%s' "$stdin_payload" | build/btk "$tool" -n -e match >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    printf '2:match here\n' | cmp - "$tmp/out"
+
+    rc=0
+    printf 'match\n' | build/btk "$tool" -f - "$tmp/m2/a.txt" >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    printf 'match here\n' | cmp - "$tmp/out"
+
+    rc=0
+    printf 'match\n' | build/btk "$tool" --file=- "$tmp/m2/a.txt" >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    printf 'match here\n' | cmp - "$tmp/out"
+
+    rc=0
+    printf '%s' "$stdin_payload" | build/btk "$tool" NO_SUCH_TOKEN >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 1 && ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+
+    # Explicit stdin / fd aliases must never lose stdin.
+    for alias_path in /dev/stdin /dev/fd/0 /proc/self/fd/0; do
+        raw_rc=0
+        printf '%s' "$stdin_payload" | "$tool" -nH match "$alias_path" >"$tmp/raw_alias.out" 2>"$tmp/raw_alias.err" || raw_rc=$?
+        btk_rc=0
+        printf '%s' "$stdin_payload" | build/btk "$tool" -nH match "$alias_path" >"$tmp/btk_alias.out" 2>"$tmp/btk_alias.err" || btk_rc=$?
+        [[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" && ! -s "$tmp/btk_alias.err" ]]
+        cmp -s "$tmp/raw_alias.out" "$tmp/btk_alias.out"
+    done
+done
+
+# grep -R / --dereference-recursive can follow symlinks to /dev/stdin inside a directory -> passthrough.
+mkdir -p "$tmp/m2_grep_R"
+ln -s /dev/stdin "$tmp/m2_grep_R/in"
+for rflag in -Rn --dereference-recursive; do
+    raw_rc=0
+    if [[ "$rflag" == "-Rn" ]]; then
+        printf 'needle\n' | grep -Rn needle "$tmp/m2_grep_R" >"$tmp/raw_gR.out" 2>"$tmp/raw_gR.err" || raw_rc=$?
+        btk_rc=0
+        printf 'needle\n' | build/btk grep -Rn needle "$tmp/m2_grep_R" >"$tmp/btk_gR.out" 2>"$tmp/btk_gR.err" || btk_rc=$?
+    else
+        printf 'needle\n' | grep --dereference-recursive -n needle "$tmp/m2_grep_R" >"$tmp/raw_gR.out" 2>"$tmp/raw_gR.err" || raw_rc=$?
+        btk_rc=0
+        printf 'needle\n' | build/btk grep --dereference-recursive -n needle "$tmp/m2_grep_R" >"$tmp/btk_gR.out" 2>"$tmp/btk_gR.err" || btk_rc=$?
+    fi
+    [[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 && ! -s "$tmp/btk_gR.err" ]]
+    cmp -s "$tmp/raw_gR.out" "$tmp/btk_gR.out"
+    grep -qF "$tmp/m2_grep_R/in:1:needle" "$tmp/btk_gR.out"
+done
+echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, /dev/stdin, /dev/fd/0, /proc/self/fd/0, grep -R, exit 1)'
+
+# 1b. Host env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l conflict.
+printf -- '--vimgrep\n' >"$tmp/rg_vimgrep.conf"
+RIPGREP_CONFIG_PATH="$tmp/rg_vimgrep.conf" rg -n needle "$tmp/m2/sub" | sort >"$tmp/raw_rg_vim"
+RIPGREP_CONFIG_PATH="$tmp/rg_vimgrep.conf" build/btk rg -n needle "$tmp/m2/sub" | sort >"$tmp/btk_rg_vim"
+cmp -s "$tmp/raw_rg_vim" "$tmp/btk_rg_vim"
+
+printf -- '--file=-\n' >"$tmp/rg_file_stdin.conf"
+raw_rc=0
+printf 'needle\n' | RIPGREP_CONFIG_PATH="$tmp/rg_file_stdin.conf" rg -n "$tmp/m2/sub" "$tmp/m2/a.txt" >"$tmp/raw_rg_cfg_in" 2>"$tmp/raw_rg_cfg_err" || raw_rc=$?
+btk_rc=0
+printf 'needle\n' | RIPGREP_CONFIG_PATH="$tmp/rg_file_stdin.conf" build/btk rg -n "$tmp/m2/sub" "$tmp/m2/a.txt" >"$tmp/btk_rg_cfg_in" 2>"$tmp/btk_rg_cfg_err" || btk_rc=$?
+[[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 ]]
+diff -u <(sort "$tmp/raw_rg_cfg_in") <(sort "$tmp/btk_rg_cfg_in") >/dev/null
+
+raw_rc=0
+GREP_OPTIONS="--count" grep -rn needle "$tmp/m2/sub" >"$tmp/raw_grep_opt.out" 2>"$tmp/raw_grep_opt.err" || raw_rc=$?
+btk_rc=0
+GREP_OPTIONS="--count" build/btk grep -rn needle "$tmp/m2/sub" >"$tmp/btk_grep_opt.out" 2>"$tmp/btk_grep_opt.err" || btk_rc=$?
+[[ "$btk_rc" -eq "$raw_rc" ]]
+cmp -s "$tmp/raw_grep_opt.out" "$tmp/btk_grep_opt.out"
+cmp -s "$tmp/raw_grep_opt.err" "$tmp/btk_grep_opt.err"
+
+TIME_STYLE='+%b %e %H:%M UTC' ls -l "$tmp/m2/sub" >"$tmp/raw_ls_ts"
+TIME_STYLE='+%b %e %H:%M UTC' build/btk ls -l "$tmp/m2/sub" >"$tmp/btk_ls_ts"
+cmp -s "$tmp/raw_ls_ts" "$tmp/btk_ls_ts"
+
+QUOTING_STYLE=shell-escape ls -l "$tmp/m2/sub" >"$tmp/raw_ls_qs"
+QUOTING_STYLE=shell-escape build/btk ls -l "$tmp/m2/sub" >"$tmp/btk_ls_qs"
+cmp -s "$tmp/raw_ls_qs" "$tmp/btk_ls_qs"
+
+for conflict_flags in -l1 -1l; do
+    ls "$conflict_flags" "$tmp/m2/sub" >"$tmp/raw_ls_conf"
+    expect_status 0 ls "$conflict_flags" "$tmp/m2/sub"
+    cmp -s "$tmp/raw_ls_conf" "$tmp/out"
+done
+
+# Non-default ls sort flags (-S, -t, -lS, -lt, --sort=*) must preserve exact sort order via passthrough.
+mkdir -p "$tmp/m2_sort/dir_alpha" "$tmp/m2_sort/dir_beta"
+printf 'small\n' >"$tmp/m2_sort/dir_alpha/small.txt"
+printf '012345678901234567890123456789\n' >"$tmp/m2_sort/dir_alpha/big.txt"
+printf '0123456789012345\n' >"$tmp/m2_sort/dir_beta/medium.txt"
+touch -d '2026-01-01 00:00:00' "$tmp/m2_sort/dir_alpha/small.txt"
+touch -d '2026-01-02 00:00:00' "$tmp/m2_sort/dir_beta/medium.txt"
+touch -d '2026-01-03 00:00:00' "$tmp/m2_sort/dir_alpha/big.txt"
+for sort_flag in -S -t -lS -lt --sort=size --sort=time; do
+    ls "$sort_flag" "$tmp/m2_sort/dir_alpha/small.txt" "$tmp/m2_sort/dir_alpha/big.txt" "$tmp/m2_sort/dir_beta/medium.txt" >"$tmp/raw_ls_sort"
+    expect_status 0 ls "$sort_flag" "$tmp/m2_sort/dir_alpha/small.txt" "$tmp/m2_sort/dir_alpha/big.txt" "$tmp/m2_sort/dir_beta/medium.txt"
+    cmp -s "$tmp/raw_ls_sort" "$tmp/out"
+done
+echo 'PASS M2 env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE), ls -l1/-1l, and ls -S/-t passthrough'
+
+# 1c. Colon-containing paths (e.g. 7:1/read_ahead_kb, single-match c:1:d.txt) and single-file / fd content preservation.
+mkdir -p "$tmp/m2_colon/7:1" "$tmp/m2_colon/7:2" "$tmp/m2_single"
+printf '128\n' >"$tmp/m2_colon/7:1/read_ahead_kb"
+printf '128\n' >"$tmp/m2_colon/7:2/read_ahead_kb"
+printf '128\n128\n' >"$tmp/m2_colon/a.txt"
+printf '128\n' >"$tmp/m2_colon/c:1:d.txt"
+printf '128\n' >"$tmp/m2_colon/report:7"
+printf '128\n' >"$tmp/m2_colon/report:7:old copy.txt"
+
+rg -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/raw_colon_no_n"
+build/btk rg -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/btk_colon_no_n"
+cmp -s "$tmp/raw_colon_no_n" "$tmp/btk_colon_no_n"
+
+rg -n -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/raw_colon_n"
+build/btk rg -n -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/btk_colon_n"
+cmp -s "$tmp/raw_colon_n" "$tmp/btk_colon_n"
+
+rg -n 128 "$tmp/m2_colon" | sort >"$tmp/raw_colon_mix"
+build/btk rg -n 128 "$tmp/m2_colon" | sort >"$tmp/btk_colon_mix"
+cmp -s "$tmp/raw_colon_mix" "$tmp/btk_colon_mix"
+
+grep -rn 128 "$tmp/m2_colon" >"$tmp/raw_colon_grep"
+expect_status 0 grep -rn 128 "$tmp/m2_colon"
+cmp -s "$tmp/raw_colon_grep" "$tmp/out"
+
+# Adversarial unique newline-forged records in `find` and `ls -l` must pass through verbatim via host `lstat`.
+mkdir -p "$tmp/m2_forged_find/long_directory/bucket"$'\n'"."
+printf 'x\n' >"$tmp/m2_forged_find/long_directory/bucket"$'\n'"./a"
+printf 'y\n' >"$tmp/m2_forged_find/long_directory/real1.txt"
+printf 'z\n' >"$tmp/m2_forged_find/long_directory/real2.txt"
+printf 'w\n' >"$tmp/m2_forged_find/long_directory/real3.txt"
+btk_bin="$PWD/build/btk"
+(cd "$tmp/m2_forged_find" && find . -type f) >"$tmp/raw_forged_find"
+(cd "$tmp/m2_forged_find" && "$btk_bin" find . -type f) >"$tmp/btk_forged_find"
+cmp -s "$tmp/raw_forged_find" "$tmp/btk_forged_find"
+
+# Newline-forged `$'.\n.'` under `src/filters/` fails closed via `.` child basename check.
+mkdir -p "$tmp/m2_forged_dot/src/filters"
+printf 'x\n' >"$tmp/m2_forged_dot/src/filters/."$'\n'"."
+printf 'a\n' >"$tmp/m2_forged_dot/src/filters/a.txt"
+printf 'b\n' >"$tmp/m2_forged_dot/src/filters/b.txt"
+printf 'c\n' >"$tmp/m2_forged_dot/src/filters/c.txt"
+(cd "$tmp/m2_forged_dot" && find . -type f) >"$tmp/raw_forged_dot"
+(cd "$tmp/m2_forged_dot" && "$btk_bin" find . -type f) >"$tmp/btk_forged_dot"
+cmp -s "$tmp/raw_forged_dot" "$tmp/btk_forged_dot"
+
+# Newline-safe traversal (`find -print0`) passes through byte-exact even on a 3-fragment newline path
+# whose split fragments all resolve to existing paths.
+mkdir -p \
+    "$tmp/m2_forged_tri/folder/a" \
+    "$tmp/m2_forged_tri/folder/b" \
+    "$tmp/m2_forged_tri/folder/c" \
+    "$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder"
+printf 'x\n' >"$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder/c"
+(cd "$tmp/m2_forged_tri" && find . -type f -print0) >"$tmp/raw_forged_tri_p0"
+(cd "$tmp/m2_forged_tri" && "$btk_bin" find . -type f -print0) >"$tmp/btk_forged_tri_p0"
+cmp -s "$tmp/raw_forged_tri_p0" "$tmp/btk_forged_tri_p0"
+
+# Regression: small `find` output under a massive parent directory (e.g. `/nix/store`) must NOT
+# scan the parent directory or OOM under `ulimit -v 8192`.
+if [[ -d /nix/store ]]; then
+    nix_p1="$(dirname "$(dirname "$(command -v find)")")"
+    nix_p2="$(dirname "$(dirname "$(command -v rg)")")"
+    (ulimit -v 8192; find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/raw_nix_find" 2>"$tmp/raw_nix_find.err")
+    (ulimit -v 8192; build/btk find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/btk_nix_find" 2>"$tmp/btk_nix_find.err")
+    [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]]
+    grep -qF "$(basename "$nix_p1")" "$tmp/btk_nix_find"
+    grep -qF "$(basename "$nix_p2")" "$tmp/btk_nix_find"
+    [[ "$(wc -c <"$tmp/btk_nix_find")" -lt "$(wc -c <"$tmp/raw_nix_find")" ]]
+fi
+
+mkdir -p "$tmp/m2_forged_ls"
+printf 'ok\n' >"$tmp/m2_forged_ls/alpha.txt"
+printf 'ok\n' >"$tmp/m2_forged_ls/real.txt"$'\n'"-rw-r--r-- 1 developer users 0 Dec 30 11:48 fake.txt"
+ls -l "$tmp/m2_forged_ls" >"$tmp/raw_forged_ls"
+expect_status 0 ls -l "$tmp/m2_forged_ls"
+cmp -s "$tmp/raw_forged_ls" "$tmp/out"
+
+printf '%s:1:hit one\n%s:2:hit two\n' "$tmp/m2_single/f.txt" "$tmp/m2_single/f.txt" >"$tmp/m2_single/f.txt"
+rg -n hit "$tmp/m2_single/f.txt" >"$tmp/raw_sf_rg"
+expect_status 0 rg -n hit "$tmp/m2_single/f.txt"
+cmp -s "$tmp/raw_sf_rg" "$tmp/out"
+
+grep -rn hit "$tmp/m2_single/f.txt" >"$tmp/raw_sf_grep"
+expect_status 0 grep -rn hit "$tmp/m2_single/f.txt"
+cmp -s "$tmp/raw_sf_grep" "$tmp/out"
+
+printf '/dev/fd/3:1:hit one\n/dev/fd/3:2:hit two\n' >"$tmp/m2_single/fd3.txt"
+rg hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/raw_fd3_rg"
+build/btk rg hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/btk_fd3_rg"
+cmp -s "$tmp/raw_fd3_rg" "$tmp/btk_fd3_rg"
+rg -n hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/raw_fd3_rgn"
+build/btk rg -n hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/btk_fd3_rgn"
+cmp -s "$tmp/raw_fd3_rgn" "$tmp/btk_fd3_rgn"
+echo 'PASS M2 colon-containing paths, single-file content, and /dev/fd/3 preservation'
+
+# 1d. Memory-budget regression under tight virtual memory (`ulimit -v 262144`, >50k lines & >8 MiB).
+mkdir -p "$tmp/m2_mem"
+awk 'BEGIN { for (i = 1; i <= 60000; i++) printf "needle line %d\n", i }' >"$tmp/m2_mem/many.txt"
+grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/raw_mem_grep"
+(ulimit -v 262144; build/btk grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_grep" 2>"$tmp/btk_mem_grep.err")
+[[ ! -s "$tmp/btk_mem_grep.err" ]]
+cmp -s "$tmp/raw_mem_grep" "$tmp/btk_mem_grep"
+
+rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/raw_mem_rg"
+(ulimit -v 262144; build/btk rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_rg" 2>"$tmp/btk_mem_rg.err")
+[[ ! -s "$tmp/btk_mem_rg.err" ]]
+cmp -s "$tmp/raw_mem_rg" "$tmp/btk_mem_rg"
+
+awk 'BEGIN { pad = sprintf("%0950d", 0); for (i = 1; i <= 9500; i++) printf "needle %d %s\n", i, pad }' >"$tmp/m2_mem/wide.txt"
+rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/raw_mem_wide"
+(ulimit -v 262144; build/btk rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/btk_mem_wide" 2>"$tmp/btk_mem_wide.err")
+[[ ! -s "$tmp/btk_mem_wide.err" ]]
+cmp -s "$tmp/raw_mem_wide" "$tmp/btk_mem_wide"
+echo 'PASS M2 memory budget fallback under ulimit -v 262144 (60,000 lines & >9 MiB, exit 0, exact bytes)'
+
+# 2. find side-effect actions (-exec, -delete) and binary -print0 pass through safely.
+: >"$tmp/m2_find/killme.txt"
+: >"$tmp/m2_find/delme.txt"
+: >"$tmp/m2_find/keep.txt"
+expect_status 0 find "$tmp/m2_find" -name 'killme.txt' -exec rm {} +
+[[ ! -e "$tmp/m2_find/killme.txt" && -e "$tmp/m2_find/keep.txt" ]]
+expect_status 0 find "$tmp/m2_find" -name 'delme.txt' -delete
+[[ ! -e "$tmp/m2_find/delme.txt" && -e "$tmp/m2_find/keep.txt" ]]
+find "$tmp/m2_find" -maxdepth 1 -print0 >"$tmp/raw_print0"
+expect_status 0 find "$tmp/m2_find" -maxdepth 1 -print0
+cmp -s "$tmp/raw_print0" "$tmp/out"
+echo 'PASS M2 find -exec, -delete, and -print0 passthrough'
+
+# 3. grep/rg exit 1 (no match) and permission-denied stderr preservation across ls, find, grep, rg.
+expect_status 1 grep -rn 'NO_SUCH_TOKEN_XYZ' "$tmp/m2/sub"
+[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+expect_status 1 rg -n 'NO_SUCH_TOKEN_XYZ' "$tmp/m2/sub"
+[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+
+chmod 000 "$tmp/m2_perm/locked"
+for spec in "ls -l $tmp/m2_perm/locked" "find $tmp/m2_perm" "grep -rn needle $tmp/m2_perm" "rg -n needle $tmp/m2_perm"; do
+    # shellcheck disable=SC2086
+    raw_rc=0; $spec >"$tmp/raw_p.out" 2>"$tmp/raw_p.err" || raw_rc=$?
+    # shellcheck disable=SC2086
+    btk_rc=0; build/btk $spec >"$tmp/btk_p.out" 2>"$tmp/btk_p.err" || btk_rc=$?
+    [[ "$raw_rc" -ne 0 && "$btk_rc" -eq "$raw_rc" && -s "$tmp/btk_p.err" ]]
+    cmp -s "$tmp/raw_p.out" "$tmp/btk_p.out"
+    cmp -s "$tmp/raw_p.err" "$tmp/btk_p.err"
+done
+echo 'PASS M2 no-match exit 1 and permission-denied exit/stderr preservation'
+
+# 4. Unusual filenames (spaces, leading space, leading dash, Unicode, embedded newline fallback) and large outputs.
+expect_status 0 ls -la "$tmp/m2/sub"
+grep -qF '  lead.txt' "$tmp/out"
+grep -qF -- '-dash.txt' "$tmp/out"
+grep -qF 'café_日本語.txt' "$tmp/out"
+grep -qF 'link space -> old file.txt' "$tmp/out"
+
+ls -l "$tmp/m2/nl" >"$tmp/raw_nl_ls"
+expect_status 0 ls -l "$tmp/m2/nl"
+cmp -s "$tmp/raw_nl_ls" "$tmp/out"
+
+find "$tmp/m2/nl" >"$tmp/raw_nl_find"
+expect_status 0 find "$tmp/m2/nl"
+cmp -s "$tmp/raw_nl_find" "$tmp/out"
+
+for i in $(seq 1 150); do
+    printf 'needle row %s a\nneedle row %s b\n' "$i" "$i" >"$tmp/m2_large/pkg/item_${i}.txt"
+done
+ls -l "$tmp/m2_large/pkg" >"$tmp/raw_l_ls"
+expect_status 0 ls -l "$tmp/m2_large/pkg"
+[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_ls")" ]]
+grep -qF 'item_1.txt' "$tmp/out"
+grep -qF 'item_150.txt' "$tmp/out"
+
+find "$tmp/m2_large" -type f >"$tmp/raw_l_find"
+expect_status 0 find "$tmp/m2_large" -type f
+[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_find")" ]]
+grep -qF 'item_1.txt' "$tmp/out"
+grep -qF 'item_150.txt' "$tmp/out"
+
+grep -rn needle "$tmp/m2_large" >"$tmp/raw_l_grep"
+expect_status 0 grep -rn needle "$tmp/m2_large"
+[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_grep")" ]]
+grep -qF 'needle row 1 a' "$tmp/out"
+grep -qF 'needle row 150 b' "$tmp/out"
+
+rg -n needle "$tmp/m2_large" >"$tmp/raw_l_rg"
+expect_status 0 rg -n needle "$tmp/m2_large"
+[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_rg")" ]]
+grep -qF 'needle row 1 a' "$tmp/out"
+grep -qF 'needle row 150 b' "$tmp/out"
+echo 'PASS M2 unusual filenames, embedded-newline fail-closed, and large-output compression'
 
 tests/differential/run_conformance.sh

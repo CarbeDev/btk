@@ -1,0 +1,318 @@
+namespace btk.filters.search
+
+/// Parsed search invocation metadata shared by `grep` and `rg` filters.
+pub struct SearchConfig {
+    pub has_line_number: bool,
+    pub has_with_filename: bool,
+    pub use_heading: bool,
+    pub paths: Vec<str>,
+}
+
+/// Collapses repeated ASCII `/` bytes so path checks catch aliases like `//dev/stdin` or
+/// `/proc//self//fd/0` without ever slicing inside a UTF-8 scalar.
+priv fn collapse_slashes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_slash = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '/' {
+            if !prev_slash {
+                out.push_byte(b)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Returns true when `path` refers to stdin, an open file descriptor, or the controlling TTY
+/// (`-`, `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`), which must NEVER be captured
+/// with stdin redirected to `/dev/null`.
+pub fn is_stdin_or_fd_path(path: str) -> bool {
+    if path == "-" {
+        return true
+    }
+    let norm = collapse_slashes(path)
+    if norm == "/dev/stdin" || norm.starts_with("/dev/stdin/") {
+        return true
+    }
+    if norm == "/dev/fd" || norm.starts_with("/dev/fd/") {
+        return true
+    }
+    if norm == "/dev/tty" {
+        return true
+    }
+    if norm.starts_with("/proc/") && (norm.contains("/fd/") || norm.ends_with("/fd")) {
+        return true
+    }
+    false
+}
+
+priv fn find_first_colon(s: str) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Strictly parses a 1-indexed `<digits>:` prefix from a search match body, returning
+/// `(line_number, byte_index_after_colon)`. Rejects non-digit or `/` suffixes immediately
+/// (preventing colon-containing paths like `/sys/.../7:1/read_ahead_kb:1:128` from splitting
+/// inside `7:1/`).
+priv fn parse_positive_line_prefix(rest: str) -> Option<(u64, u64)> {
+    let at: u64 = 0u64
+    while at < rest.len() {
+        let b = rest.byte(at)
+        if b < '0' || b > '9' {
+            break
+        }
+        at += 1u64
+    }
+    if at == 0u64 || at >= rest.len() || rest.byte(at) != ':' {
+        return .None
+    }
+    let val = std.text.parse_u64(rest[0u64..at].clone()) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if val == 0u64 {
+        return .None
+    }
+    .Some((val, at + 1u64))
+}
+
+/// Conservative guard against colon-containing filenames with numeric segments (such as
+/// `./report:7:1:hit`, `./report:7:old copy.txt:1:hit`, or `./c:1:d.txt:1:hit`) where splitting
+/// at the first `:` leaves another candidate `<positive-ascii-digits>:` boundary inside `text`.
+priv fn has_ambiguous_line_marker(text: str) -> bool {
+    if parse_positive_line_prefix(text) is .Some { .. } {
+        return true
+    }
+    for i in 0u64..text.len() {
+        if text.byte(i) == ':' && i + 1u64 < text.len() {
+            // `text.byte(i)` is ASCII `':'`, so `i + 1u64` is always a UTF-8 char boundary.
+            if parse_positive_line_prefix(text[i + 1u64..text.len()].clone()) is .Some { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn any_path_has_colon(paths: [str]) -> bool {
+    for p in paths {
+        if p.contains(":") {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates and groups line-numbered `path:line:text` search output.
+/// Fails closed if any line does not strictly match `<path>:<positive-digits>:<text>`, if
+/// `<path>` does not match explicit operands or starts with space, if `<text>` looks like a
+/// colon-path continuation, or if line numbers are not strictly increasing within a file.
+priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<str, Vec<str>>> {
+    let groups: std.Map<str, Vec<str>> = std.Map.new()
+    let last_line_no: std.Map<str, u64> = std.Map.new()
+    let operands = cfg.paths.view_of()
+
+    for line in lines {
+        if line.len() == 0u64 {
+            return .None
+        }
+        let colon = match find_first_colon(line) {
+            .Some(idx) => idx,
+            .None => return .None,
+        }
+        if colon == 0u64 {
+            return .None
+        }
+        // `line.byte(colon)` is ASCII `':'`, so both `colon` and `colon + 1` are UTF-8 boundaries.
+        let path = line[0u64..colon].clone()
+        if path.byte(0u64) == ' ' || !btk.filters.path_matches_operands(path, operands) {
+            return .None
+        }
+        let rest = line[colon + 1u64..line.len()].clone()
+        let parsed_ln = match parse_positive_line_prefix(rest) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let line_no = parsed_ln.0
+        let text_start = parsed_ln.1
+        if text_start < rest.len() {
+            let match_text = rest[text_start..rest.len()].clone()
+            if has_ambiguous_line_marker(match_text) {
+                return .None
+            }
+        }
+        if last_line_no.lookup_str(path) is .Some(prev) {
+            if line_no <= prev {
+                return .None
+            }
+        }
+        last_line_no.insert(path.clone(), line_no)
+        groups.push_entry(path, rest)
+    }
+
+    if groups.is_empty() {
+        return .None
+    }
+    .Some(groups)
+}
+
+/// Validates and groups line-numbered `rg --heading` output (`path\nline:text\n...\n\npath2\n...`).
+priv fn parse_heading_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<str, Vec<str>>> {
+    let groups: std.Map<str, Vec<str>> = std.Map.new()
+    let last_line_no: std.Map<str, u64> = std.Map.new()
+    let operands = cfg.paths.view_of()
+    let n = lines.len
+    let i: u64 = 0u64
+
+    while i < n {
+        let header = lines[i]
+        if header.len() == 0u64
+            || header.byte(0u64) == ' '
+            || header.contains(":")
+            || !btk.filters.path_matches_operands(header, operands)
+        {
+            return .None
+        }
+        i += 1u64
+        let block_matches: u64 = 0u64
+        while i < n && lines[i].len() > 0u64 {
+            let m = lines[i]
+            let parsed_ln = match parse_positive_line_prefix(m) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let line_no = parsed_ln.0
+            if last_line_no.lookup_str(header) is .Some(prev) {
+                if line_no <= prev {
+                    return .None
+                }
+            }
+            last_line_no.insert(header.clone(), line_no)
+            groups.push_entry(header.clone(), m.clone())
+            block_matches += 1u64
+            i += 1u64
+        }
+        if block_matches == 0u64 {
+            return .None
+        }
+        if i < n {
+            // Single blank line separator must be followed by another file header block.
+            if lines[i].len() != 0u64 || i + 1u64 >= n || lines[i + 1u64].len() == 0u64 {
+                return .None
+            }
+            i += 1u64
+        }
+    }
+
+    if groups.is_empty() {
+        return .None
+    }
+    .Some(groups)
+}
+
+/// Shared line-numbered search output compressor grouping matches under `<path>:\n  <line>:<text>`.
+/// Enforces pre-split memory budgets, strict line-number validation, and operand-prefix matching;
+/// fails closed on CRLF, NUL/ANSI escapes, invalid UTF-8, colon-ambiguous paths, or expansion.
+pub fn filter_search(input: btk.filters.FilterInput, cfg: SearchConfig) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    if !cfg.has_line_number || cfg.paths.is_empty() {
+        return .Passthrough { reason: .UnsupportedFlags }
+    }
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    if !text.ends_with("\n") {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    if any_path_has_colon(cfg.paths.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+
+    let groups_opt = if cfg.use_heading {
+        parse_heading_oriented(lines.view_of(), cfg)
+    } else {
+        parse_line_oriented(lines.view_of(), cfg)
+    }
+    let groups = match groups_opt {
+        .Some(g) => g,
+        .None => return .Passthrough { reason: .UnsupportedFormat },
+    }
+
+    let out = std.text.Builder.with_capacity(text.len())
+    let keys = groups.keys_view()
+    let vals = groups.values_view()
+    for idx in 0u64..keys.len {
+        out.push_str(keys[idx])
+        out.push_str(":\n")
+        for item in vals[idx].view_of() {
+            out.push_str("  ")
+            out.push_line(item)
+        }
+    }
+    btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}
+
+/// Host-boundary post-validation for rewritten search output: verifies via `lstat` that every
+/// emitted file header path exists on disk and is not a directory. Falls back to original bytes
+/// if any grouped path cannot be verified (e.g. a colon-split non-existent prefix like `./report`).
+pub fn verify_search_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    let text = std.text.from_utf8_slice(filtered_stdout) catch {
+        std.Malformed { .. } => return false,
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return false
+    }
+    let saw_header = false
+    let header_matches: u64 = 0u64
+    for line in lines {
+        if line.starts_with("  ") {
+            if !saw_header {
+                return false
+            }
+            header_matches += 1u64
+            continue
+        }
+        if saw_header && header_matches == 0u64 {
+            return false
+        }
+        if line.len() <= 1u64 || !line.ends_with(":") {
+            return false
+        }
+        let path = line[0u64..line.len() - 1u64].clone()
+        let st = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if st.kind is .Dir {
+            return false
+        }
+        saw_header = true
+        header_matches = 0u64
+    }
+    saw_header && header_matches > 0u64
+}

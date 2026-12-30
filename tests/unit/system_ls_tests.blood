@@ -1,0 +1,197 @@
+namespace btk.tests
+
+priv fn ls_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "ls",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "ls long format compresses standard GNU listing and preserves type, size, and exact names" {
+    let raw = "total 24\n-rw-r--r-- 1 developer users    3 Dec 30 11:48  lead.txt\n-rw-r--r-- 1 developer users    3 Dec 30 11:48 -dash.txt\ndrwxr-xr-x 3 developer users 4096 Dec 30 11:48 .\ndrwx------ 3 developer users 4096 Dec 30 11:48 ..\n-rw-r--r-- 1 developer users    3 Dec 30 11:48 café_日本語.txt\nlrwxrwxrwx 1 developer users   12 Dec 30 11:48 link with space -> old file.txt\n-rw-r--r-- 1 developer users    0 Jan 15  2020 old file.txt\ndrwxr-xr-x 2 developer users 4096 Dec 30 11:48 sub\n"
+    match btk.filters.system.filter_ls(ls_input(raw, ["-la"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == "- 3  lead.txt\n- 3 -dash.txt\nd 4096 .\nd 4096 ..\n- 3 café_日本語.txt\nl 12 link with space -> old file.txt\n- 0 old file.txt\nd 4096 sub\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "ls long format supports human-readable sizes, ISO dates, ACL suffix, and multi-directory output" {
+    let human_raw = "total 8.0K\n-rw-r--r--+ 1 dev users   33 2026-12-30 11:48 a.txt\ndrwxr-xr-x. 2 dev users 4.0K 2026-12-30 11:48 sub/\n"
+    match btk.filters.system.filter_ls(ls_input(human_raw, ["-lhF"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "- 33 a.txt\nd 4.0K sub/\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let multi_raw = "docs:\ntotal 12\n-rw-r--r-- 1 dev users 8 Dec 30 11:48 readme.md\n\nsrc:\ntotal 16\n-rw-r--r-- 1 dev users 33 Dec 30 11:48 a.txt\n\nempty:\ntotal 0\n"
+    match btk.filters.system.filter_ls(ls_input(multi_raw, ["-l", "docs", "src", "empty"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < multi_raw.len()
+            assert s == "docs:\n- 8 readme.md\n\nsrc:\n- 33 a.txt\n\nempty:\ntotal 0\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "ls handles empty output, empty dir fallback, bare single-column fallback, and prefix grouping" {
+    assert btk.filters.system.filter_ls(ls_input("", ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .EmptyOutput }
+    assert btk.filters.system.filter_ls(ls_input("total 0\n", ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\nsub\n", [], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
+    // Conflicting format selectors (`-l` with `-1`) and non-default sort flags fail closed via UnsupportedFlags.
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l1"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-1l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l", "-1"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+    assert !btk.filters.system.ls_flags_supported(["-S"])
+    assert !btk.filters.system.ls_flags_supported(["-t"])
+    assert !btk.filters.system.ls_flags_supported(["-lS"])
+    assert !btk.filters.system.ls_flags_supported(["-lt"])
+    assert !btk.filters.system.ls_flags_supported(["-1S"])
+    assert !btk.filters.system.ls_flags_supported(["-1t"])
+    assert !btk.filters.system.ls_flags_supported(["-c"])
+    assert !btk.filters.system.ls_flags_supported(["-u"])
+    assert !btk.filters.system.ls_flags_supported(["-v"])
+    assert !btk.filters.system.ls_flags_supported(["-X"])
+    assert !btk.filters.system.ls_flags_supported(["--sort=size"])
+    assert !btk.filters.system.ls_flags_supported(["--sort=time"])
+
+    let prefixed = "src/filters/system/ls.blood\nsrc/filters/system/find.blood\nsrc/filters/system/ lead.txt\n"
+    match btk.filters.system.filter_ls(ls_input(prefixed, ["-1"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < prefixed.len()
+            assert s == "src/filters/system/:\n  ls.blood\n  find.blood\n   lead.txt\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "ls fails closed on BSD/malformed formats, devices, CRLF, ANSI, invalid UTF-8, and non-zero exits" {
+    // BSD macOS `@` extended attribute marker
+    let bsd_attr = "total 8\n-rw-r--r--@ 1 dev staff 33 Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(bsd_attr, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Day-before-month localized / BSD date format
+    let bsd_date = "total 8\n-rw-r--r-- 1 dev users 33 30 Dec 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(bsd_date, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Human-readable size without -h flag
+    let unexpected_human = "total 8\n-rw-r--r-- 1 dev users 4.0K Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(unexpected_human, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Missing owner column (e.g. ls -lg)
+    let missing_col = "total 8\n-rw-r--r-- 1 users 33 Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(missing_col, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Character device major, minor columns
+    let dev_node = "crw-rw-rw- 1 root root 1, 3 Dec 29 23:26 /dev/null\n"
+    assert btk.filters.system.filter_ls(ls_input(dev_node, ["-l", "/dev/null"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Corrupt symlink missing ` -> `
+    let bad_link = "total 4\nlrwxrwxrwx 1 dev users 5 Dec 30 11:48 broken\n"
+    assert btk.filters.system.filter_ls(ls_input(bad_link, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Embedded newline inside filename
+    let embedded_nl = "total 8\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 line1\nline2\n"
+    assert btk.filters.system.filter_ls(ls_input(embedded_nl, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Duplicate entry name within a directory block (forged record or duplicate operand)
+    let dup_entry = "total 8\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(dup_entry, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Pre-split line budget enforcement (> 50,000 lines returns OutputTooLarge immediately)
+    let huge_lines = std.bytes.Bytes.with_capacity(100_004u64)
+    for _ in 0u64..50_002u64 {
+        huge_lines.push_bytes(b"a\n")
+    }
+    let args_budget: Vec<str> = Vec.new()
+    args_budget.push("-l")
+    let huge_in = btk.filters.FilterInput {
+        subcommand: "ls",
+        args: args_budget,
+        stdout: huge_lines.into_vec(),
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.system.filter_ls(huge_in) == .Passthrough { reason: .OutputTooLarge }
+
+    // CRLF
+    let crlf = "total 8\r\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\r\n"
+    assert btk.filters.system.filter_ls(ls_input(crlf, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Multi-byte UTF-8 in invalid mode/date columns must never trap on utf8_boundary
+    let utf8_bad_mode = "total 8\n日本語abcde 1 dev users 3 Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(utf8_bad_mode, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let utf8_bad_date = "total 8\n-rw-r--r-- 1 dev users 3 日本語 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(utf8_bad_date, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Non-zero exit (permission denied)
+    let valid_row = "total 8\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(valid_row, ["-l"], .Code { code: 2u8 })) == .Passthrough { reason: .NonZeroExit }
+
+    // Invalid UTF-8 and ANSI escapes
+    let bad_utf8: Vec<u8> = Vec.new()
+    bad_utf8.push_bytes(b"total 8\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 ")
+    bad_utf8.push(255u8)
+    bad_utf8.push(10u8)
+    let args_l: Vec<str> = Vec.new()
+    args_l.push("-l")
+    let bad_in = btk.filters.FilterInput {
+        subcommand: "ls",
+        args: args_l,
+        stdout: bad_utf8,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.system.filter_ls(bad_in) == .Passthrough { reason: .InvalidUtf8 }
+}
+
+test "ls handles large 250-entry listing with bounded allocation and significant shrinkage" {
+    let raw = std.text.Builder.new()
+    raw.push_line("total 1000")
+    for i in 0u64..250u64 {
+        raw.push_str("-rw-r--r-- 1 developer users 128 Dec 30 11:48 file_")
+        raw.push_u64(i)
+        raw.push_line(".txt")
+    }
+    let raw_text = raw.finish()
+    match btk.filters.system.filter_ls(ls_input(raw_text, ["-l"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() * 2u64 < raw_text.len()
+            assert s.contains("- 128 file_0.txt\n")
+            assert s.contains("- 128 file_249.txt\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "ls host verification accepts real entries and rejects forged non-existent rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-ls-host")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        std.sys.write_text("$root/a.txt", "hello\n")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+
+        let valid = "- 6 a.txt\nd 4096 sub\n"
+        assert btk.filters.system.verify_ls_on_host(["-l", root.clone()], btk.filters.str_to_bytes(valid).view_of())
+
+        // Forged newline row (`fake.txt` does not exist on disk) must fail host verification.
+        let forged = "- 6 a.txt\n- 0 fake.txt\n"
+        assert !btk.filters.system.verify_ls_on_host(["-l", root.clone()], btk.filters.str_to_bytes(forged).view_of())
+    }
+}

@@ -9,7 +9,31 @@ pub enum PassthroughReason {
     InvalidUtf8,
     BinaryOrControl,
     UnsupportedFormat,
+    OutputTooLarge,
     OutputExpanded,
+}
+
+/// Conservative pre-split processing budgets for M2 filters to prevent memory amplification
+/// under constrained virtual-memory limits (e.g. `ulimit -v 262144`).
+pub const MAX_FILTER_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_FILTER_LINES: u64 = 50_000u64
+
+/// Checks byte-size and newline-count budgets in a single zero-allocation scan BEFORE decoding
+/// or splitting captured stdout into per-line allocations.
+pub fn check_filter_budget(bytes: [u8]) -> std.Result<(), PassthroughReason> {
+    if bytes.len > MAX_FILTER_BYTES {
+        return .Err(.OutputTooLarge)
+    }
+    let lines: u64 = 0u64
+    for b in bytes {
+        if b == 10u8 {
+            lines += 1u64
+            if lines > MAX_FILTER_LINES {
+                return .Err(.OutputTooLarge)
+            }
+        }
+    }
+    .Ok(())
 }
 
 /// Pure, subprocess-free input passed to every filter.
@@ -83,6 +107,66 @@ pub fn clone_bytes(src: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(src.len)
     b.push_bytes(src)
     b.into_vec()
+}
+
+/// Returns true when `s` is non-empty and consists solely of ASCII decimal digits.
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when every byte in `s` is ASCII (`< 128`).
+pub fn is_all_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when `candidate` equals one of `operands` or is nested under one of them.
+/// Used to ensure pure text filters never mistake non-path lines (such as single-file `1:text`
+/// or embedded-newline continuations) for filesystem paths.
+pub fn path_matches_operands(candidate: str, operands: [str]) -> bool {
+    if candidate.len() == 0u64 {
+        return false
+    }
+    for op in operands {
+        if op.len() == 0u64 {
+            continue
+        }
+        if candidate == op {
+            return true
+        }
+        if op == "/" {
+            if candidate.starts_with("/") {
+                return true
+            }
+            continue
+        }
+        if op.ends_with("/") {
+            if candidate.starts_with(op) {
+                return true
+            }
+            continue
+        }
+        if candidate.len() > op.len()
+            && candidate.starts_with(op)
+            && candidate.byte(op.len()) == '/'
+        {
+            return true
+        }
+    }
+    false
 }
 
 /// Enforces the non-expansion invariant and preserves stderr unchanged.

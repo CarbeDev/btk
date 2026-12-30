@@ -6,6 +6,9 @@ fixture_git_env() {
     export HOME="$work/home"
     export XDG_CONFIG_HOME="$work/xdg_config"
     export XDG_DATA_HOME="$work/xdg_data"
+    export XDG_CACHE_HOME="$work/xdg_cache"
+    export XDG_STATE_HOME="$work/xdg_state"
+    unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE
     export GIT_CONFIG_NOSYSTEM=1
     export GIT_CONFIG_GLOBAL=/dev/null
     export GIT_CEILING_DIRECTORIES="$work"
@@ -17,7 +20,7 @@ fixture_git_env() {
     export GIT_COMMITTER_DATE="2026-12-30T10:00:00+00:00"
     export RTK_TELEMETRY_DISABLED=1
     export LC_ALL=C
-    mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+    mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 }
 
 fixture_init_repo() {
@@ -113,4 +116,59 @@ fixture_unborn_repo() {
 fixture_non_repo() {
     local dir="$1"
     mkdir -p "$dir"
+}
+
+# --- M2 filesystem and search fixture builders ---
+
+fixture_m2_tree() {
+    local dir="$1"
+    mkdir -p "$dir/src/sub" "$dir/docs"
+    printf 'alpha needle\nbeta bar\ngamma needle baz\n' >"$dir/src/a.txt"
+    printf 'needle line 1\nother\nneedle line 3\n' >"$dir/src/sub/b.txt"
+    printf 'src helper\n' >"$dir/src/helper.txt"
+    printf 'src extra\n' >"$dir/src/extra.txt"
+    printf 'doc needle\ndoc second needle\n' >"$dir/docs/readme.md"
+    ln -s a.txt "$dir/src/link_a"
+}
+
+fixture_m2_empty_dir() {
+    local dir="$1"
+    mkdir -p "$dir"
+}
+
+fixture_m2_unusual_dir() {
+    local dir="$1"
+    mkdir -p "$dir/sub"
+    printf 'needle space\nneedle space 2\n' >"$dir/sub/old file.txt"
+    printf 'needle lead\nneedle lead 2\n' >"$dir/sub/ lead.txt"
+    printf 'needle dash\nneedle dash 2\n' >"$dir/sub/-dash.txt"
+    printf 'needle one\nother\nneedle two\n' >"$dir/sub/café_日本語.txt"
+    ln -s "old file.txt" "$dir/sub/link space"
+}
+
+fixture_m2_large_dir() {
+    local dir="$1"
+    mkdir -p "$dir/src/alpha" "$dir/src/beta" "$dir/src/gamma" "$dir/src/delta"
+    local i
+    for i in $(seq 1 30); do
+        printf 'needle a %s\nneedle a %s extra\n' "$i" "$i" >"$dir/src/alpha/file_${i}.txt"
+        printf 'needle b %s\nneedle b %s extra\n' "$i" "$i" >"$dir/src/beta/file_${i}.txt"
+        printf 'needle c %s\nneedle c %s extra\n' "$i" "$i" >"$dir/src/gamma/file_${i}.txt"
+        printf 'needle d %s\nneedle d %s extra\n' "$i" "$i" >"$dir/src/delta/file_${i}.txt"
+    done
+}
+
+fixture_m2_denied_dir() {
+    local dir="$1"
+    mkdir -p "$dir/locked"
+    printf 'needle visible\n' >"$dir/visible.txt"
+    chmod 000 "$dir/locked"
+}
+
+fixture_m2_colon_dir() {
+    local dir="$1"
+    mkdir -p "$dir/7:1" "$dir/7:2"
+    printf '128\n' >"$dir/7:1/read_ahead_kb"
+    printf '128\n' >"$dir/7:2/read_ahead_kb"
+    printf '128\n128\n' >"$dir/a.txt"
 }
