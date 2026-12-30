@@ -536,6 +536,14 @@ git -C "$tmp/batch_repo" show HEAD:src/a.txt >"$tmp/raw_show_blob"
 expect_status 0 git -C "$tmp/batch_repo" show HEAD:src/a.txt
 cmp -s "$tmp/raw_show_blob" "$tmp/out" || fail_line "$LINENO"
 
+# Regression: a committed blob containing valid commit+diff text MUST pass through verbatim via `HEAD:<file>`.
+cp "$tmp/raw_show" "$tmp/batch_repo/src/saved_commit.txt"
+git -C "$tmp/batch_repo" add src/saved_commit.txt
+git -C "$tmp/batch_repo" commit -q -m "Add commit-shaped blob fixture"
+git -C "$tmp/batch_repo" show HEAD:src/saved_commit.txt >"$tmp/raw_show_commit_blob"
+expect_status 0 git -C "$tmp/batch_repo" show HEAD:src/saved_commit.txt
+cmp -s "$tmp/raw_show_commit_blob" "$tmp/out" || fail_line "$LINENO"
+
 for sflag in --stat --name-only --format=%H; do
     git -C "$tmp/batch_repo" show "$sflag" HEAD >"$tmp/raw_show_flag"
     expect_status 0 git -C "$tmp/batch_repo" show "$sflag" HEAD
@@ -543,7 +551,7 @@ for sflag in --stat --name-only --format=%H; do
 done
 
 # Create a resolved conflict merge commit whose `git show` emits `diff --cc`.
-git -C "$tmp/batch_repo" checkout -q -b side HEAD~1
+git -C "$tmp/batch_repo" checkout -q -b side HEAD~2
 printf 'line 1\nline 2\nline 3\nline 4 side\nline 5\nline 6\nline 7\n' >"$tmp/batch_repo/src/a.txt"
 git -C "$tmp/batch_repo" commit -q -am "Side edit"
 git -C "$tmp/batch_repo" checkout -q main

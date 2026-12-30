@@ -97,6 +97,9 @@ test "cli dispatches supported git subcommands and safe global flags" {
     // `git show` and `git grep` dispatch
     assert btk.cli.parse(make_argv(["git", "show", "HEAD"])) is .Filtered { filter: .GitShow, .. }
     assert btk.cli.parse(make_argv(["git", "-C", "/tmp/repo", "show", "-U3", "HEAD", "--", "README.md"])) is .Filtered { filter: .GitShow, .. }
+    assert btk.cli.parse(make_argv(["git", "show", "HEAD:README.md"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "show", ":README.md"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "show", "HEAD^{tree}:src"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "show", "--stat"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "show", "--name-only"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "show", "--format=%H"])) is .Passthrough { .. }

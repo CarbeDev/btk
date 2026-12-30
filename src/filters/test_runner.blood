@@ -15,11 +15,16 @@ priv fn ascii_lower_copy(s: str) -> str {
     }
 }
 
-priv fn strip_leading_spaces(s: str) -> str {
+priv fn count_leading_spaces(s: str) -> u64 {
     let k: u64 = 0u64
     while k < s.len() && s.byte(k) == ' ' {
         k += 1u64
     }
+    k
+}
+
+priv fn strip_leading_spaces(s: str) -> str {
+    let k = count_leading_spaces(s)
     s[k..s.len()].clone()
 }
 
@@ -140,9 +145,85 @@ priv fn is_pytest_passing(line: str) -> bool {
     pct.len() >= 1u64 && pct.len() <= 3u64 && is_ascii_digits(pct)
 }
 
-/// Jest / Vitest / Node spec reporter: indented `✓ <name>` or `✔ <name>` passing lines
-priv fn is_checkmark_passing(line: str) -> bool {
-    if line.len() == 0u64 || (line.byte(0u64) != ' ' && line.byte(0u64) != '\t') {
+/// Returns true when `line` contains a suite/file test-count summary such as `(12 tests)` or
+/// `(1 test)` so Vitest/Jest file summaries are never treated as individual passing test lines.
+priv fn has_test_count_summary(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if line.byte(i) == '(' {
+            let j = i + 1u64
+            while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' {
+                j += 1u64
+            }
+            if j > i + 1u64 && j < n {
+                // `line.byte(j)` is ASCII (loop stopped at non-digit); check `" test"` suffix safely.
+                if j + 5u64 <= n
+                    && line.byte(j) == ' '
+                    && line.byte(j + 1u64) == 't'
+                    && line.byte(j + 2u64) == 'e'
+                    && line.byte(j + 3u64) == 's'
+                    && line.byte(j + 4u64) == 't'
+                {
+                    if j + 5u64 < n && (line.byte(j + 5u64) == ')' || line.byte(j + 5u64) == 's' || line.byte(j + 5u64) == ' ') {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns true when the output contains recognizable Jest, Vitest, or Node `--test` spec
+/// framing lines, preventing arbitrary indented checkmark diagnostics from non-test tools
+/// from being dropped.
+priv fn has_checkmark_runner_context(lines: [str]) -> bool {
+    for line in lines {
+        let trimmed = strip_leading_spaces(line)
+        // Jest framing
+        if line.starts_with("PASS ")
+            || line.starts_with("FAIL ")
+            || line.starts_with("Test Suites: ")
+            || line.starts_with("Tests:")
+        {
+            return true
+        }
+        // Vitest framing (file summaries with `(N tests)`, `Test Files`, `Tests  `, `RUN  v`)
+        if trimmed.starts_with("Test Files ")
+            || trimmed.starts_with("Tests  ")
+            || line.starts_with(" RUN  ")
+            || line.starts_with(" ❯ ")
+            || ((line.starts_with(" ✓ ") || line.starts_with(" ✔ ")) && has_test_count_summary(line))
+        {
+            return true
+        }
+        // Node `--test` spec reporter framing
+        if trimmed.starts_with("▶ ")
+            || line.starts_with("ℹ tests ")
+            || line.starts_with("ℹ pass ")
+            || line.starts_with("ℹ fail ")
+            || trimmed.starts_with("✖ ")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Jest / Vitest / Node spec reporter: individual passing test lines indented by at least 2 spaces
+/// (or a tab) starting with `✓ ` or `✔ `. Preserves 1-space Vitest file summaries (` ✓ file (N tests)`),
+/// any line containing a `(N tests)`/`(N test)` count summary, and arbitrary non-test checkmark lines
+/// when no Jest/Vitest/Node runner framing is present.
+priv fn is_checkmark_passing(line: str, allow_checkmarks: bool) -> bool {
+    if !allow_checkmarks {
+        return false
+    }
+    if !(line.starts_with("  ") || line.starts_with("\t")) {
+        return false
+    }
+    if has_test_count_summary(line) {
         return false
     }
     let trimmed = strip_leading_indent(line)
@@ -156,18 +237,64 @@ priv fn is_checkmark_passing(line: str) -> bool {
     trimmed[4u64..trimmed.len()].trim().len() > 0u64
 }
 
-priv fn is_passing_test_line(line: str) -> bool {
+priv fn is_passing_test_line(line: str, allow_checkmarks: bool) -> bool {
     is_cargo_passing(line)
         || is_go_passing(line)
         || is_tap_ok_passing(line)
         || is_pytest_passing(line)
-        || is_checkmark_passing(line)
+        || is_checkmark_passing(line, allow_checkmarks)
+}
+
+/// Returns true when `line` starts a sticky failure/diagnostic section whose subsequent lines
+/// must be preserved verbatim (Cargo `failures:` / `successes:` / `---- ... stdout|stderr ----`,
+/// pytest `=== FAILURES|ERRORS|warnings summary|short test summary info ===`, Jest
+/// `Summary of all failing tests`, and Vitest `⎯⎯⎯ Failed ...` banners).
+priv fn starts_sticky_diag_section(line: str) -> bool {
+    // Cargo failure / captured-output sections
+    if line == "failures:" || line == "successes:" {
+        return true
+    }
+    if line.starts_with("---- ") && (line.ends_with(" stdout ----") || line.ends_with(" stderr ----")) {
+        return true
+    }
+    // Pytest diagnostic / failure / summary sections
+    if line.starts_with("===") && line.ends_with("===") {
+        if line.contains(" FAILURES ")
+            || line.contains(" ERRORS ")
+            || line.contains(" warnings summary ")
+            || line.contains(" short test summary info ")
+        {
+            return true
+        }
+    }
+    // Jest final failure summary
+    if line == "Summary of all failing tests" {
+        return true
+    }
+    // Vitest failure / unhandled error banners
+    if line.starts_with("⎯⎯⎯")
+        && (line.contains("Failed Tests")
+            || line.contains("Failed Suites")
+            || line.contains("Unhandled Errors"))
+    {
+        return true
+    }
+    false
+}
+
+/// Returns true when `line` enters a Jest/Vitest per-file or per-test failure detail block.
+priv fn starts_jest_fail_block(line: str) -> bool {
+    line.starts_with("FAIL ")
+        || line.starts_with(" FAIL  ")
+        || line.starts_with("  ● ")
+        || line.starts_with("● ")
 }
 
 /// Generic fail-closed test runner stdout filter for `btk test <cmd...>`.
 /// Drops only strictly recognized passing-test lines (Cargo, Go `-v`, TAP / Node `--test`,
-/// pytest `-v`, Jest / Vitest), never drops lines containing failure/error/warning/panic markers,
-/// and filters stdout on BOTH exit 0 and non-zero normal exit codes so failing runs keep 100% of
+/// pytest `-v`, Jest / Vitest), preserves all failure/diagnostic sections and suite/file
+/// summaries verbatim, never drops lines containing failure/error/warning/panic markers, and
+/// filters stdout on BOTH exit 0 and non-zero normal exit codes so failing runs keep 100% of
 /// failure output, stderr, and the exact exit code while omitting passing noise.
 /// Falls back to exact raw stdout if 0 passing lines match, on signaled exit, on NUL/ESC/CR/
 /// invalid UTF-8, on over-budget output (>8 MiB or >50,000 lines), or if output does not shrink.
@@ -194,10 +321,55 @@ pub fn filter_test_runner(input: FilterInput) -> FilterOutcome {
         return .Passthrough { reason: .EmptyOutput }
     }
 
+    let allow_checkmarks = has_checkmark_runner_context(lines.view_of())
     let out = std.text.Builder.with_capacity(text.len())
     let omitted: u64 = 0u64
+    let in_sticky_diag = false
+    let in_jest_fail_block = false
+    let in_tap_yaml = false
+    let tap_yaml_indent: u64 = 0u64
+
     for line in lines {
-        if !has_danger_signal(line) && is_passing_test_line(line) {
+        if in_sticky_diag {
+            out.push_line(line)
+            continue
+        }
+        if in_tap_yaml {
+            out.push_line(line)
+            let sp = count_leading_spaces(line)
+            if sp == tap_yaml_indent && strip_leading_spaces(line) == "..." {
+                in_tap_yaml = false
+            }
+            continue
+        }
+        if starts_sticky_diag_section(line) {
+            in_sticky_diag = true
+            out.push_line(line)
+            continue
+        }
+        // TAP indented YAML diagnostic block (`  ---` ... `  ...`)
+        if line.starts_with("  ") && strip_leading_spaces(line) == "---" {
+            in_tap_yaml = true
+            tap_yaml_indent = count_leading_spaces(line)
+            out.push_line(line)
+            continue
+        }
+        if starts_jest_fail_block(line) {
+            in_jest_fail_block = true
+            out.push_line(line)
+            continue
+        }
+        if in_jest_fail_block {
+            if line.starts_with("PASS ") {
+                in_jest_fail_block = false
+                out.push_line(line)
+                continue
+            }
+            out.push_line(line)
+            continue
+        }
+
+        if !has_danger_signal(line) && is_passing_test_line(line, allow_checkmarks) {
             omitted += 1u64
         } else {
             out.push_line(line)

@@ -317,6 +317,11 @@ priv fn show_flags_supported(args: [str]) -> bool {
             continue
         }
         if !a.starts_with("-") {
+            // Colon-bearing object selectors (`HEAD:file`, `:path`, `rev^{tree}:path`) address
+            // blobs or trees whose raw content could resemble commit/diff text; pass through.
+            if a.contains(":") {
+                return false
+            }
             i += 1u64
             continue
         }

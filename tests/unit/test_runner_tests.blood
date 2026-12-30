@@ -195,3 +195,95 @@ test "btk test falls back on unrecognized output, non-shrinking output, signaled
     }
     assert btk.filters.filter_test_runner(bad_in) == .Passthrough { reason: .InvalidUtf8 }
 }
+
+test "btk test preserves Vitest file summaries and non-test indented checkmark diagnostics" {
+    // Vitest run with top-level file summaries (` ✓ src/example.test.ts (12 tests) 42ms`) and
+    // indented individual tests: file summaries MUST be preserved while individual tests drop.
+    let vitest_out = " RUN  v2.1.0 /repo\n\n ✓ src/example.test.ts (12 tests) 42ms\n   ✓ adds positive numbers 1ms\n   ✓ subtracts positive numbers 1ms\n   ✓ multiplies positive numbers 2ms\n ✓ src/single.test.ts (1 test) 5ms\n  ✓ src/indented_summary.test.ts (3 tests) 8ms\n\n Test Files  2 passed (2)\n      Tests  13 passed (13)\n"
+    match btk.filters.filter_test_runner(test_input(vitest_out, "", .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < vitest_out.len()
+            assert s.contains(" ✓ src/example.test.ts (12 tests) 42ms\n")
+            assert s.contains(" ✓ src/single.test.ts (1 test) 5ms\n")
+            assert s.contains("  ✓ src/indented_summary.test.ts (3 tests) 8ms\n")
+            assert !s.contains("adds positive numbers")
+            assert !s.contains("subtracts positive numbers")
+            assert !s.contains("multiplies positive numbers")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Vitest summary-only output (no individual test lines) must NOT drop any file summaries -> passthrough.
+    let vitest_summary_only = " RUN  v2.1.0 /repo\n\n ✓ src/alpha.test.ts (12 tests) 42ms\n ✓ src/beta.test.ts (8 tests) 19ms\n ✓ src/gamma.test.ts (5 tests) 11ms\n\n Test Files  3 passed (3)\n"
+    assert btk.filters.filter_test_runner(test_input(vitest_summary_only, "", .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Arbitrary non-test checkmark diagnostics (no Jest/Vitest/Node runner framing) -> passthrough verbatim.
+    let doctor_out = "Checking environment...\n  ✓ Node.js v20.11.0 installed\n  ✓ Git 2.45.0 installed\n  ✓ Dependencies up to date\n  ✔ Config file valid\nAll checks complete.\n"
+    assert btk.filters.filter_test_runner(test_input(doctor_out, "", .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+}
+
+test "btk test preserves passing-looking lines inside Cargo, pytest, TAP YAML, and Jest/Vitest failure diagnostics" {
+    // Cargo: captured stdout inside `failures:` / `---- foo stdout ----` containing `test example ... ok`
+    let cargo_diag = "running 4 tests\ntest unit::one ... ok\ntest unit::two ... ok\ntest unit::three ... ok\ntest unit::runner_check ... FAILED\n\nfailures:\n\n---- unit::runner_check stdout ----\ncaptured output from nested harness:\ntest example ... ok\ntest nested_two ... ok\nassertion left != right\n\nfailures:\n    unit::runner_check\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored\n"
+    match btk.filters.filter_test_runner(test_input(cargo_diag, "", .Code { code: 101u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < cargo_diag.len()
+            assert !s.contains("test unit::one ... ok")
+            assert !s.contains("test unit::two ... ok")
+            assert !s.contains("test unit::three ... ok")
+            // Everything inside `failures:` / `---- ... stdout ----` preserved verbatim!
+            assert s.contains("---- unit::runner_check stdout ----\ncaptured output from nested harness:\ntest example ... ok\ntest nested_two ... ok\nassertion left != right\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Pytest: passing-looking lines inside `=== FAILURES ===` / `=== short test summary info ===` preserved verbatim
+    let pytest_diag = "tests/test_a.py::test_one PASSED                                         [ 25%]\ntests/test_a.py::test_two PASSED                                         [ 50%]\ntests/test_a.py::test_three PASSED                                       [ 75%]\ntests/test_a.py::test_boom FAILED                                        [100%]\n=================================== FAILURES ===================================\n__________________________________ test_boom ___________________________________\nCaptured stdout call:\ntests/nested.py::test_inner PASSED [100%]\ntest inner_cargo ... ok\nassert 1 == 2\n=========================== short test summary info ============================\nFAILED tests/test_a.py::test_boom - AssertionError\n"
+    match btk.filters.filter_test_runner(test_input(pytest_diag, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < pytest_diag.len()
+            assert !s.contains("tests/test_a.py::test_one PASSED")
+            assert s.contains("Captured stdout call:\ntests/nested.py::test_inner PASSED [100%]\ntest inner_cargo ... ok\nassert 1 == 2\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // TAP: indented YAML diagnostic block (`  ---` ... `  ...`) under `not ok` preserves embedded `ok N` lines,
+    // while genuine TAP `ok N` lines before and after the block are still omitted.
+    let tap_diag = "TAP version 13\nok 1 - adds positive integers\nok 2 - subtracts positive integers\nnot ok 3 - verifies nested runner output\n  ---\n  message: mismatch\n  stdout: |\n    ok 1 - embedded tap line\n    test embedded ... ok\n  ...\nok 4 - multiplies positive integers\n1..4\n# tests 4\n# pass 3\n# fail 1\n"
+    match btk.filters.filter_test_runner(test_input(tap_diag, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < tap_diag.len()
+            assert !s.contains("ok 1 - adds positive integers")
+            assert !s.contains("ok 2 - subtracts positive integers")
+            assert !s.contains("ok 4 - multiplies positive integers")
+            assert s.contains("  ---\n  message: mismatch\n  stdout: |\n    ok 1 - embedded tap line\n    test embedded ... ok\n  ...\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Jest: `FAIL` / `● ` / `Summary of all failing tests` blocks preserve embedded checkmark lines verbatim
+    let jest_diag = "PASS src/alpha.test.ts\n  math helpers\n    ✓ adds two numbers cleanly (2 ms)\n    ✓ subtracts two numbers cleanly (1 ms)\n    ✓ multiplies two numbers cleanly (1 ms)\nFAIL src/beta.test.ts\n  ● reporter output › renders checklist\n    Expected:\n      ✓ embedded expected check\n    Received:\n      ✓ embedded received check\nSummary of all failing tests\nFAIL src/beta.test.ts\n  ● reporter output › renders checklist\n    ✓ summary diagnostic check\nTest Suites: 1 failed, 1 passed, 2 total\n"
+    match btk.filters.filter_test_runner(test_input(jest_diag, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < jest_diag.len()
+            assert !s.contains("✓ adds two numbers cleanly")
+            assert s.contains("      ✓ embedded expected check\n")
+            assert s.contains("      ✓ embedded received check\n")
+            assert s.contains("    ✓ summary diagnostic check\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}

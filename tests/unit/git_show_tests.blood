@@ -47,14 +47,26 @@ test "git show handles multiple commits, metadata-only renames, empty commits, a
 }
 
 test "git show fails closed on blob/tree/tag shows, merge combined diffs, unsupported flags, and non-zero exit" {
-    // Blob show (e.g. `git show HEAD:README.md`)
+    // Colon-bearing object selectors (`HEAD:file`, `:path`, `rev^{tree}:path`) are rejected up front
+    // so even a blob whose content looks like a real commit + diff passes through verbatim.
+    let commit_shaped_blob = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c (HEAD -> main)\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Stored fixture commit\n\ndiff --git a/src/a.blood b/src/a.blood\nindex 1111111..2222222 100644\n--- a/src/a.blood\n+++ b/src/a.blood\n@@ -1 +1 @@\n-old\n+new\n"
+    assert !btk.filters.git.flags_supported(.Show, ["HEAD:fixture.txt"])
+    assert !btk.filters.git.flags_supported(.Show, [":fixture.txt"])
+    assert !btk.filters.git.flags_supported(.Show, ["0:src/a.blood"])
+    assert !btk.filters.git.flags_supported(.Show, ["HEAD^{tree}:src"])
+    assert btk.filters.git.filter_show(show_input(commit_shaped_blob, ["HEAD:fixture.txt"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    // Colon in pathspec AFTER `--` remains allowed for commit shows.
+    assert btk.filters.git.flags_supported(.Show, ["HEAD", "--", "dir/file:name.txt"])
+
+    // Raw blob/tree/tag content also fails closed on output structure even without a `:` selector.
     let blob = "# BTK — Blood Token Killer\n\nSome content.\n"
-    assert btk.filters.git.filter_show(show_input(blob, ["HEAD:README.md"], .Code { code: 0u8 }))
+    assert btk.filters.git.filter_show(show_input(blob, ["abc1234"], .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFormat }
 
-    // Tree show (`git show HEAD:src`)
-    let tree = "tree HEAD:src\n\ncli/\nexecution/\nfilters/\n"
-    assert btk.filters.git.filter_show(show_input(tree, ["HEAD:src"], .Code { code: 0u8 }))
+    // Tree show (`git show <tree-oid>`)
+    let tree = "tree abc1234\n\ncli/\nexecution/\nfilters/\n"
+    assert btk.filters.git.filter_show(show_input(tree, ["abc1234"], .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFormat }
 
     // Annotated tag show (`git show v0.1.0`)
