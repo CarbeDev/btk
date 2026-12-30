@@ -29,8 +29,6 @@ priv fn is_allowed_ls_short_char(b: u8) -> bool {
         || b == 'h'
         || b == 'F'
         || b == 'r'
-        || b == 't'
-        || b == 'S'
 }
 
 priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {

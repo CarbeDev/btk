@@ -160,7 +160,26 @@ for tool in grep rg; do
         cmp -s "$tmp/raw_alias.out" "$tmp/btk_alias.out"
     done
 done
-echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, /dev/stdin, /dev/fd/0, /proc/self/fd/0, exit 1)'
+
+# grep -R / --dereference-recursive can follow symlinks to /dev/stdin inside a directory -> passthrough.
+mkdir -p "$tmp/m2_grep_R"
+ln -s /dev/stdin "$tmp/m2_grep_R/in"
+for rflag in -Rn --dereference-recursive; do
+    raw_rc=0
+    if [[ "$rflag" == "-Rn" ]]; then
+        printf 'needle\n' | grep -Rn needle "$tmp/m2_grep_R" >"$tmp/raw_gR.out" 2>"$tmp/raw_gR.err" || raw_rc=$?
+        btk_rc=0
+        printf 'needle\n' | build/btk grep -Rn needle "$tmp/m2_grep_R" >"$tmp/btk_gR.out" 2>"$tmp/btk_gR.err" || btk_rc=$?
+    else
+        printf 'needle\n' | grep --dereference-recursive -n needle "$tmp/m2_grep_R" >"$tmp/raw_gR.out" 2>"$tmp/raw_gR.err" || raw_rc=$?
+        btk_rc=0
+        printf 'needle\n' | build/btk grep --dereference-recursive -n needle "$tmp/m2_grep_R" >"$tmp/btk_gR.out" 2>"$tmp/btk_gR.err" || btk_rc=$?
+    fi
+    [[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 && ! -s "$tmp/btk_gR.err" ]]
+    cmp -s "$tmp/raw_gR.out" "$tmp/btk_gR.out"
+    grep -qF "$tmp/m2_grep_R/in:1:needle" "$tmp/btk_gR.out"
+done
+echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, /dev/stdin, /dev/fd/0, /proc/self/fd/0, grep -R, exit 1)'
 
 # 1b. Host env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l conflict.
 printf -- '--vimgrep\n' >"$tmp/rg_vimgrep.conf"
@@ -197,7 +216,21 @@ for conflict_flags in -l1 -1l; do
     expect_status 0 ls "$conflict_flags" "$tmp/m2/sub"
     cmp -s "$tmp/raw_ls_conf" "$tmp/out"
 done
-echo 'PASS M2 env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l passthrough'
+
+# Non-default ls sort flags (-S, -t, -lS, -lt, --sort=*) must preserve exact sort order via passthrough.
+mkdir -p "$tmp/m2_sort/dir_alpha" "$tmp/m2_sort/dir_beta"
+printf 'small\n' >"$tmp/m2_sort/dir_alpha/small.txt"
+printf '012345678901234567890123456789\n' >"$tmp/m2_sort/dir_alpha/big.txt"
+printf '0123456789012345\n' >"$tmp/m2_sort/dir_beta/medium.txt"
+touch -d '2026-01-01 00:00:00' "$tmp/m2_sort/dir_alpha/small.txt"
+touch -d '2026-01-02 00:00:00' "$tmp/m2_sort/dir_beta/medium.txt"
+touch -d '2026-01-03 00:00:00' "$tmp/m2_sort/dir_alpha/big.txt"
+for sort_flag in -S -t -lS -lt --sort=size --sort=time; do
+    ls "$sort_flag" "$tmp/m2_sort/dir_alpha/small.txt" "$tmp/m2_sort/dir_alpha/big.txt" "$tmp/m2_sort/dir_beta/medium.txt" >"$tmp/raw_ls_sort"
+    expect_status 0 ls "$sort_flag" "$tmp/m2_sort/dir_alpha/small.txt" "$tmp/m2_sort/dir_alpha/big.txt" "$tmp/m2_sort/dir_beta/medium.txt"
+    cmp -s "$tmp/raw_ls_sort" "$tmp/out"
+done
+echo 'PASS M2 env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE), ls -l1/-1l, and ls -S/-t passthrough'
 
 # 1c. Colon-containing paths (e.g. 7:1/read_ahead_kb, single-match c:1:d.txt) and single-file / fd content preservation.
 mkdir -p "$tmp/m2_colon/7:1" "$tmp/m2_colon/7:2" "$tmp/m2_single"
@@ -367,22 +400,26 @@ done
 ls -l "$tmp/m2_large/pkg" >"$tmp/raw_l_ls"
 expect_status 0 ls -l "$tmp/m2_large/pkg"
 [[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_ls")" ]]
-grep -qF 'item_1.txt' "$tmp/out" && grep -qF 'item_150.txt' "$tmp/out"
+grep -qF 'item_1.txt' "$tmp/out"
+grep -qF 'item_150.txt' "$tmp/out"
 
 find "$tmp/m2_large" -type f >"$tmp/raw_l_find"
 expect_status 0 find "$tmp/m2_large" -type f
 [[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_find")" ]]
-grep -qF 'item_1.txt' "$tmp/out" && grep -qF 'item_150.txt' "$tmp/out"
+grep -qF 'item_1.txt' "$tmp/out"
+grep -qF 'item_150.txt' "$tmp/out"
 
 grep -rn needle "$tmp/m2_large" >"$tmp/raw_l_grep"
 expect_status 0 grep -rn needle "$tmp/m2_large"
 [[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_grep")" ]]
-grep -qF 'needle row 1 a' "$tmp/out" && grep -qF 'needle row 150 b' "$tmp/out"
+grep -qF 'needle row 1 a' "$tmp/out"
+grep -qF 'needle row 150 b' "$tmp/out"
 
 rg -n needle "$tmp/m2_large" >"$tmp/raw_l_rg"
 expect_status 0 rg -n needle "$tmp/m2_large"
 [[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_rg")" ]]
-grep -qF 'needle row 1 a' "$tmp/out" && grep -qF 'needle row 150 b' "$tmp/out"
+grep -qF 'needle row 1 a' "$tmp/out"
+grep -qF 'needle row 150 b' "$tmp/out"
 echo 'PASS M2 unusual filenames, embedded-newline fail-closed, and large-output compression'
 
 tests/differential/run_conformance.sh

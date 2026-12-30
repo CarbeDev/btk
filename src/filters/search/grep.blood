@@ -9,17 +9,18 @@ priv fn is_allowed_grep_short_char(b: u8) -> bool {
         || b == 'v'
         || b == 'H'
         || b == 'r'
-        || b == 'R'
 }
 
 /// Parses `grep` arguments against a strict conservative allowlist.
 /// Guarantees zero stdin capture and unambiguous line-numbered parsing:
 /// - Requires `-n` / `--line-number` (non-`-n` searches pass through directly).
+/// - Rejects `-R` / `--dereference-recursive` because symlink dereferencing inside directories
+///   can read symlinks pointing to `/dev/stdin` or `/dev/fd/0`.
 /// - Rejects missing path operands, bare `-` (before or after `--`), stdin/fd aliases
 ///   (`/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`), `-f`/`--file*`, and any
 ///   machine-readable/context/count/unsupported flag.
-/// - Requires filename-prefix eligibility (`-H`/`--with-filename`, `-r`/`-R`, or >= 2 paths);
-///   single-path `-r`/`-R` without `-H` is additionally verified to be a directory on the host.
+/// - Requires filename-prefix eligibility (`-H`/`--with-filename`, `-r`, or >= 2 paths);
+///   single-path `-r` without `-H` is additionally verified to be a directory on the host.
 pub fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
     let has_line_number = false
     let has_with_filename = false
@@ -52,7 +53,7 @@ pub fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
             } else if a == "--with-filename" {
                 has_with_filename = true
                 i += 1u64
-            } else if a == "--recursive" || a == "--dereference-recursive" {
+            } else if a == "--recursive" {
                 has_recursive = true
                 i += 1u64
             } else if a == "--ignore-case"
@@ -99,7 +100,7 @@ pub fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
                     has_line_number = true
                 } else if b == 'H' {
                     has_with_filename = true
-                } else if b == 'r' || b == 'R' {
+                } else if b == 'r' {
                     has_recursive = true
                 }
             }

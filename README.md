@@ -118,7 +118,7 @@ re-executing the child.
 
 - **`ls`**:
   - Supported: default, `-1`, `-l`, `-a`/`--all`, `-A`/`--almost-all`,
-    `-h`/`--human-readable`, `-F`/`--classify`, `-r`/`--reverse`, `-t`, `-S`,
+    `-h`/`--human-readable`, `-F`/`--classify`, `-r`/`--reverse`,
     `--color=never`, `--color=none`, `--`, and path operands (when `TIME_STYLE`
     and `QUOTING_STYLE` are unset/empty, and `-l` is not combined with `-1`).
     Compresses strictly validated GNU/POSIX long listings (`-l`, `-la`, `-lh`,
@@ -126,9 +126,10 @@ re-executing the child.
     `<type> <size> <name>` preserving exact filenames (spaces, leading spaces,
     leading dashes, Unicode, symlinks), and groups multi-path single-column
     listings by directory prefix when strictly smaller.
-  - Passthrough: conflicting `-l` + `-1` selectors (`-l1`, `-1l`), non-empty
-    `TIME_STYLE` or `QUOTING_STYLE` env vars, `-Z`, `--zero`, `--dired`,
-    `-b`/`--escape`, `-Q`/`--quote-name`, `--quoting-style=*`,
+  - Passthrough: conflicting `-l` + `-1` selectors (`-l1`, `-1l`), explicit
+    sort options (`-S`, `-t`, `-c`, `-u`, `-v`, `-X`, `--sort=*`, and combined
+    forms), non-empty `TIME_STYLE` or `QUOTING_STYLE` env vars, `-Z`, `--zero`,
+    `--dired`, `-b`/`--escape`, `-Q`/`--quote-name`, `--quoting-style=*`,
     `--color[=always|auto]`, `-i`/`--inode`, `-s`/`--size`, `-R`/`--recursive`,
     `-m`, `-x`, `-C`, `-d`/`--directory`, `--full-time`, `--time-style=*`,
     `-g`, `-o`, `-n`, bare `-` (before `--`), `--help`, BSD `@` attributes /
@@ -161,21 +162,22 @@ re-executing the child.
   - Supported: line-numbered (`-n`/`--line-number`) searches with explicit
     non-stdin/fd path operand(s) where filename prefixes are guaranteed
     (`-H`/`--with-filename`, 2+ path operands, or a single verified directory
-    with `-r`/`-R`/`--recursive`/`--dereference-recursive`), when
-    `GREP_OPTIONS` is unset/empty, plus `-i`/`--ignore-case`,
-    `-F`/`--fixed-strings`, `-E`/`--extended-regexp`, `-w`/`--word-regexp`,
-    `-v`/`--invert-match`, `-e <PAT>`/`--regexp[= ]<PAT>`, `--color=never`,
-    `--colour=never`, `--`. Groups matches under `<path>:\n  <line>:<text>`.
+    with `-r`/`--recursive`), when `GREP_OPTIONS` is unset/empty, plus
+    `-i`/`--ignore-case`, `-F`/`--fixed-strings`, `-E`/`--extended-regexp`,
+    `-w`/`--word-regexp`, `-v`/`--invert-match`, `-e <PAT>`/`--regexp[= ]<PAT>`,
+    `--color=never`, `--colour=never`, `--`. Groups matches under
+    `<path>:\n  <line>:<text>`.
   - Passthrough: ANY stdin/fd-reading invocation (no path operand, bare `-`
     before or after `--`, `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`,
-    FIFOs/devices, symlinks to stdin/fd paths, `-f`/`--file*`), non-empty
-    `GREP_OPTIONS`, searches without `-n`/`--line-number`, single regular files
-    without `-H` (even with `-r`), `-l`/`--files-with-matches`,
-    `-L`/`--files-without-match`, `-c`/`--count`, `-o`/`--only-matching`,
-    `-Z`/`--null`, `-z`/`--null-data`, `-b`/`--byte-offset`, `-A`/`-B`/`-C`
-    context flags, `--color=always`, colon-ambiguous paths, outputs exceeding
-    the 8 MiB / 50,000-line budget, non-zero exits (`1` / `2`), and any other
-    unrecognized flag.
+    FIFOs/devices, symlinks to stdin/fd paths, `-f`/`--file*`), `-R` /
+    `--dereference-recursive` (which can dereference symlinks to stdin inside
+    directories), non-empty `GREP_OPTIONS`, searches without
+    `-n`/`--line-number`, single regular files without `-H` (even with `-r`),
+    `-l`/`--files-with-matches`, `-L`/`--files-without-match`, `-c`/`--count`,
+    `-o`/`--only-matching`, `-Z`/`--null`, `-z`/`--null-data`,
+    `-b`/`--byte-offset`, `-A`/`-B`/`-C` context flags, `--color=always`,
+    colon-ambiguous paths, outputs exceeding the 8 MiB / 50,000-line budget,
+    non-zero exits (`1` / `2`), and any other unrecognized flag.
 - **`rg` (ripgrep)**:
   - Supported: line-numbered (`-n`/`--line-number`) searches with explicit
     non-stdin/fd path operand(s) where filename prefixes are guaranteed

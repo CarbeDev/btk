@@ -207,7 +207,9 @@ including `git diff` with bare `-` (even after `--`), `grep`/`rg` without an
 explicit path operand, bare `-` (before or after `--`), `/dev/stdin`,
 `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`, FIFOs/devices, symlinks targeting
 stdin/fd paths, or `-f`/`--file*` — routes directly to zero-buffering
-`run_passthrough`. Host environment guards also route `rg` to passthrough when
+`run_passthrough`. `grep -R`/`--dereference-recursive` also routes directly to
+`run_passthrough` because symlink dereferencing inside directories can read a
+symlink pointing to stdin. Host environment guards also route `rg` to passthrough when
 `RIPGREP_CONFIG_PATH` is set and non-empty, `grep` when `GREP_OPTIONS` is set
 and non-empty, and `ls` when `TIME_STYLE` or `QUOTING_STYLE` is set and
 non-empty. Similarly, ANY `find` action with side effects (`-exec`, `-execdir`,

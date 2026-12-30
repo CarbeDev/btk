@@ -51,10 +51,22 @@ test "ls handles empty output, empty dir fallback, bare single-column fallback, 
     assert btk.filters.system.filter_ls(ls_input("", ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .EmptyOutput }
     assert btk.filters.system.filter_ls(ls_input("total 0\n", ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
     assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\nsub\n", [], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
-    // Conflicting format selectors (`-l` with `-1`) fail closed via UnsupportedFlags.
+    // Conflicting format selectors (`-l` with `-1`) and non-default sort flags fail closed via UnsupportedFlags.
     assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l1"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
     assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-1l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
     assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l", "-1"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+    assert !btk.filters.system.ls_flags_supported(["-S"])
+    assert !btk.filters.system.ls_flags_supported(["-t"])
+    assert !btk.filters.system.ls_flags_supported(["-lS"])
+    assert !btk.filters.system.ls_flags_supported(["-lt"])
+    assert !btk.filters.system.ls_flags_supported(["-1S"])
+    assert !btk.filters.system.ls_flags_supported(["-1t"])
+    assert !btk.filters.system.ls_flags_supported(["-c"])
+    assert !btk.filters.system.ls_flags_supported(["-u"])
+    assert !btk.filters.system.ls_flags_supported(["-v"])
+    assert !btk.filters.system.ls_flags_supported(["-X"])
+    assert !btk.filters.system.ls_flags_supported(["--sort=size"])
+    assert !btk.filters.system.ls_flags_supported(["--sort=time"])
 
     let prefixed = "src/filters/system/ls.blood\nsrc/filters/system/find.blood\nsrc/filters/system/ lead.txt\n"
     match btk.filters.system.filter_ls(ls_input(prefixed, ["-1"], .Code { code: 0u8 })) {
