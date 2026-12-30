@@ -7,10 +7,11 @@ scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
 
 HOST_OS="$(uname -s)"
-if [[ "$HOST_OS" == "Darwin" && "${BTK_MACOS_DIAG:-1}" == "1" ]]; then
-    bash scripts/diag_macos.sh
+
+fail_line() {
+    echo "FAIL: scripts/test.sh:$1" >&2
     exit 1
-fi
+}
 
 byte_size() {
     wc -c <"$1" | tr -d '[:space:]'
@@ -72,11 +73,11 @@ echo 'PASS literal argv including empty and non-UTF-8 arguments, exit 0'
 
 expect_status 143 sh -c 'kill -TERM $$'
 expect_status 2
-[[ -s $tmp/err && ! -s $tmp/out ]]
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 bypass
-[[ -s $tmp/err && ! -s $tmp/out ]]
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 127 "$tmp/missing"
-[[ -s $tmp/err && ! -s $tmp/out ]]
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 echo 'PASS SIGTERM, usage, bare bypass, and missing executable'
 
 expect_status 0 --help
@@ -125,7 +126,7 @@ raw_rc=0
 git -C / diff -- - "$PWD/README.md" <"$PWD/README.md" >"$tmp/raw_stdin_eq.out" 2>"$tmp/raw_stdin_eq.err" || raw_rc=$?
 btk_rc=0
 build/btk git -C / diff -- - "$PWD/README.md" <"$PWD/README.md" >"$tmp/btk_stdin_eq.out" 2>"$tmp/btk_stdin_eq.err" || btk_rc=$?
-[[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" ]]
+[[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" ]] || fail_line "$LINENO"
 cmp -s "$tmp/raw_stdin_eq.out" "$tmp/btk_stdin_eq.out"
 cmp -s "$tmp/raw_stdin_eq.err" "$tmp/btk_stdin_eq.err"
 
@@ -133,7 +134,7 @@ raw_rc=0
 git -C / diff -- - "$PWD/README.md" </dev/null >"$tmp/raw_stdin_diff.out" 2>"$tmp/raw_stdin_diff.err" || raw_rc=$?
 btk_rc=0
 build/btk git -C / diff -- - "$PWD/README.md" </dev/null >"$tmp/btk_stdin_diff.out" 2>"$tmp/btk_stdin_diff.err" || btk_rc=$?
-[[ "$raw_rc" -eq 1 && "$btk_rc" -eq "$raw_rc" ]]
+[[ "$raw_rc" -eq 1 && "$btk_rc" -eq "$raw_rc" ]] || fail_line "$LINENO"
 cmp -s "$tmp/raw_stdin_diff.out" "$tmp/btk_stdin_diff.out"
 cmp -s "$tmp/raw_stdin_diff.err" "$tmp/btk_stdin_diff.err"
 echo 'PASS stdin-consuming git diff -- - preserves stdin, streams, and exit code'
@@ -153,37 +154,37 @@ stdin_payload=$'alpha\nmatch here\nomega\n'
 for tool in grep rg; do
     rc=0
     printf '%s' "$stdin_payload" | build/btk "$tool" match >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
     printf 'match here\n' | cmp - "$tmp/out"
 
     rc=0
     printf '%s' "$stdin_payload" | build/btk "$tool" -n match >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
     printf '2:match here\n' | cmp - "$tmp/out"
 
     rc=0
     printf '%s' "$stdin_payload" | build/btk "$tool" -n -- match - >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
     printf '2:match here\n' | cmp - "$tmp/out"
 
     rc=0
     printf '%s' "$stdin_payload" | build/btk "$tool" -n -e match >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
     printf '2:match here\n' | cmp - "$tmp/out"
 
     rc=0
     printf 'match\n' | build/btk "$tool" -f - "$tmp/m2/a.txt" >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
     printf 'match here\n' | cmp - "$tmp/out"
 
     rc=0
     printf 'match\n' | build/btk "$tool" --file=- "$tmp/m2/a.txt" >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
     printf 'match here\n' | cmp - "$tmp/out"
 
     rc=0
     printf '%s' "$stdin_payload" | build/btk "$tool" NO_SUCH_TOKEN >"$tmp/out" 2>"$tmp/err" || rc=$?
-    [[ "$rc" -eq 1 && ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+    [[ "$rc" -eq 1 && ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
 
     # Explicit stdin / fd aliases must never lose stdin.
     alias_paths=(/dev/stdin /dev/fd/0)
@@ -195,14 +196,19 @@ for tool in grep rg; do
         printf '%s' "$stdin_payload" | "$tool" -nH match "$alias_path" >"$tmp/raw_alias.out" 2>"$tmp/raw_alias.err" || raw_rc=$?
         btk_rc=0
         printf '%s' "$stdin_payload" | build/btk "$tool" -nH match "$alias_path" >"$tmp/btk_alias.out" 2>"$tmp/btk_alias.err" || btk_rc=$?
-        [[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" && ! -s "$tmp/btk_alias.err" ]]
+        [[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" && ! -s "$tmp/btk_alias.err" ]] || fail_line "$LINENO"
         cmp -s "$tmp/raw_alias.out" "$tmp/btk_alias.out"
     done
 done
 
-# grep -R / --dereference-recursive can follow symlinks to /dev/stdin inside a directory -> passthrough.
-mkdir -p "$tmp/m2_grep_R"
+# grep -R / --dereference-recursive must always route to passthrough.
+# On GNU grep (`GREP_HAS_DEREF_REC=1`), `-R` and `--dereference-recursive` follow symlinks to
+# `/dev/stdin` inside a directory and read piped stdin (exit 0). On macOS BSD grep 2.6.0-FreeBSD
+# (`GREP_HAS_DEREF_REC=0`), `-R` is a synonym for `-r` and does not follow symlinks (exit 1,
+# empty stdout/stderr); assert exact platform behavior and BTK passthrough parity in both cases.
+mkdir -p "$tmp/m2_grep_R" "$tmp/m2_grep_R_pt"
 ln -s /dev/stdin "$tmp/m2_grep_R/in"
+printf 'needle 1\nneedle 2\n' >"$tmp/m2_grep_R_pt/two.txt"
 grep_r_flags=(-Rn)
 if [[ "$GREP_HAS_DEREF_REC" -eq 1 ]]; then
     grep_r_flags+=(--dereference-recursive)
@@ -218,10 +224,25 @@ for rflag in "${grep_r_flags[@]}"; do
         btk_rc=0
         printf 'needle\n' | build/btk grep --dereference-recursive -n needle "$tmp/m2_grep_R" >"$tmp/btk_gR.out" 2>"$tmp/btk_gR.err" || btk_rc=$?
     fi
-    [[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 && ! -s "$tmp/btk_gR.err" ]]
-    cmp -s "$tmp/raw_gR.out" "$tmp/btk_gR.out"
-    grep -qF "$tmp/m2_grep_R/in:1:needle" "$tmp/btk_gR.out"
+    if [[ "$GREP_HAS_DEREF_REC" -eq 1 ]]; then
+        [[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 && ! -s "$tmp/raw_gR.err" && ! -s "$tmp/btk_gR.err" ]] || fail_line "$LINENO"
+        cmp -s "$tmp/raw_gR.out" "$tmp/btk_gR.out"
+        cmp -s "$tmp/raw_gR.err" "$tmp/btk_gR.err"
+        grep -qF "$tmp/m2_grep_R/in:1:needle" "$tmp/btk_gR.out"
+    else
+        [[ "$raw_rc" -eq 1 && "$btk_rc" -eq "$raw_rc" && ! -s "$tmp/raw_gR.out" && ! -s "$tmp/raw_gR.err" ]] || fail_line "$LINENO"
+        cmp -s "$tmp/raw_gR.out" "$tmp/btk_gR.out"
+        cmp -s "$tmp/raw_gR.err" "$tmp/btk_gR.err"
+    fi
 done
+# Verify `grep -Rn` stays on strict ungrouped passthrough on a multi-match regular file on all hosts.
+raw_rc=0
+grep -Rn needle "$tmp/m2_grep_R_pt" >"$tmp/raw_gR_pt.out" 2>"$tmp/raw_gR_pt.err" || raw_rc=$?
+btk_rc=0
+build/btk grep -Rn needle "$tmp/m2_grep_R_pt" >"$tmp/btk_gR_pt.out" 2>"$tmp/btk_gR_pt.err" || btk_rc=$?
+[[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 && ! -s "$tmp/raw_gR_pt.err" && ! -s "$tmp/btk_gR_pt.err" ]] || fail_line "$LINENO"
+cmp -s "$tmp/raw_gR_pt.out" "$tmp/btk_gR_pt.out"
+grep -qF "$tmp/m2_grep_R_pt/two.txt:2:needle 2" "$tmp/btk_gR_pt.out"
 echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, stdin/fd aliases, grep -R, exit 1)'
 
 # 1b. Host env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l conflict.
@@ -235,7 +256,7 @@ raw_rc=0
 printf 'needle\n' | RIPGREP_CONFIG_PATH="$tmp/rg_file_stdin.conf" rg -n "$tmp/m2/sub" "$tmp/m2/a.txt" >"$tmp/raw_rg_cfg_in" 2>"$tmp/raw_rg_cfg_err" || raw_rc=$?
 btk_rc=0
 printf 'needle\n' | RIPGREP_CONFIG_PATH="$tmp/rg_file_stdin.conf" build/btk rg -n "$tmp/m2/sub" "$tmp/m2/a.txt" >"$tmp/btk_rg_cfg_in" 2>"$tmp/btk_rg_cfg_err" || btk_rc=$?
-[[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 ]]
+[[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 ]] || fail_line "$LINENO"
 diff -u <(sort "$tmp/raw_rg_cfg_in") <(sort "$tmp/btk_rg_cfg_in") >/dev/null
 
 raw_rc=0
@@ -354,7 +375,7 @@ if [[ -d /nix/store ]]; then
             find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/raw_nix_find" 2>"$tmp/raw_nix_find.err"
             build/btk find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/btk_nix_find" 2>"$tmp/btk_nix_find.err"
         fi
-        [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]]
+        [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]] || fail_line "$LINENO"
         grep -qF "$(basename "$nix_p1")" "$tmp/btk_nix_find"
         grep -qF "$(basename "$nix_p2")" "$tmp/btk_nix_find"
         [[ "$(byte_size "$tmp/btk_nix_find")" -lt "$(byte_size "$tmp/raw_nix_find")" ]]
@@ -415,9 +436,9 @@ fi
 : >"$tmp/m2_find/delme.txt"
 : >"$tmp/m2_find/keep.txt"
 expect_status 0 find "$tmp/m2_find" -name 'killme.txt' -exec rm {} +
-[[ ! -e "$tmp/m2_find/killme.txt" && -e "$tmp/m2_find/keep.txt" ]]
+[[ ! -e "$tmp/m2_find/killme.txt" && -e "$tmp/m2_find/keep.txt" ]] || fail_line "$LINENO"
 expect_status 0 find "$tmp/m2_find" -name 'delme.txt' -delete
-[[ ! -e "$tmp/m2_find/delme.txt" && -e "$tmp/m2_find/keep.txt" ]]
+[[ ! -e "$tmp/m2_find/delme.txt" && -e "$tmp/m2_find/keep.txt" ]] || fail_line "$LINENO"
 find "$tmp/m2_find" -maxdepth 1 -print0 >"$tmp/raw_print0"
 expect_status 0 find "$tmp/m2_find" -maxdepth 1 -print0
 cmp -s "$tmp/raw_print0" "$tmp/out"
@@ -425,9 +446,9 @@ echo 'PASS M2 find -exec, -delete, and -print0 passthrough'
 
 # 3. grep/rg exit 1 (no match) and permission-denied stderr preservation across ls, find, grep, rg.
 expect_status 1 grep -rn 'NO_SUCH_TOKEN_XYZ' "$tmp/m2/sub"
-[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
 expect_status 1 rg -n 'NO_SUCH_TOKEN_XYZ' "$tmp/m2/sub"
-[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
 
 chmod 000 "$tmp/m2_perm/locked"
 for spec in "ls -l $tmp/m2_perm/locked" "find $tmp/m2_perm" "grep -rn needle $tmp/m2_perm" "rg -n needle $tmp/m2_perm"; do
@@ -435,7 +456,7 @@ for spec in "ls -l $tmp/m2_perm/locked" "find $tmp/m2_perm" "grep -rn needle $tm
     raw_rc=0; $spec >"$tmp/raw_p.out" 2>"$tmp/raw_p.err" || raw_rc=$?
     # shellcheck disable=SC2086
     btk_rc=0; build/btk $spec >"$tmp/btk_p.out" 2>"$tmp/btk_p.err" || btk_rc=$?
-    [[ "$raw_rc" -ne 0 && "$btk_rc" -eq "$raw_rc" && -s "$tmp/btk_p.err" ]]
+    [[ "$raw_rc" -ne 0 && "$btk_rc" -eq "$raw_rc" && -s "$tmp/btk_p.err" ]] || fail_line "$LINENO"
     cmp -s "$tmp/raw_p.out" "$tmp/btk_p.out"
     cmp -s "$tmp/raw_p.err" "$tmp/btk_p.err"
 done

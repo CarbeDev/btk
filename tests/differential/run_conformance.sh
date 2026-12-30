@@ -609,10 +609,20 @@ check_ls_inode() {
 }
 
 check_ls_denied() {
-    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" _raw_out="$6" raw_err="$7"
-    [[ "$rc" -ne 0 && ! -s "$out" && -s "$err" ]] || return 1
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6" raw_err="$7"
+    [[ "$rc" -ne 0 && -s "$err" ]] || return 1
     grep -qi "permission denied" "$err" || return 1
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        # BSD `ls -l` prints `total 0\n` to stdout even when opendir() fails with EACCES.
+        [[ ! -s "$out" ]] || printf 'total 0\n' | cmp -s - "$out" || return 1
+    else
+        [[ ! -s "$out" ]] || return 1
+    fi
     if [[ "$impl" == "btk" ]]; then
+        local raw_rc
+        raw_rc="$(cat "$(dirname "$raw_out")/raw.rc")"
+        [[ "$rc" -eq "$raw_rc" ]] || return 1
+        cmp -s "$raw_out" "$out" || return 1
         cmp -s "$raw_err" "$err" || return 1
     fi
 }
