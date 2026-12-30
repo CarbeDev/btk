@@ -151,32 +151,70 @@ def resolve_executable(cmd0: str, env: dict[str, str]) -> str:
     return found
 
 
-def find_external_time_bin() -> tuple[str | None, str | None]:
-    """Locate an external `time` binary for uncontaminated per-child peak RSS measurement.
+def probe_time_candidate(cand: str, host_platform: str) -> str | None:
+    """Probe an external `time` executable by actual behavior rather than assuming OS defaults.
+
+    - On Darwin (`macOS`), `getrusage(2)` reports `ru_maxrss` in bytes; only accept a BSD `time`
+      that exits 0 on `-l true` and emits `<bytes> maximum resident set size` on stderr.
+      GNU `time` (e.g. from Homebrew/Nix on macOS) rejects `-l` with exit 125 and is skipped.
+    - On Linux / other platforms, probe GNU `-o <file> -f %M true` and require exit 0 plus an
+      integer KiB value written to `<file>`.
+    """
+    if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+        return None
+    if host_platform == "darwin":
+        rc, _, err = run_cmd_simple([cand, "-l", "true"])
+        if rc == 0 and re.search(r"^\s*\d+\s+maximum resident set size\b", err, re.MULTILINE):
+            return "bsd"
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="btk-time-probe-") as td:
+        probe_file = Path(td) / "rss.txt"
+        rc, _, _ = run_cmd_simple([cand, "-o", str(probe_file), "-f", "%M", "true"])
+        if rc == 0 and probe_file.is_file():
+            try:
+                raw_txt = probe_file.read_text(encoding="utf-8").strip().splitlines()[-1].strip()
+                if raw_txt.isdigit():
+                    return "gnu"
+            except (OSError, IndexError):
+                pass
+    return None
+
+
+def find_external_time_bin(
+    candidates: list[str] | None = None,
+    host_platform: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Locate a verified external `time` binary for uncontaminated per-child peak RSS measurement.
 
     Spawning directly from a Python process that has loaded `tiktoken` (~117 MiB RSS) causes
     Linux `wait4(2)` after `vfork`/`posix_spawn` to inherit the parent's `hiwater_rss`. Running
     the target command via a tiny external `time` binary avoids parent RSS contamination.
     Returns `(path, flavor)` where flavor is `'gnu'` or `'bsd'`, or `(None, None)`.
     """
-    candidates: list[str] = []
-    which_time = shutil.which("time")
-    if which_time:
-        candidates.append(which_time)
-    if os.path.isfile("/usr/bin/time") and os.access("/usr/bin/time", os.X_OK):
-        if "/usr/bin/time" not in candidates:
-            candidates.append("/usr/bin/time")
+    plat = sys.platform if host_platform is None else host_platform
+    if candidates is None:
+        ordered: list[str] = []
+        which_time = shutil.which("time")
+        usr_bin_time = "/usr/bin/time" if (os.path.isfile("/usr/bin/time") and os.access("/usr/bin/time", os.X_OK)) else None
+        if plat == "darwin":
+            # Prefer Apple's native BSD `/usr/bin/time` ahead of any Homebrew/Nix GNU `time` on PATH.
+            if usr_bin_time:
+                ordered.append(usr_bin_time)
+            if which_time and which_time not in ordered:
+                ordered.append(which_time)
+        else:
+            if which_time:
+                ordered.append(which_time)
+            if usr_bin_time and usr_bin_time not in ordered:
+                ordered.append(usr_bin_time)
+    else:
+        ordered = list(candidates)
 
-    for cand in candidates:
-        if sys.platform == "darwin":
-            return cand, "bsd"
-        rc, out, err = run_cmd_simple([cand, "--version"])
-        if rc == 0 and "gnu" in (out + err).lower():
-            return cand, "gnu"
-        # Fallback probe for GNU-compatible `-f %M` (e.g. BusyBox/other Linux `time`)
-        rc2, _, _ = run_cmd_simple([cand, "-f", "%M", "true"])
-        if rc2 == 0:
-            return cand, "gnu"
+    for cand in ordered:
+        flavor = probe_time_candidate(cand, plat)
+        if flavor is not None:
+            return cand, flavor
     return None, None
 
 
@@ -952,6 +990,50 @@ def reconstruct_btk_search(text: str) -> list[tuple[str, str, str]] | None:
     return records
 
 
+def split_raw_lf_keepends(data: bytes) -> list[bytes]:
+    """Split raw bytes on ASCII LF (`0x0a`) while preserving every byte and line terminator."""
+    if not data:
+        return []
+    parts = data.split(b"\n")
+    lines = [p + b"\n" for p in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def audit_bypass_output(
+    cmd_id: str,
+    raw_res: RunMeasurement,
+    byp_res: RunMeasurement,
+    exec_errors: list[str],
+) -> dict[str, Any]:
+    """Audit `btk bypass` against raw output on raw bytes, preserving all line terminators."""
+    bypass_flags: list[str] = list(exec_errors)
+    if byp_res.exit_code != raw_res.exit_code:
+        bypass_flags.append(f"exit_code_diff ({byp_res.exit_code} != {raw_res.exit_code})")
+    if cmd_id == "rg":
+        # `rg` searches files concurrently across threads, so complete LF-terminated lines may
+        # appear in a different order across invocations; compare raw byte lengths and raw
+        # terminator-preserving byte lines so removed/added newlines, CRLF, or byte edits fail.
+        if len(byp_res.stdout) != len(raw_res.stdout) or sorted(split_raw_lf_keepends(byp_res.stdout)) != sorted(
+            split_raw_lf_keepends(raw_res.stdout)
+        ):
+            bypass_flags.append(
+                f"stdout_diff (raw={len(raw_res.stdout)}B, bypass={len(byp_res.stdout)}B)"
+            )
+    elif byp_res.stdout != raw_res.stdout:
+        bypass_flags.append(
+            f"stdout_diff (raw={len(raw_res.stdout)}B, bypass={len(byp_res.stdout)}B)"
+        )
+    if byp_res.stderr != raw_res.stderr:
+        bypass_flags.append(f"stderr_diff (raw={len(raw_res.stderr)}B, bypass={len(byp_res.stderr)}B)")
+    return {
+        "ok": len(bypass_flags) == 0,
+        "fidelity": "exact raw passthrough",
+        "flags": bypass_flags,
+    }
+
+
 def parse_raw_search(text: str) -> list[tuple[str, str, str]] | None:
     records: list[tuple[str, str, str]] = []
     for line in text.splitlines():
@@ -1261,7 +1343,16 @@ def detect_cpu_and_ram() -> dict[str, Any]:
     }
 
 
-def collect_metadata(root: Path, btk_path: Path, rtk_path: Path, warmup: int, samples: int, seed: int) -> dict[str, Any]:
+def collect_metadata(
+    root: Path,
+    btk_path: Path,
+    rtk_path: Path,
+    warmup: int,
+    samples: int,
+    seed: int,
+    time_bin: str | None,
+    time_flavor: str | None,
+) -> dict[str, Any]:
     blood_bin = root / ".toolchain" / "blood"
     rtk_available = rtk_path.is_file() and os.access(rtk_path, os.X_OK)
 
@@ -1274,13 +1365,12 @@ def collect_metadata(root: Path, btk_path: Path, rtk_path: Path, warmup: int, sa
     btk_size = btk_path.stat().st_size if btk_path.is_file() else None
     rtk_size = rtk_path.stat().st_size if rtk_available else None
 
-    time_bin, time_flavor = find_external_time_bin()
     if time_bin and time_flavor == "gnu":
         rss_note = f"Dedicated external GNU time (`{time_bin} -f %M`, KiB -> MiB) avoiding Python/tiktoken fork RSS contamination; for wrappers reflects max(wrapper, child)."
     elif time_bin and time_flavor == "bsd":
         rss_note = f"Dedicated external BSD time (`{time_bin} -l`, bytes -> MiB) avoiding Python/tiktoken fork RSS contamination; for wrappers reflects max(wrapper, child)."
     else:
-        rss_note = "UNAVAILABLE (no external `time` binary found on PATH)."
+        rss_note = "UNAVAILABLE (no compatible external `time` binary found for this OS)."
 
     return {
         "host": detect_cpu_and_ram(),
@@ -1337,7 +1427,8 @@ def run_benchmark_suite(
     samples: int,
     seed: int,
 ) -> dict[str, Any]:
-    meta = collect_metadata(root, btk_path, rtk_path, warmup, samples, seed)
+    time_bin, time_flavor = find_external_time_bin()
+    meta = collect_metadata(root, btk_path, rtk_path, warmup, samples, seed, time_bin, time_flavor)
     rtk_available = bool(meta["rtk_available"])
     rng = random.Random(seed)
 
@@ -1376,7 +1467,6 @@ def run_benchmark_suite(
         out_file = work / "stdout.bin"
         err_file = work / "stderr.bin"
         rss_file = work / "rss.txt"
-        time_bin, time_flavor = find_external_time_bin()
         rss_samples_count = min(5, max(3, samples))
         results: list[dict[str, Any]] = []
 
@@ -1464,20 +1554,7 @@ def run_benchmark_suite(
                         "flags": raw_flags,
                     }
                 elif tool == "btk_bypass":
-                    bypass_flags: list[str] = list(exec_errors[tool])
-                    if cap.exit_code != raw_cap.exit_code:
-                        bypass_flags.append(f"exit_code_diff ({cap.exit_code} != {raw_cap.exit_code})")
-                    if cap.stdout != raw_cap.stdout and case.cmd_id != "rg":
-                        bypass_flags.append("stdout_diff")
-                    elif case.cmd_id == "rg" and sorted(txt.splitlines()) != sorted(raw_text.splitlines()):
-                        bypass_flags.append("stdout_diff")
-                    if cap.stderr != raw_cap.stderr:
-                        bypass_flags.append("stderr_diff")
-                    audit = {
-                        "ok": len(bypass_flags) == 0,
-                        "fidelity": "exact raw passthrough",
-                        "flags": bypass_flags,
-                    }
+                    audit = audit_bypass_output(case.cmd_id, raw_cap, cap, exec_errors[tool])
                 else:
                     audit = audit_output(case.cmd_id, tool, case.fixture, raw_cap, cap)
                     if exec_errors[tool]:
@@ -1871,7 +1948,69 @@ def run_self_tests() -> int:
     assert audit_output("grep", "btk", srch_fx, _m(raw_srch), _m("src/a.blood:\n  8:hit one\n  19:hit two\n"))["ok"]
     assert not audit_output("grep", "btk", srch_fx, _m(raw_srch), _m("src/a.blood:\n  8:hit one\n  20:hit two\n"))["ok"]
 
-    # 6. Non-zero measured run exit & btk_bypass audit failure must produce report failures & non-zero exit.
+    # 6. Exact byte-preserving bypass audit checks (including rg trailing newline, CRLF, and raw bytes).
+    raw_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\nb.blood:2:hit two\n", b"")
+    perm_rg_b = RunMeasurement(0, 1.0, b"b.blood:2:hit two\na.blood:1:hit one\n", b"")
+    no_lf_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\nb.blood:2:hit two", b"")
+    extra_lf_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\nb.blood:2:hit two\n\n", b"")
+    crlf_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\r\nb.blood:2:hit two\r\n", b"")
+    raw_nonutf8 = RunMeasurement(0, 1.0, b"a.blood:1:\xff\n", b"")
+    bad_nonutf8 = RunMeasurement(0, 1.0, b"a.blood:1:\xfe\n", b"")
+
+    assert audit_bypass_output("rg", raw_rg_b, perm_rg_b, [])["ok"], "rg bypass should accept permuted exact LF lines"
+    assert not audit_bypass_output("rg", raw_rg_b, no_lf_rg_b, [])["ok"], "rg bypass must fail when final newline is removed"
+    assert not audit_bypass_output("rg", raw_rg_b, extra_lf_rg_b, [])["ok"], "rg bypass must fail when extra final newline is added"
+    assert not audit_bypass_output("rg", raw_rg_b, crlf_rg_b, [])["ok"], "rg bypass must fail on LF -> CRLF change"
+    assert not audit_bypass_output("rg", raw_nonutf8, bad_nonutf8, [])["ok"], "rg bypass must fail on raw non-UTF-8 byte change"
+    assert not audit_bypass_output("ls", raw_rg_b, perm_rg_b, [])["ok"], "non-rg bypass must require exact byte order"
+
+    # 7. External `time` selection logic: probe actual GNU vs BSD capability regardless of PATH order.
+    with tempfile.TemporaryDirectory(prefix="btk-time-selftest-") as td:
+        fake_gnu = Path(td) / "gnu_time"
+        fake_gnu.write_text(
+            "#!/bin/sh\n"
+            "out=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    -l) echo 'invalid option -- l' >&2; exit 125 ;;\n"
+            "    -o) out=\"$2\"; shift 2 ;;\n"
+            "    -f) shift 2 ;;\n"
+            "    *) break ;;\n"
+            "  esac\n"
+            "done\n"
+            "\"$@\"\n"
+            "rc=$?\n"
+            "if [ -n \"$out\" ]; then echo 4096 >\"$out\"; fi\n"
+            "exit $rc\n",
+            encoding="utf-8",
+        )
+        fake_gnu.chmod(0o755)
+
+        fake_bsd = Path(td) / "bsd_time"
+        fake_bsd.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" != \"-l\" ]; then exit 2; fi\n"
+            "shift\n"
+            "\"$@\"\n"
+            "rc=$?\n"
+            "echo '        4194304  maximum resident set size' >&2\n"
+            "exit $rc\n",
+            encoding="utf-8",
+        )
+        fake_bsd.chmod(0o755)
+
+        # Darwin with GNU time first on PATH + BSD time second -> must skip GNU time and select BSD time.
+        sel_bin, sel_flav = find_external_time_bin([str(fake_gnu), str(fake_bsd)], host_platform="darwin")
+        assert (sel_bin, sel_flav) == (str(fake_bsd), "bsd"), f"unexpected darwin selection: {(sel_bin, sel_flav)}"
+        # Darwin with ONLY GNU time available -> must return (None, None) honestly rather than failing with exit 125.
+        assert find_external_time_bin([str(fake_gnu)], host_platform="darwin") == (None, None)
+        # Linux with BSD time first + GNU time second -> must skip BSD time and select GNU time.
+        sel_bin2, sel_flav2 = find_external_time_bin([str(fake_bsd), str(fake_gnu)], host_platform="linux")
+        assert (sel_bin2, sel_flav2) == (str(fake_gnu), "gnu"), f"unexpected linux selection: {(sel_bin2, sel_flav2)}"
+        # No usable time binary -> returns (None, None).
+        assert find_external_time_bin([], host_platform="linux") == (None, None)
+
+    # 8. Non-zero measured run exit & btk_bypass audit failure must produce report failures & non-zero exit.
     synth_report = {
         "metadata": {
             "host": {"os": "Linux", "os_pretty": "Test", "kernel": "0", "arch": "x86_64", "cpu": "Test", "cores": 1, "ram_gib": 1.0},
@@ -1958,7 +2097,10 @@ def run_self_tests() -> int:
         assert proc.returncode != 0, "bench.py must exit non-zero when btk fails"
         assert md_path.is_file() and "### Benchmark Failures" in md_path.read_text(encoding="utf-8")
 
-    print("PASS bench.py self-tests (corrupted diff/ls/log/status/find/search audits + failed execution & bypass exit checks)")
+    print(
+        "PASS bench.py self-tests (corrupted diff/ls/log/status/find/search audits, "
+        "exact-byte rg bypass newlines, GNU/BSD time probing, failed execution & bypass exit checks)"
+    )
     return 0
 
 
