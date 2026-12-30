@@ -85,6 +85,66 @@ pub fn clone_bytes(src: [u8]) -> Vec<u8> {
     b.into_vec()
 }
 
+/// Returns true when `s` is non-empty and consists solely of ASCII decimal digits.
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when every byte in `s` is ASCII (`< 128`).
+pub fn is_all_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when `candidate` equals one of `operands` or is nested under one of them.
+/// Used to ensure pure text filters never mistake non-path lines (such as single-file `1:text`
+/// or embedded-newline continuations) for filesystem paths.
+pub fn path_matches_operands(candidate: str, operands: [str]) -> bool {
+    if candidate.len() == 0u64 {
+        return false
+    }
+    for op in operands {
+        if op.len() == 0u64 {
+            continue
+        }
+        if candidate == op {
+            return true
+        }
+        if op == "/" {
+            if candidate.starts_with("/") {
+                return true
+            }
+            continue
+        }
+        if op.ends_with("/") {
+            if candidate.starts_with(op) {
+                return true
+            }
+            continue
+        }
+        if candidate.len() > op.len()
+            && candidate.starts_with(op)
+            && candidate.byte(op.len()) == '/'
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Enforces the non-expansion invariant and preserves stderr unchanged.
 pub fn finalize_filtered(filtered_text: str, orig_stdout: [u8], orig_stderr: [u8]) -> FilterOutcome {
     let out_bytes = str_to_bytes(filtered_text)

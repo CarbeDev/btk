@@ -1,0 +1,161 @@
+namespace btk.filters.search
+
+priv fn is_allowed_grep_short_char(b: u8) -> bool {
+    b == 'n'
+        || b == 'i'
+        || b == 'F'
+        || b == 'E'
+        || b == 'w'
+        || b == 'v'
+        || b == 'H'
+        || b == 'r'
+        || b == 'R'
+}
+
+/// Parses `grep` arguments against a strict conservative allowlist.
+/// Guarantees zero stdin capture: rejects missing path operands, any bare `-` operand (before
+/// or after `--`), `-f`/`--file*`, and any machine-readable/context/count/unsupported flag.
+/// Also routes single-file searches without `-H`/`-r`/`-R` directly to passthrough because
+/// `grep` omits filename prefixes in that mode.
+priv fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
+    let has_line_number = false
+    let has_with_filename = false
+    let has_recursive = false
+    let has_explicit_pattern = false
+    let after_sep = false
+    let positionals: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+
+    while i < args.len {
+        let a = args[i]
+        // Bare `-` reads stdin before or after `--`; always route to inherited passthrough.
+        if a == "-" {
+            return .None
+        }
+        if after_sep {
+            positionals.push(a.clone())
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_sep = true
+            i += 1u64
+            continue
+        }
+        if a.starts_with("--") {
+            if a == "--line-number" {
+                has_line_number = true
+                i += 1u64
+            } else if a == "--with-filename" {
+                has_with_filename = true
+                i += 1u64
+            } else if a == "--recursive" || a == "--dereference-recursive" {
+                has_recursive = true
+                i += 1u64
+            } else if a == "--ignore-case"
+                || a == "--fixed-strings"
+                || a == "--extended-regexp"
+                || a == "--word-regexp"
+                || a == "--invert-match"
+                || a == "--color=never"
+                || a == "--colour=never"
+            {
+                i += 1u64
+            } else if a == "--regexp" {
+                if i + 1u64 >= args.len {
+                    return .None
+                }
+                has_explicit_pattern = true
+                i += 2u64
+            } else if a.starts_with("--regexp=") {
+                has_explicit_pattern = true
+                i += 1u64
+            } else {
+                return .None
+            }
+            continue
+        }
+        if a.starts_with("-") {
+            if a == "-e" {
+                if i + 1u64 >= args.len {
+                    return .None
+                }
+                has_explicit_pattern = true
+                i += 2u64
+                continue
+            }
+            if a.len() < 2u64 {
+                return .None
+            }
+            for k in 1u64..a.len() {
+                let b = a.byte(k)
+                if !is_allowed_grep_short_char(b) {
+                    return .None
+                }
+                if b == 'n' {
+                    has_line_number = true
+                } else if b == 'H' {
+                    has_with_filename = true
+                } else if b == 'r' || b == 'R' {
+                    has_recursive = true
+                }
+            }
+            i += 1u64
+            continue
+        }
+        positionals.push(a.clone())
+        i += 1u64
+    }
+
+    let paths: Vec<str> = Vec.new()
+    if has_explicit_pattern {
+        for p in positionals.view_of() {
+            if p.len() == 0u64 {
+                return .None
+            }
+            paths.push(p.clone())
+        }
+    } else {
+        // Without `-e`/`--regexp`, positionals[0] is the pattern and positionals[1..] are paths.
+        if positionals.len() < 2u64 {
+            return .None
+        }
+        for k in 1u64..positionals.len() {
+            if positionals[k].len() == 0u64 {
+                return .None
+            }
+            paths.push(positionals[k].clone())
+        }
+    }
+
+    if paths.is_empty() {
+        return .None
+    }
+    // Without `-H`, `-r`/`-R`, or multiple paths, `grep` never prints filename prefixes.
+    if !has_with_filename && !has_recursive && paths.len() < 2u64 {
+        return .None
+    }
+    .Some(SearchConfig {
+        has_line_number,
+        use_heading: false,
+        paths,
+    })
+}
+
+/// Returns true when `grep` arguments are eligible for M2 filtering (explicit non-`-` paths,
+/// filename-prefixed output expected, and all flags within the conservative allowlist).
+pub fn grep_flags_supported(args: [str]) -> bool {
+    parse_grep_args(args) is .Some { .. }
+}
+
+/// Compresses `grep` match output by grouping repeated file path prefixes under `<path>:` headers.
+pub fn filter_grep(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    let cfg = match parse_grep_args(input.args.view_of()) {
+        .Some(c) => c,
+        .None => return .Passthrough { reason: .UnsupportedFlags },
+    }
+    filter_search(input, cfg)
+}

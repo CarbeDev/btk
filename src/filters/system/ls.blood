@@ -1,0 +1,610 @@
+namespace btk.filters.system
+
+@derive(Copy)
+priv struct LsFlags {
+    long_format: bool,
+    human_readable: bool,
+}
+
+priv struct LongEntry {
+    kind: u8,
+    size: str,
+    name: str,
+}
+
+@derive(std.Eq, Copy)
+priv enum LongState {
+    Start,
+    InLooseFiles,
+    InDir,
+    AfterBlank,
+}
+
+priv fn is_allowed_ls_short_char(b: u8) -> bool {
+    b == 'l'
+        || b == '1'
+        || b == 'a'
+        || b == 'A'
+        || b == 'h'
+        || b == 'F'
+        || b == 'r'
+        || b == 't'
+        || b == 'S'
+}
+
+priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
+    let long_format = false
+    let human_readable = false
+    let after_sep = false
+
+    for a in args {
+        if after_sep {
+            continue
+        }
+        if a == "--" {
+            after_sep = true
+            continue
+        }
+        if a == "-" {
+            return .None
+        }
+        if a.starts_with("--") {
+            if a == "--human-readable" {
+                human_readable = true
+            } else if a == "--all"
+                || a == "--almost-all"
+                || a == "--classify"
+                || a == "--reverse"
+                || a == "--color=never"
+                || a == "--color=none"
+            {
+                // Supported long flag.
+            } else {
+                return .None
+            }
+            continue
+        }
+        if a.starts_with("-") {
+            if a.len() < 2u64 {
+                return .None
+            }
+            for k in 1u64..a.len() {
+                let b = a.byte(k)
+                if !is_allowed_ls_short_char(b) {
+                    return .None
+                }
+                if b == 'l' {
+                    long_format = true
+                } else if b == '1' {
+                    long_format = false
+                } else if b == 'h' {
+                    human_readable = true
+                }
+            }
+            continue
+        }
+    }
+
+    .Some(LsFlags { long_format, human_readable })
+}
+
+/// Returns true when every `ls` argument is within the conservative M2 allowlist.
+/// Machine-readable, quoting, SELinux/inode/block-size, recursive, multi-column, custom time,
+/// and unrecognized flags route to direct passthrough.
+pub fn ls_flags_supported(args: [str]) -> bool {
+    parse_ls_flags(args) is .Some { .. }
+}
+
+priv fn is_human_unit(b: u8) -> bool {
+    b == 'K'
+        || b == 'M'
+        || b == 'G'
+        || b == 'T'
+        || b == 'P'
+        || b == 'E'
+        || b == 'Z'
+        || b == 'Y'
+        || b == 'R'
+        || b == 'Q'
+}
+
+priv fn is_valid_ls_size(s: str, allow_human: bool) -> bool {
+    if s.len() == 0u64 || !btk.filters.is_all_ascii(s) {
+        return false
+    }
+    if !allow_human {
+        return btk.filters.is_ascii_digits(s)
+    }
+    let end = s.len()
+    let last = s.byte(end - 1u64)
+    if is_human_unit(last) {
+        end -= 1u64
+        if end == 0u64 {
+            return false
+        }
+    }
+    let saw_dot = false
+    let digits_before: u64 = 0u64
+    let digits_after: u64 = 0u64
+    for i in 0u64..end {
+        let b = s.byte(i)
+        if b == '.' {
+            if saw_dot {
+                return false
+            }
+            saw_dot = true
+        } else if b >= '0' && b <= '9' {
+            if saw_dot {
+                digits_after += 1u64
+            } else {
+                digits_before += 1u64
+            }
+        } else {
+            return false
+        }
+    }
+    if digits_before == 0u64 {
+        return false
+    }
+    if saw_dot && digits_after == 0u64 {
+        return false
+    }
+    true
+}
+
+priv fn is_valid_mode(s: str) -> bool {
+    if (s.len() != 10u64 && s.len() != 11u64) || !btk.filters.is_all_ascii(s) {
+        return false
+    }
+    let kind = s.byte(0u64)
+    if kind != '-' && kind != 'd' && kind != 'l' && kind != 'p' && kind != 's' {
+        return false
+    }
+    let r1 = s.byte(1u64)
+    let w1 = s.byte(2u64)
+    let x1 = s.byte(3u64)
+    let r2 = s.byte(4u64)
+    let w2 = s.byte(5u64)
+    let x2 = s.byte(6u64)
+    let r3 = s.byte(7u64)
+    let w3 = s.byte(8u64)
+    let x3 = s.byte(9u64)
+    if (r1 != 'r' && r1 != '-') || (w1 != 'w' && w1 != '-') {
+        return false
+    }
+    if x1 != 'x' && x1 != '-' && x1 != 's' && x1 != 'S' {
+        return false
+    }
+    if (r2 != 'r' && r2 != '-') || (w2 != 'w' && w2 != '-') {
+        return false
+    }
+    if x2 != 'x' && x2 != '-' && x2 != 's' && x2 != 'S' {
+        return false
+    }
+    if (r3 != 'r' && r3 != '-') || (w3 != 'w' && w3 != '-') {
+        return false
+    }
+    if x3 != 'x' && x3 != '-' && x3 != 't' && x3 != 'T' {
+        return false
+    }
+    if s.len() == 11u64 {
+        let extra = s.byte(10u64)
+        if extra != '+' && extra != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_month_abbr(m: str) -> bool {
+    m == "Jan"
+        || m == "Feb"
+        || m == "Mar"
+        || m == "Apr"
+        || m == "May"
+        || m == "Jun"
+        || m == "Jul"
+        || m == "Aug"
+        || m == "Sep"
+        || m == "Oct"
+        || m == "Nov"
+        || m == "Dec"
+}
+
+priv fn parse_bounded_u64(s: str, min_val: u64, max_val: u64) -> bool {
+    if !btk.filters.is_ascii_digits(s) {
+        return false
+    }
+    let v = std.text.parse_u64(s) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow {} => return false,
+    }
+    v >= min_val && v <= max_val
+}
+
+priv fn is_valid_hm(s: str) -> bool {
+    if s.len() != 5u64 || !btk.filters.is_all_ascii(s) || s.byte(2u64) != ':' {
+        return false
+    }
+    parse_bounded_u64(s[0u64..2u64].clone(), 0u64, 23u64)
+        && parse_bounded_u64(s[3u64..5u64].clone(), 0u64, 59u64)
+}
+
+priv fn is_valid_ymd(s: str) -> bool {
+    if s.len() != 10u64 || !btk.filters.is_all_ascii(s) || s.byte(4u64) != '-' || s.byte(7u64) != '-' {
+        return false
+    }
+    btk.filters.is_ascii_digits(s[0u64..4u64].clone())
+        && parse_bounded_u64(s[5u64..7u64].clone(), 1u64, 12u64)
+        && parse_bounded_u64(s[8u64..10u64].clone(), 1u64, 31u64)
+}
+
+/// Consumes one or more ASCII spaces starting at `pos`. Returns false if none were present.
+priv fn skip_spaces(line: str, mut pos: u64) -> bool {
+    let start = pos
+    while pos < line.len() && line.byte(pos) == ' ' {
+        pos += 1u64
+    }
+    pos > start
+}
+
+/// Reads the next non-space token starting at `pos`, verifying ASCII space boundaries so slicing
+/// never crosses inside a multi-byte UTF-8 scalar.
+priv fn next_space_token(line: str, mut pos: u64) -> Option<str> {
+    let start = pos
+    while pos < line.len() && line.byte(pos) != ' ' {
+        if line.byte(pos) < 32u8 {
+            return .None
+        }
+        pos += 1u64
+    }
+    if pos == start {
+        return .None
+    }
+    .Some(line[start..pos].clone())
+}
+
+priv fn is_total_line(line: str, human: bool) -> bool {
+    if !line.starts_with("total ") || line.len() <= 6u64 {
+        return false
+    }
+    is_valid_ls_size(line[6u64..line.len()].clone(), human)
+}
+
+/// Strictly validates a GNU/POSIX `ls -l` entry line and preserves exact filename bytes
+/// (including leading/trailing spaces, dashes, Unicode, and symlink `name -> target`).
+priv fn parse_long_row(line: str, human: bool) -> Option<LongEntry> {
+    let pos: u64 = 0u64
+    let mode = match next_space_token(line, mut pos) {
+        .Some(tok) => tok,
+        .None => return .None,
+    }
+    if !is_valid_mode(mode) {
+        return .None
+    }
+    let kind = mode.byte(0u64)
+
+    if !skip_spaces(line, mut pos) {
+        return .None
+    }
+    let links = match next_space_token(line, mut pos) {
+        .Some(tok) => tok,
+        .None => return .None,
+    }
+    if !btk.filters.is_ascii_digits(links) {
+        return .None
+    }
+
+    if !skip_spaces(line, mut pos) {
+        return .None
+    }
+    let _owner = match next_space_token(line, mut pos) {
+        .Some(tok) => tok,
+        .None => return .None,
+    }
+
+    if !skip_spaces(line, mut pos) {
+        return .None
+    }
+    let _group = match next_space_token(line, mut pos) {
+        .Some(tok) => tok,
+        .None => return .None,
+    }
+
+    if !skip_spaces(line, mut pos) {
+        return .None
+    }
+    let size = match next_space_token(line, mut pos) {
+        .Some(tok) => tok,
+        .None => return .None,
+    }
+    if !is_valid_ls_size(size, human) {
+        return .None
+    }
+
+    if !skip_spaces(line, mut pos) {
+        return .None
+    }
+    let t1 = match next_space_token(line, mut pos) {
+        .Some(tok) => tok,
+        .None => return .None,
+    }
+    if is_month_abbr(t1) {
+        if !skip_spaces(line, mut pos) {
+            return .None
+        }
+        let day = match next_space_token(line, mut pos) {
+            .Some(tok) => tok,
+            .None => return .None,
+        }
+        if day.len() > 2u64 || !parse_bounded_u64(day, 1u64, 31u64) {
+            return .None
+        }
+        if !skip_spaces(line, mut pos) {
+            return .None
+        }
+        let hm_or_year = match next_space_token(line, mut pos) {
+            .Some(tok) => tok,
+            .None => return .None,
+        }
+        let valid_time = is_valid_hm(hm_or_year)
+            || (hm_or_year.len() == 4u64 && btk.filters.is_ascii_digits(hm_or_year))
+        if !valid_time {
+            return .None
+        }
+    } else if is_valid_ymd(t1) {
+        if !skip_spaces(line, mut pos) {
+            return .None
+        }
+        let hm = match next_space_token(line, mut pos) {
+            .Some(tok) => tok,
+            .None => return .None,
+        }
+        if !is_valid_hm(hm) {
+            return .None
+        }
+    } else {
+        return .None
+    }
+
+    // Consume EXACTLY one ASCII space separating timestamp from filename, so filenames with
+    // leading spaces (e.g. ` lead.txt`) remain completely intact.
+    if pos >= line.len() || line.byte(pos) != ' ' {
+        return .None
+    }
+    pos += 1u64
+    if pos >= line.len() {
+        return .None
+    }
+    let name = line[pos..line.len()].clone()
+    if kind == 'l' {
+        let pair = std.text.split_once(name, " -> ") catch {
+            std.NotFound {} => return .None,
+        }
+        if pair.before.len() == 0u64 || pair.after.len() == 0u64 {
+            return .None
+        }
+    }
+    .Some(LongEntry { kind, size, name })
+}
+
+priv fn kind_prefix(kind: u8) -> str {
+    if kind == 'd' {
+        "d "
+    } else if kind == 'l' {
+        "l "
+    } else if kind == 'p' {
+        "p "
+    } else if kind == 's' {
+        "s "
+    } else {
+        "- "
+    }
+}
+
+priv fn emit_long_entry(mut out: std.text.Builder, entry: LongEntry) {
+    out.push_str(kind_prefix(entry.kind))
+    out.push_str(entry.size)
+    out.push_str(" ")
+    out.push_line(entry.name)
+}
+
+priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [u8]) -> btk.filters.FilterOutcome {
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+    let out = std.text.Builder.with_capacity(text.len())
+    let state: LongState = .Start
+    let n = lines.len()
+    let i: u64 = 0u64
+    let dir_entries: u64 = 0u64
+    let dir_total_line = ""
+    let has_dir_total = false
+    let emitted_any = false
+
+    while i < n {
+        let line = lines[i]
+        match state {
+            .Start => {
+                if is_total_line(line, human) {
+                    state = .InDir
+                    dir_entries = 0u64
+                    dir_total_line = line.clone()
+                    has_dir_total = true
+                    i += 1u64
+                } else if parse_long_row(line, human) is .Some(entry) {
+                    emit_long_entry(mut out, entry)
+                    emitted_any = true
+                    state = .InLooseFiles
+                    i += 1u64
+                } else if line.len() > 1u64
+                    && line.ends_with(":")
+                    && i + 1u64 < n
+                    && is_total_line(lines[i + 1u64], human)
+                {
+                    out.push_line(line)
+                    emitted_any = true
+                    state = .InDir
+                    dir_entries = 0u64
+                    dir_total_line = lines[i + 1u64].clone()
+                    has_dir_total = true
+                    i += 2u64
+                } else {
+                    return .Passthrough { reason: .UnsupportedFormat }
+                }
+            },
+            .InLooseFiles => {
+                if line.len() == 0u64 {
+                    state = .AfterBlank
+                    i += 1u64
+                } else if parse_long_row(line, human) is .Some(entry) {
+                    emit_long_entry(mut out, entry)
+                    emitted_any = true
+                    i += 1u64
+                } else {
+                    return .Passthrough { reason: .UnsupportedFormat }
+                }
+            },
+            .InDir => {
+                if line.len() == 0u64 {
+                    if has_dir_total && dir_entries == 0u64 {
+                        out.push_line(dir_total_line)
+                        emitted_any = true
+                    }
+                    has_dir_total = false
+                    state = .AfterBlank
+                    i += 1u64
+                } else if parse_long_row(line, human) is .Some(entry) {
+                    emit_long_entry(mut out, entry)
+                    emitted_any = true
+                    dir_entries += 1u64
+                    i += 1u64
+                } else {
+                    return .Passthrough { reason: .UnsupportedFormat }
+                }
+            },
+            .AfterBlank => {
+                if line.len() > 1u64
+                    && line.ends_with(":")
+                    && i + 1u64 < n
+                    && is_total_line(lines[i + 1u64], human)
+                {
+                    if emitted_any {
+                        out.push_str("\n")
+                    }
+                    out.push_line(line)
+                    emitted_any = true
+                    state = .InDir
+                    dir_entries = 0u64
+                    dir_total_line = lines[i + 1u64].clone()
+                    has_dir_total = true
+                    i += 2u64
+                } else {
+                    return .Passthrough { reason: .UnsupportedFormat }
+                }
+            },
+        }
+    }
+
+    if state is .AfterBlank {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    if (state is .InDir) && has_dir_total && dir_entries == 0u64 {
+        out.push_line(dir_total_line)
+        emitted_any = true
+    }
+    if !emitted_any {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    btk.filters.finalize_filtered(out.finish(), orig_stdout, orig_stderr)
+}
+
+priv fn find_last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Groups single-column path listings (e.g. `ls dir/a.txt dir/b.txt`) by parent directory only
+/// when every line has a directory prefix and grouping strictly reduces output size.
+priv fn filter_ls_single_column(text: str, orig_stdout: [u8], orig_stderr: [u8]) -> btk.filters.FilterOutcome {
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+    let groups: std.Map<str, Vec<str>> = std.Map.new()
+    for line in lines {
+        if line.len() == 0u64 || line.byte(0u64) == ' ' || line.ends_with("/:") {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        let slash = match find_last_slash(line) {
+            .Some(idx) => idx,
+            .None => return .Passthrough { reason: .OutputExpanded },
+        }
+        if slash + 1u64 >= line.len() {
+            return .Passthrough { reason: .OutputExpanded }
+        }
+        let prefix = line[0u64..slash + 1u64].clone()
+        let base = line[slash + 1u64..line.len()].clone()
+        groups.push_entry(prefix, base)
+    }
+
+    let out = std.text.Builder.with_capacity(text.len())
+    let keys = groups.keys_view()
+    let vals = groups.values_view()
+    for idx in 0u64..keys.len {
+        let prefix = keys[idx]
+        let items = vals[idx].view_of()
+        let k = items.len
+        let flat_overhead = k * prefix.len()
+        let grouped_overhead = prefix.len() + 2u64 + 2u64 * k
+        if grouped_overhead < flat_overhead {
+            out.push_str(prefix)
+            out.push_str(":\n")
+            for item in items {
+                out.push_str("  ")
+                out.push_line(item)
+            }
+        } else {
+            for item in items {
+                out.push_str(prefix)
+                out.push_line(item)
+            }
+        }
+    }
+    btk.filters.finalize_filtered(out.finish(), orig_stdout, orig_stderr)
+}
+
+/// Compresses supported `ls` output while preserving every entry, file type, size (for `-l`),
+/// and exact filename bytes. Fails closed on CRLF, ANSI escapes, invalid UTF-8, BSD/unrecognized
+/// column formats, non-zero exit codes, and non-shrinking output.
+pub fn filter_ls(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    let flags = match parse_ls_flags(input.args.view_of()) {
+        .Some(f) => f,
+        .None => return .Passthrough { reason: .UnsupportedFlags },
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    if !text.ends_with("\n") {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    if flags.long_format {
+        filter_ls_long(text, flags.human_readable, input.stdout.view_of(), input.stderr.view_of())
+    } else {
+        filter_ls_single_column(text, input.stdout.view_of(), input.stderr.view_of())
+    }
+}

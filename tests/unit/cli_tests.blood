@@ -145,10 +145,111 @@ test "cli passes through unrecognized global flags, unsupported git flags, and n
     assert btk.cli.parse(make_argv(["git", "log", "--graph"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "log", "--stdin"])) is .Passthrough { .. }
 
-    // Unsupported git subcommands and non-M1 commands stay on safe passthrough.
+    // Unsupported git subcommands and non-filtered commands stay on safe passthrough.
     assert btk.cli.parse(make_argv(["git", "commit", "-m", "msg"])) is .Passthrough { .. }
-    assert btk.cli.parse(make_argv(["ls", "-la"])) is .Passthrough { .. }
-    assert btk.cli.parse(make_argv(["find", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["cat", "README.md"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["echo", "hello"])) is .Passthrough { .. }
+    // Single-file grep without -H/-r and stdin-reading rg stay on safe passthrough.
     assert btk.cli.parse(make_argv(["grep", "pattern", "file"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["rg", "pattern"])) is .Passthrough { .. }
+}
+
+test "cli dispatches supported M2 system and search commands" {
+    match btk.cli.parse(make_argv(["ls", "-la", "src"])) {
+        .Filtered { filter, subcommand, subcommand_args, .. } => {
+            assert filter == .SystemLs
+            assert subcommand == "ls"
+            assert subcommand_args.len() == 2u64
+        },
+        _ => assert false,
+    }
+
+    assert btk.cli.parse(make_argv(["/usr/bin/ls", "-lh", "--color=never"])) is .Filtered { filter: .SystemLs, .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-maxdepth", "2", "-type", "f"])) is .Filtered { filter: .SystemFind, .. }
+    assert btk.cli.parse(make_argv(["/usr/bin/find", "src", "-name", "*.blood"])) is .Filtered { filter: .SystemFind, .. }
+    assert btk.cli.parse(make_argv(["grep", "-rn", "pattern", "."])) is .Filtered { filter: .SearchGrep, .. }
+    assert btk.cli.parse(make_argv(["grep", "-nH", "pattern", "a.txt"])) is .Filtered { filter: .SearchGrep, .. }
+    assert btk.cli.parse(make_argv(["grep", "-n", "pattern", "a.txt", "b.txt"])) is .Filtered { filter: .SearchGrep, .. }
+    assert btk.cli.parse(make_argv(["/usr/bin/rg", "-n", "pattern", "."])) is .Filtered { filter: .SearchRg, .. }
+    assert btk.cli.parse(make_argv(["rg", "-S", "-g", "*.blood", "pattern", "src"])) is .Filtered { filter: .SearchRg, .. }
+    assert btk.cli.parse(make_argv(["rg", "-e", "pat", "src"])) is .Filtered { filter: .SearchRg, .. }
+    assert btk.cli.parse(make_argv(["rg", "--", "-pat", "src"])) is .Filtered { filter: .SearchRg, .. }
+}
+
+test "cli routes M2 stdin traps, side-effect actions, and machine-readable flags to passthrough" {
+    // ls unsupported / machine-readable flags
+    assert btk.cli.parse(make_argv(["ls", "-Z"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "--zero"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "--dired"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-b"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-Q"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "--quoting-style=shell"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "--color=always"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-i"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-s"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-R"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-d", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "--full-time"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "--time-style=iso"])) is .Passthrough { .. }
+
+    // find side-effect and custom/binary output actions
+    assert btk.cli.parse(make_argv(["find", ".", "-exec", "echo", "{}", ";"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-execdir", "rm", "{}", "+"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-ok", "rm", "{}", ";"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-delete"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-print0"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-printf", "%p\n"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-ls"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-fprint", "out.txt"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["find", ".", "-quit"])) is .Passthrough { .. }
+
+    // grep stdin traps and machine-readable / unsupported flags
+    assert btk.cli.parse(make_argv(["grep", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-n", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-r", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-e", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-rn", "pat", "-"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-rn", "pat", "--", "-"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-f", "-", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "--file=-", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "--file", "-", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-rl", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-rc", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-ro", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-rZ", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-rz", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-r", "-A", "2", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["grep", "-r", "--color=always", "pat", "."])) is .Passthrough { .. }
+
+    // rg stdin traps and machine-readable / unsupported flags
+    assert btk.cli.parse(make_argv(["rg", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-n", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-e", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--", "pat"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "pat", "-"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "pat", "--", "-"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-f", "-", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--file=-", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--file", "-", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--json", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-0", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--null", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--vimgrep", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-l", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-c", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--stats", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-o", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--files", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--type-list"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "--color=always", "pat", "."])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["rg", "-C", "2", "pat", "."])) is .Passthrough { .. }
+
+    // Non-UTF-8 argument in M2 command falls back safely to passthrough.
+    let raw_ls: Vec<std.bytes.Bytes> = Vec.new()
+    raw_ls.push(word_bytes("ls"))
+    raw_ls.push(word_bytes("-l"))
+    let bad_arg = std.bytes.Bytes.new()
+    bad_arg.push_byte(255u8)
+    raw_ls.push(move bad_arg)
+    assert btk.cli.parse(move raw_ls) is .Passthrough { .. }
 }

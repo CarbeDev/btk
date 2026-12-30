@@ -1,0 +1,163 @@
+namespace btk.tests
+
+priv fn rg_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "rg",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "rg groups piped path:line:text and path:text matches by file header" {
+    let with_ln = "./docs/readme.md:1:doc foo\n./src/a.txt:1:alpha foo\n./src/a.txt:3:gamma foo baz\n./src/sub/b.txt:1:foo line 1\n./src/sub/b.txt:3:foo line 3\n"
+    match btk.filters.search.filter_rg(rg_input(with_ln, ["-n", "foo", "."], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < with_ln.len()
+            assert s == "./docs/readme.md:\n  1:doc foo\n./src/a.txt:\n  1:alpha foo\n  3:gamma foo baz\n./src/sub/b.txt:\n  1:foo line 1\n  3:foo line 3\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Default piped `rg foo .` omits line numbers (`path:text`).
+    let without_ln = "./src/a.txt:alpha foo\n./src/a.txt:gamma foo baz\n./src/sub/b.txt:foo line 1\n./src/sub/b.txt:foo line 3\n"
+    match btk.filters.search.filter_rg(rg_input(without_ln, ["foo", "."], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < without_ln.len()
+            assert s == "./src/a.txt:\n  alpha foo\n  gamma foo baz\n./src/sub/b.txt:\n  foo line 1\n  foo line 3\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "rg handles --heading format safely and does not misparse single-file line-number output" {
+    // Already-compact unique heading blocks fall back via OutputExpanded (no expansion).
+    let heading_unique = "./src/a.txt\n1:alpha foo\n3:gamma foo\n\n./src/b.txt\n2:beta foo\n"
+    assert btk.filters.search.filter_rg(rg_input(heading_unique, ["--heading", "-n", "foo", "."], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
+
+    // Repeated heading blocks for the same long path merge cleanly when strictly smaller.
+    let heading_dup = "src/filters/search/long_module_name.blood\n1:foo a\n\nsrc/filters/search/long_module_name.blood\n5:foo b\n\nsrc/filters/search/long_module_name.blood\n9:foo c\n"
+    match btk.filters.search.filter_rg(rg_input(heading_dup, ["--heading", "-n", "foo", "src"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < heading_dup.len()
+            assert s == "src/filters/search/long_module_name.blood:\n  1:foo a\n  5:foo b\n  9:foo c\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Malformed heading block (double blank line) fails closed.
+    let bad_heading = "./src/a.txt\n1:foo\n\n\n./src/b.txt\n2:foo\n"
+    assert btk.filters.search.filter_rg(rg_input(bad_heading, ["--heading", "-n", "foo", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Single-file `rg -n foo src/a.txt` outputs `1:text` without filename; MUST NOT mistake `1` for path!
+    let single_file = "1:alpha foo\n3:gamma foo\n"
+    assert btk.filters.search.filter_rg(rg_input(single_file, ["-n", "foo", "src/a.txt"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Single-file `rg foo src/a.txt` with URLs containing `:` MUST NOT mistake `http` for path!
+    let single_urls = "http://example.com/foo\nhttp://other.com/foo\n"
+    assert btk.filters.search.filter_rg(rg_input(single_urls, ["foo", "src/a.txt"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+}
+
+test "rg preserves Unicode, spaces, leading dashes, and supports -S, -g, -t, -e, --no-heading" {
+    let raw = "./café_日本語.txt:1:日本語:foo\n./café_日本語.txt:4:café foo\n./ lead.txt:2:foo lead\n./-dash.txt:3:foo dash\n"
+    match btk.filters.search.filter_rg(rg_input(raw, ["-nS", "--no-heading", "-g", "*.txt", "-t", "txt", "--color=never", "foo", "."], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s.contains("./café_日本語.txt:\n  1:日本語:foo\n  4:café foo\n")
+            assert s.contains("./ lead.txt:\n  2:foo lead\n")
+            assert s.contains("./-dash.txt:\n  3:foo dash\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "rg rejects stdin traps and machine-readable or unsupported flags" {
+    assert !btk.filters.search.rg_flags_supported(["foo"])
+    assert !btk.filters.search.rg_flags_supported(["-n", "foo"])
+    assert !btk.filters.search.rg_flags_supported(["-e", "foo"])
+    assert !btk.filters.search.rg_flags_supported(["--", "foo"])
+    assert !btk.filters.search.rg_flags_supported(["foo", "-"])
+    assert !btk.filters.search.rg_flags_supported(["foo", "--", "-"])
+    assert !btk.filters.search.rg_flags_supported(["-f", "-", "."])
+    assert !btk.filters.search.rg_flags_supported(["--file=-", "."])
+    assert !btk.filters.search.rg_flags_supported(["--file", "-", "."])
+    assert !btk.filters.search.rg_flags_supported(["foo", ""])
+    assert !btk.filters.search.rg_flags_supported(["--json", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-0", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--null", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--null-data", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--vimgrep", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-l", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--files-with-matches", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--files-without-match", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-c", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--count-matches", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--stats", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-o", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--files", "."])
+    assert !btk.filters.search.rg_flags_supported(["--type-list"])
+    assert !btk.filters.search.rg_flags_supported(["--color=always", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-b", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-A", "2", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-B", "2", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-C", "2", "foo", "."])
+
+    assert btk.filters.search.rg_flags_supported(["-n", "foo", "."])
+    assert btk.filters.search.rg_flags_supported(["-e", "foo", "src"])
+    assert btk.filters.search.rg_flags_supported(["src", "-e", "foo"])
+    assert btk.filters.search.rg_flags_supported(["--glob=*.blood", "--type=rust", "--regexp=foo", "."])
+}
+
+test "rg fails closed on non-zero exits, CRLF, invalid UTF-8, and handles 200-match large output" {
+    assert btk.filters.search.filter_rg(rg_input("", ["-n", "foo", "."], .Code { code: 1u8 })) == .Passthrough { reason: .NonZeroExit }
+    assert btk.filters.search.filter_rg(rg_input("", ["-n", "foo", "."], .Code { code: 2u8 })) == .Passthrough { reason: .NonZeroExit }
+    assert btk.filters.search.filter_rg(rg_input("./a.txt:1:foo\r\n./a.txt:2:foo\r\n", ["-n", "foo", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    let bad_utf8: Vec<u8> = Vec.new()
+    bad_utf8.push_bytes(b"./src/a.txt:1:")
+    bad_utf8.push(255u8)
+    bad_utf8.push(10u8)
+    let args: Vec<str> = Vec.new()
+    args.push("-n")
+    args.push("foo")
+    args.push(".")
+    let bad_in = btk.filters.FilterInput {
+        subcommand: "rg",
+        args,
+        stdout: bad_utf8,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.search.filter_rg(bad_in) == .Passthrough { reason: .InvalidUtf8 }
+
+    let raw = std.text.Builder.new()
+    for f in 0u64..10u64 {
+        for line in 1u64..21u64 {
+            raw.push_str("src/filters/search/rg_file_")
+            raw.push_u64(f)
+            raw.push_str(".blood:")
+            raw.push_u64(line)
+            raw.push_line(":ripgrep match")
+        }
+    }
+    let raw_text = raw.finish()
+    match btk.filters.search.filter_rg(rg_input(raw_text, ["-n", "ripgrep", "src"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() * 2u64 < raw_text.len()
+            assert s.contains("src/filters/search/rg_file_0.blood:\n")
+            assert s.contains("src/filters/search/rg_file_9.blood:\n")
+            assert s.contains("  20:ripgrep match\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}

@@ -87,3 +87,48 @@ test "registry falls back on non-zero exit, invalid UTF-8, NUL, and ANSI escapes
     }
     assert btk.registry.apply(.GitStatus, ansi_in) == .Passthrough { reason: .BinaryOrControl }
 }
+
+test "registry resolves and applies M2 system and search filters with stderr separation" {
+    assert btk.registry.resolve_command("ls", ["-la"]) == .Some(.SystemLs)
+    assert btk.registry.resolve_command("ls", ["-i"]) == .None
+    assert btk.registry.resolve_command("find", [".", "-type", "f"]) == .Some(.SystemFind)
+    assert btk.registry.resolve_command("find", [".", "-delete"]) == .None
+    assert btk.registry.resolve_command("grep", ["-rn", "foo", "."]) == .Some(.SearchGrep)
+    assert btk.registry.resolve_command("grep", ["foo"]) == .None
+    assert btk.registry.resolve_command("rg", ["-n", "foo", "."]) == .Some(.SearchRg)
+    assert btk.registry.resolve_command("rg", ["foo"]) == .None
+    assert btk.registry.resolve_command("cat", ["README.md"]) == .None
+
+    let raw_ls = "total 8\n-rw-r--r-- 1 dev users 33 Dec 30 11:48 a.txt\ndrwxr-xr-x 2 dev users 4096 Dec 30 11:48 sub\n"
+    let ls_args: Vec<str> = Vec.new()
+    ls_args.push("-l")
+    let ls_in = btk.filters.FilterInput {
+        subcommand: "ls",
+        args: ls_args,
+        stdout: bytes_of(raw_ls),
+        stderr: bytes_of("ls: minor notice\n"),
+        exit: .Code { code: 0u8 },
+    }
+    match btk.registry.apply(.SystemLs, ls_in) {
+        .Filtered { stdout, stderr } => {
+            let out_s = std.text.from_utf8_slice(stdout.view_of())?
+            let err_s = std.text.from_utf8_slice(stderr.view_of())?
+            assert out_s == "- 33 a.txt\nd 4096 sub\n"
+            assert err_s == "ls: minor notice\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let rg_args: Vec<str> = Vec.new()
+    rg_args.push("-n")
+    rg_args.push("foo")
+    rg_args.push(".")
+    let rg_nomatch = btk.filters.FilterInput {
+        subcommand: "rg",
+        args: rg_args,
+        stdout: Vec.new(),
+        stderr: Vec.new(),
+        exit: .Code { code: 1u8 },
+    }
+    assert btk.registry.apply(.SearchRg, rg_nomatch) == .Passthrough { reason: .NonZeroExit }
+}

@@ -14,7 +14,7 @@ if [[ ! -x "$BTK" ]]; then
 fi
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+trap 'chmod -R u+rwx "$WORK" 2>/dev/null || true; rm -rf "$WORK"' EXIT
 fixture_git_env "$WORK"
 
 RTK_AVAILABLE=0
@@ -31,17 +31,26 @@ RAW_PASS=0 RAW_FAIL=0
 RTK_PASS=0 RTK_FAIL=0 RTK_UNSUP=0 RTK_BLOCKED=0
 BTK_PASS=0 BTK_FAIL=0
 
+# Per-command summary buckets (associative arrays in Bash 4+/5+).
+CMD_GROUPS=("git-status" "git-diff" "git-log" "ls" "find" "grep" "rg" "meta")
+declare -A GRP_RAW_PASS GRP_RAW_FAIL GRP_RTK_PASS GRP_RTK_FAIL GRP_RTK_UNSUP GRP_RTK_BLOCKED GRP_BTK_PASS GRP_BTK_FAIL
+for g in "${CMD_GROUPS[@]}"; do
+    GRP_RAW_PASS[$g]=0; GRP_RAW_FAIL[$g]=0
+    GRP_RTK_PASS[$g]=0; GRP_RTK_FAIL[$g]=0; GRP_RTK_UNSUP[$g]=0; GRP_RTK_BLOCKED[$g]=0
+    GRP_BTK_PASS[$g]=0; GRP_BTK_FAIL[$g]=0
+done
+
 record_status() {
-    local impl="$1" st="$2"
+    local grp="$1" impl="$2" st="$3"
     case "$impl:$st" in
-        raw:PASS) RAW_PASS=$((RAW_PASS + 1)) ;;
-        raw:FAIL) RAW_FAIL=$((RAW_FAIL + 1)) ;;
-        rtk:PASS) RTK_PASS=$((RTK_PASS + 1)) ;;
-        rtk:FAIL) RTK_FAIL=$((RTK_FAIL + 1)) ;;
-        rtk:UNSUPPORTED) RTK_UNSUP=$((RTK_UNSUP + 1)) ;;
-        rtk:BLOCKED) RTK_BLOCKED=$((RTK_BLOCKED + 1)) ;;
-        btk:PASS) BTK_PASS=$((BTK_PASS + 1)) ;;
-        btk:FAIL) BTK_FAIL=$((BTK_FAIL + 1)) ;;
+        raw:PASS)        RAW_PASS=$((RAW_PASS + 1));       GRP_RAW_PASS[$grp]=$((GRP_RAW_PASS[$grp] + 1)) ;;
+        raw:FAIL)        RAW_FAIL=$((RAW_FAIL + 1));       GRP_RAW_FAIL[$grp]=$((GRP_RAW_FAIL[$grp] + 1)) ;;
+        rtk:PASS)        RTK_PASS=$((RTK_PASS + 1));       GRP_RTK_PASS[$grp]=$((GRP_RTK_PASS[$grp] + 1)) ;;
+        rtk:FAIL)        RTK_FAIL=$((RTK_FAIL + 1));       GRP_RTK_FAIL[$grp]=$((GRP_RTK_FAIL[$grp] + 1)) ;;
+        rtk:UNSUPPORTED) RTK_UNSUP=$((RTK_UNSUP + 1));     GRP_RTK_UNSUP[$grp]=$((GRP_RTK_UNSUP[$grp] + 1)) ;;
+        rtk:BLOCKED)     RTK_BLOCKED=$((RTK_BLOCKED + 1)); GRP_RTK_BLOCKED[$grp]=$((GRP_RTK_BLOCKED[$grp] + 1)) ;;
+        btk:PASS)        BTK_PASS=$((BTK_PASS + 1));       GRP_BTK_PASS[$grp]=$((GRP_BTK_PASS[$grp] + 1)) ;;
+        btk:FAIL)        BTK_FAIL=$((BTK_FAIL + 1));       GRP_BTK_FAIL[$grp]=$((GRP_BTK_FAIL[$grp] + 1)) ;;
     esac
 }
 
@@ -58,20 +67,20 @@ byte_size() {
 }
 
 print_header() {
-    echo "=== BTK M1 3-Way Differential Conformance ==="
-    echo "raw: $(git --version)"
+    echo "=== BTK M1+M2 3-Way Differential Conformance ==="
+    echo "raw: $(git --version); $(rg --version | head -n 1)"
     echo "rtk-oss (Apache-2.0): $RTK_VERSION"
     echo "btk: $("$BTK" --version)"
     printf "%-24s %-8s %-12s %-8s %s\n" "CASE" "RAW" "RTK-OSS" "BTK" "BYTES (raw -> btk)"
     printf "%-24s %-8s %-12s %-8s %s\n" "------------------------" "--------" "------------" "--------" "------------------"
 }
 
-# Runs one differential case in a fresh isolated repo created by `$setup_fn`.
-# `$check_fn <impl> <repo> <rc> <out> <err> <raw_out> <raw_err>` returns 0 (PASS) or 1 (FAIL).
-# If `$rtk_mode` is "UNSUPPORTED", RTK is reported UNSUPPORTED without invocation.
+# Runs one differential case in a fresh isolated directory created by `$setup_fn`.
+# `$check_fn <impl> <dir> <rc> <out> <err> <raw_out> <raw_err>` returns 0 (PASS) or 1 (FAIL).
+# If `$rtk_mode` is "UNSUPPORTED" or "BYPASS", RTK is reported UNSUPPORTED without invocation.
 run_case() {
-    local id="$1" setup_fn="$2" check_fn="$3" rtk_mode="$4"
-    shift 4
+    local grp="$1" id="$2" setup_fn="$3" check_fn="$4" rtk_mode="$5"
+    shift 5
     local case_dir="$WORK/$id"
     local repo="$case_dir/repo"
     mkdir -p "$case_dir"
@@ -83,7 +92,7 @@ run_case() {
     if "$check_fn" raw "$repo" "$raw_rc" "$case_dir/raw.out" "$case_dir/raw.err" "$case_dir/raw.out" "$case_dir/raw.err"; then
         raw_st="PASS"
     fi
-    record_status raw "$raw_st"
+    record_status "$grp" raw "$raw_st"
 
     local rtk_st="BLOCKED"
     if [[ "$rtk_mode" == "UNSUPPORTED" || "$rtk_mode" == "BYPASS" ]]; then
@@ -98,7 +107,7 @@ run_case() {
             rtk_st="FAIL"
         fi
     fi
-    record_status rtk "$rtk_st"
+    record_status "$grp" rtk "$rtk_st"
 
     local btk_cmd=("$BTK" "$@")
     if [[ "$rtk_mode" == "BYPASS" ]]; then
@@ -110,7 +119,7 @@ run_case() {
     if "$check_fn" btk "$repo" "$btk_rc" "$case_dir/btk.out" "$case_dir/btk.err" "$case_dir/raw.out" "$case_dir/raw.err"; then
         btk_st="PASS"
     fi
-    record_status btk "$btk_st"
+    record_status "$grp" btk "$btk_st"
 
     local raw_sz btk_sz
     raw_sz="$(byte_size "$case_dir/raw.out")"
@@ -125,7 +134,7 @@ run_case() {
     fi
 }
 
-# --- Semantic fact checkers ---
+# --- M1 Git semantic fact checkers ---
 
 check_status_clean() {
     local impl="$1" _repo="$2" rc="$3" out="$4" err="$5" raw_out="$6"
@@ -166,7 +175,6 @@ check_status_conflict() {
     local impl="$1" _repo="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     grep -q "main" "$out" || return 1
-    # Assert conflict state independently of the neutral filename `shared.txt`.
     grep -qiE "unmerged|unresolved conflict|merge in progress|both modified|[[:space:]]*UU[[:space:]]" "$out" || return 1
     grep -q "shared.txt" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
@@ -235,7 +243,6 @@ check_diff_empty() {
         [[ ! -s "$out" ]] || return 1
         cmp -s "$raw_out" "$out" || return 1
     else
-        # Verify reference implementation also emits no diff content (empty or whitespace-only).
         [[ -z "$(tr -d '[:space:]' <"$out")" ]] || return 1
     fi
 }
@@ -320,9 +327,241 @@ check_bypass_status() {
     fi
 }
 
-# Exactly-once execution verification for filtered path (status, diff, log).
-run_exactly_once_case() {
-    local id="filtered-exactly-once"
+# --- M2 ls / find / grep / rg semantic fact checkers ---
+
+check_ls_long() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "a.txt" "$out" || return 1
+    grep -qF "helper.txt" "$out" || return 1
+    grep -qF "link_a -> a.txt" "$out" || return 1
+    grep -qF "sub" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_ls_empty() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_out" "$out" || return 1
+    fi
+}
+
+check_ls_unusual() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "old file.txt" "$out" || return 1
+    grep -qF -- "-dash.txt" "$out" || return 1
+    grep -qF "café_日本語.txt" "$out" || return 1
+    grep -qF "link space -> old file.txt" "$out" || return 1
+    # BTK and raw must preserve the exact leading space in ` lead.txt`.
+    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
+        grep -qF "  lead.txt" "$out" || return 1
+    else
+        grep -qF "lead.txt" "$out" || return 1
+    fi
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_ls_large() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "file_1.txt" "$out" || return 1
+    grep -qF "file_30.txt" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_ls_inode() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qE '^[[:space:]]*[0-9]+[[:space:]]+' "$out" || return 1
+    grep -qF "a.txt" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_out" "$out" || return 1
+    fi
+}
+
+check_ls_denied() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" _raw_out="$6" raw_err="$7"
+    [[ "$rc" -ne 0 && ! -s "$out" && -s "$err" ]] || return 1
+    grep -qi "permission denied" "$err" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_err" "$err" || return 1
+    fi
+}
+
+check_find_tree() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "a.txt" "$out" || return 1
+    grep -qF "b.txt" "$out" || return 1
+    grep -qF "helper.txt" "$out" || return 1
+    grep -qF "readme.md" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_find_type_f() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "a.txt" "$out" || return 1
+    grep -qF "b.txt" "$out" || return 1
+    grep -qF "helper.txt" "$out" || return 1
+    ! grep -qF "readme.md" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_find_empty() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
+        [[ ! -s "$out" ]] || return 1
+        cmp -s "$raw_out" "$out" || return 1
+    else
+        [[ -z "$(tr -d '[:space:]' <"$out")" ]] || return 1
+    fi
+}
+
+check_find_unusual() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "old file.txt" "$out" || return 1
+    grep -qF -- "-dash.txt" "$out" || return 1
+    grep -qF "café_日本語.txt" "$out" || return 1
+    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
+        grep -qF " lead.txt" "$out" || return 1
+    else
+        grep -qF "lead.txt" "$out" || return 1
+    fi
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_find_large() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "alpha" "$out" || return 1
+    grep -qF "delta" "$out" || return 1
+    grep -qF "file_1.txt" "$out" || return 1
+    grep -qF "file_30.txt" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_find_print0() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    cmp -s "$raw_out" "$out" || return 1
+}
+
+check_find_denied() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6" raw_err="$7"
+    [[ "$rc" -eq 1 && -s "$err" ]] || return 1
+    grep -qi "permission denied" "$err" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_out" "$out" || return 1
+        cmp -s "$raw_err" "$err" || return 1
+    fi
+}
+
+check_search_matches() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "a.txt" "$out" || return 1
+    grep -qF "b.txt" "$out" || return 1
+    grep -qF "readme.md" "$out" || return 1
+    grep -qF "alpha needle" "$out" || return 1
+    grep -qF "gamma needle baz" "$out" || return 1
+    grep -qF "needle line 3" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_search_nomatch() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 1 && ! -s "$err" ]] || return 1
+    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
+        [[ ! -s "$out" ]] || return 1
+        cmp -s "$raw_out" "$out" || return 1
+    else
+        [[ -z "$(tr -d '[:space:]' <"$out")" ]] || return 1
+    fi
+}
+
+check_search_unusual() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "old file.txt" "$out" || return 1
+    grep -qF -- "-dash.txt" "$out" || return 1
+    grep -qF "café_日本語.txt" "$out" || return 1
+    grep -qF "needle lead 2" "$out" || return 1
+    grep -qF "needle two" "$out" || return 1
+    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
+        grep -qF " lead.txt" "$out" || return 1
+    fi
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_search_large() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "needle a 1" "$out" || return 1
+    grep -qF "needle d 30 extra" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_grep_count() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "a.txt:2" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_out" "$out" || return 1
+    fi
+}
+
+check_rg_json() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF '"type":"match"' "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        # `rg --json` embeds per-run nanosecond timings and can traverse files across threads,
+        # so normalize elapsed timings and sort NDJSON records to verify exact passthrough.
+        diff -u \
+            <(sed -E 's/"nanos":[0-9]+/"nanos":0/g; s/"human":"[0-9.]+s"/"human":"0s"/g' "$raw_out" | sort) \
+            <(sed -E 's/"nanos":[0-9]+/"nanos":0/g; s/"human":"[0-9.]+s"/"human":"0s"/g' "$out" | sort) \
+            >/dev/null || return 1
+    fi
+}
+
+check_search_denied() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6" raw_err="$7"
+    [[ "$rc" -eq 2 && -s "$err" ]] || return 1
+    grep -qi "permission denied" "$err" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_out" "$out" || return 1
+        cmp -s "$raw_err" "$err" || return 1
+    fi
+}
+
+# Exactly-once execution verification for M1 Git filtered path (status, diff, log).
+run_exactly_once_git_case() {
+    local id="git-exactly-once"
     local case_dir="$WORK/$id"
     local repo="$case_dir/repo"
     local spy_dir="$case_dir/spy"
@@ -367,39 +606,132 @@ EOF
         rtk_counts="n/a"
     fi
 
-    record_status raw "$raw_st"
-    record_status rtk "$rtk_st"
-    record_status btk "$btk_st"
+    record_status meta raw "$raw_st"
+    record_status meta rtk "$rtk_st"
+    record_status meta btk "$btk_st"
     printf "%-24s %-8s %-12s %-8s %s\n" "$id" "$raw_st" "$rtk_st" "$btk_st" "btk=$btk_counts rtk=$rtk_counts"
+}
+
+# Exactly-once execution verification for M2 filtered path (ls, find, grep, rg).
+run_exactly_once_m2_case() {
+    local id="m2-exactly-once"
+    local case_dir="$WORK/$id"
+    local dir="$case_dir/repo"
+    local spy_dir="$case_dir/spy"
+    mkdir -p "$case_dir" "$spy_dir"
+    fixture_m2_tree "$dir"
+
+    local tool real_bin
+    for tool in ls find grep rg; do
+        real_bin="$(command -v "$tool")"
+        cat >"$spy_dir/$tool" <<EOF
+#!/usr/bin/env bash
+echo 1 >>"\$BTK_SPY_LOG"
+exec "$real_bin" "\$@"
+EOF
+        chmod +x "$spy_dir/$tool"
+    done
+
+    local raw_st="PASS" btk_st="PASS" rtk_st="UNSUPPORTED"
+    local btk_counts=""
+    local spec
+    for spec in "ls -la src" "find ." "grep -rn needle ." "rg -n needle ."; do
+        read -r -a parts <<<"$spec"
+        tool="${parts[0]}"
+        local rest=("${parts[@]:1}")
+
+        : >"$case_dir/raw_${tool}.cnt"
+        (cd "$dir" && BTK_SPY_LOG="$case_dir/raw_${tool}.cnt" "$spy_dir/$tool" "${rest[@]}" >/dev/null 2>&1) || raw_st="FAIL"
+        [[ "$(wc -l <"$case_dir/raw_${tool}.cnt" | tr -d ' ')" -eq 1 ]] || raw_st="FAIL"
+
+        : >"$case_dir/btk_${tool}.cnt"
+        (cd "$dir" && BTK_SPY_LOG="$case_dir/btk_${tool}.cnt" "$BTK" "$spy_dir/$tool" "${rest[@]}" >"$case_dir/btk_${tool}.out" 2>"$case_dir/btk_${tool}.err") || btk_st="FAIL"
+        local btk_n
+        btk_n="$(wc -l <"$case_dir/btk_${tool}.cnt" | tr -d ' ')"
+        btk_counts="${btk_counts:+${btk_counts}/}${btk_n}"
+        [[ "$btk_n" -eq 1 && ! -s "$case_dir/btk_${tool}.err" ]] || btk_st="FAIL"
+    done
+
+    record_status meta raw "$raw_st"
+    record_status meta rtk "$rtk_st"
+    record_status meta btk "$btk_st"
+    printf "%-24s %-8s %-12s %-8s %s\n" "$id" "$raw_st" "$rtk_st" "$btk_st" "btk=$btk_counts"
 }
 
 print_header
 
-# git status cases
-run_case "status-clean"     fixture_clean_repo         check_status_clean     RUN         git status
-run_case "status-dirty"     fixture_dirty_repo         check_status_dirty     RUN         git status
-run_case "status-detached"  fixture_detached_repo      check_status_detached  RUN         git status
-run_case "status-conflict"  fixture_conflict_repo      check_status_conflict  RUN         git status
-run_case "status-porcelain" fixture_dirty_repo         check_status_porcelain RUN         git status --porcelain
-run_case "status-non-repo"  fixture_non_repo           check_status_non_repo  RUN         git status
+# M1: git status cases
+run_case git-status "status-clean"     fixture_clean_repo         check_status_clean     RUN    git status
+run_case git-status "status-dirty"     fixture_dirty_repo         check_status_dirty     RUN    git status
+run_case git-status "status-detached"  fixture_detached_repo      check_status_detached  RUN    git status
+run_case git-status "status-conflict"  fixture_conflict_repo      check_status_conflict  RUN    git status
+run_case git-status "status-porcelain" fixture_dirty_repo         check_status_porcelain RUN    git status --porcelain
+run_case git-status "status-non-repo"  fixture_non_repo           check_status_non_repo  RUN    git status
 
-# git diff cases
-run_case "diff-modified"    fixture_diff_modified_repo check_diff_modified    RUN         git diff
-run_case "diff-add-del"     fixture_diff_add_del_repo  check_diff_add_del     RUN         git diff HEAD
-run_case "diff-name-only"   fixture_diff_modified_repo check_diff_name_only   RUN         git diff --name-only
-run_case "diff-empty"       fixture_clean_repo         check_diff_empty       RUN         git diff
-run_case "diff-invalid-ref" fixture_clean_repo         check_diff_invalid_ref RUN         git diff nonexistent-ref
+# M1: git diff cases
+run_case git-diff   "diff-modified"    fixture_diff_modified_repo check_diff_modified    RUN    git diff
+run_case git-diff   "diff-add-del"     fixture_diff_add_del_repo  check_diff_add_del     RUN    git diff HEAD
+run_case git-diff   "diff-name-only"   fixture_diff_modified_repo check_diff_name_only   RUN    git diff --name-only
+run_case git-diff   "diff-empty"       fixture_clean_repo         check_diff_empty       RUN    git diff
+run_case git-diff   "diff-invalid-ref" fixture_clean_repo         check_diff_invalid_ref RUN    git diff nonexistent-ref
 
-# git log cases
-run_case "log-multi"        fixture_log_repo           check_log_multi        RUN         git log
-run_case "log-n2"           fixture_log_repo           check_log_n2           RUN         git log -n 2
-run_case "log-oneline"      fixture_log_repo           check_log_oneline      RUN         git log --oneline
-run_case "log-format"       fixture_log_repo           check_log_format       RUN         git log --format=%H
-run_case "log-unborn"       fixture_unborn_repo        check_log_unborn       RUN         git log
+# M1: git log cases
+run_case git-log    "log-multi"        fixture_log_repo           check_log_multi        RUN    git log
+run_case git-log    "log-n2"           fixture_log_repo           check_log_n2           RUN    git log -n 2
+run_case git-log    "log-oneline"      fixture_log_repo           check_log_oneline      RUN    git log --oneline
+run_case git-log    "log-format"       fixture_log_repo           check_log_format       RUN    git log --format=%H
+run_case git-log    "log-unborn"       fixture_unborn_repo        check_log_unborn       RUN    git log
+
+# M2: ls cases
+run_case ls         "ls-long"          fixture_m2_tree            check_ls_long          RUN    ls -la src
+run_case ls         "ls-human"         fixture_m2_tree            check_ls_long          RUN    ls -lh src
+run_case ls         "ls-empty"         fixture_m2_empty_dir       check_ls_empty         RUN    ls -l
+run_case ls         "ls-unusual"       fixture_m2_unusual_dir     check_ls_unusual       RUN    ls -la sub
+run_case ls         "ls-large"         fixture_m2_large_dir       check_ls_large         RUN    ls -l src/alpha
+run_case ls         "ls-unsupported-i" fixture_m2_tree            check_ls_inode         RUN    ls -i src
+run_case ls         "ls-error-denied"  fixture_m2_denied_dir      check_ls_denied        RUN    ls -l locked
+
+# M2: find cases
+run_case find       "find-tree"        fixture_m2_tree            check_find_tree        RUN    find .
+run_case find       "find-type-f"      fixture_m2_tree            check_find_type_f      RUN    find . -type f -name '*.txt'
+run_case find       "find-empty"       fixture_m2_tree            check_find_empty       RUN    find . -type f -name '*.none'
+run_case find       "find-unusual"     fixture_m2_unusual_dir     check_find_unusual     RUN    find .
+run_case find       "find-large"       fixture_m2_large_dir       check_find_large       RUN    find src -type f
+run_case find       "find-print0"      fixture_m2_tree            check_find_print0      RUN    find . -maxdepth 1 -print0
+run_case find       "find-error-denied" fixture_m2_denied_dir     check_find_denied      RUN    find .
+
+# M2: grep cases
+run_case grep       "grep-recursive"   fixture_m2_tree            check_search_matches   RUN    grep -rn needle .
+run_case grep       "grep-nomatch"     fixture_m2_tree            check_search_nomatch   RUN    grep -rn NO_MATCH_XYZ .
+run_case grep       "grep-unusual"     fixture_m2_unusual_dir     check_search_unusual   RUN    grep -rn needle .
+run_case grep       "grep-large"       fixture_m2_large_dir       check_search_large     RUN    grep -rn needle src
+run_case grep       "grep-count"       fixture_m2_tree            check_grep_count       RUN    grep -rc needle .
+run_case grep       "grep-error-denied" fixture_m2_denied_dir     check_search_denied    RUN    grep -rn needle .
+
+# M2: rg cases
+run_case rg         "rg-line-num"      fixture_m2_tree            check_search_matches   RUN    rg -n needle .
+run_case rg         "rg-default"       fixture_m2_tree            check_search_matches   RUN    rg needle .
+run_case rg         "rg-nomatch"       fixture_m2_tree            check_search_nomatch   RUN    rg -n NO_MATCH_XYZ .
+run_case rg         "rg-unusual"       fixture_m2_unusual_dir     check_search_unusual   RUN    rg -n needle .
+run_case rg         "rg-large"         fixture_m2_large_dir       check_search_large     RUN    rg -n needle src
+run_case rg         "rg-json"          fixture_m2_tree            check_rg_json          RUN    rg --json needle .
+run_case rg         "rg-error-denied"  fixture_m2_denied_dir      check_search_denied    RUN    rg -n needle .
 
 # bypass & exactly-once cases
-run_case "bypass-git-status" fixture_dirty_repo        check_bypass_status    BYPASS      git status
-run_exactly_once_case
+run_case meta       "bypass-git-status" fixture_dirty_repo        check_bypass_status    BYPASS git status
+run_exactly_once_git_case
+run_exactly_once_m2_case
+
+echo ""
+echo "PER-COMMAND SUMMARY:"
+printf "%-12s %-18s %-38s %-18s\n" "COMMAND" "RAW(P/F)" "RTK-OSS(P/F/U/B)" "BTK(P/F)"
+for g in "${CMD_GROUPS[@]}"; do
+    printf "%-12s PASS=%-2s FAIL=%-2s    PASS=%-2s FAIL=%-2s UNSUP=%-2s BLOCKED=%-2s   PASS=%-2s FAIL=%-2s\n" \
+        "$g" \
+        "${GRP_RAW_PASS[$g]}" "${GRP_RAW_FAIL[$g]}" \
+        "${GRP_RTK_PASS[$g]}" "${GRP_RTK_FAIL[$g]}" "${GRP_RTK_UNSUP[$g]}" "${GRP_RTK_BLOCKED[$g]}" \
+        "${GRP_BTK_PASS[$g]}" "${GRP_BTK_FAIL[$g]}"
+done
 
 echo ""
 echo "SUMMARY: raw(PASS=$RAW_PASS FAIL=$RAW_FAIL) rtk-oss(PASS=$RTK_PASS FAIL=$RTK_FAIL UNSUPPORTED=$RTK_UNSUP BLOCKED=$RTK_BLOCKED) btk(PASS=$BTK_PASS FAIL=$BTK_FAIL)"

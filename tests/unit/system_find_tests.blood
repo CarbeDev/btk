@@ -1,0 +1,115 @@
+namespace btk.tests
+
+priv fn find_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "find",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "find groups nested paths by parent directory while preserving all paths verbatim" {
+    let raw = ".\n./src\n./src/link_a\n./src/sub\n./src/sub/b.txt\n./src/a.txt\n./docs\n./docs/readme.md\n"
+    match btk.filters.system.filter_find(find_input(raw, ["."], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == ".\n./src\n./docs\n./src/:\n  link_a\n  sub\n  a.txt\n./src/sub/b.txt\n./docs/readme.md\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "find preserves spaces, leading spaces, leading dashes, Unicode, and trailing-slash roots" {
+    let raw = "src/\nsrc/ lead.txt\nsrc/-dash.txt\nsrc/old file.txt\nsrc/café_日本語.txt\n"
+    match btk.filters.system.filter_find(find_input(raw, ["src/", "-type", "f"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == "src/\nsrc/:\n   lead.txt\n  -dash.txt\n  old file.txt\n  café_日本語.txt\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "find allowlists pure listing predicates and rejects side-effect or custom-output actions" {
+    assert btk.filters.system.find_flags_supported([])
+    assert btk.filters.system.find_flags_supported(["-L", "src", "docs", "-maxdepth", "3", "-mindepth", "1", "-type", "f"])
+    assert btk.filters.system.find_flags_supported([".", "(", "-name", "*.blood", "-o", "-iname", "*.sh", ")", "-not", "-path", "*/.git/*", "-print"])
+    assert btk.filters.system.find_flags_supported(["-P", ".", "!", "-type", "l"])
+
+    // Side-effect and binary/custom output actions must route to passthrough.
+    assert !btk.filters.system.find_flags_supported([".", "-exec", "rm", "{}", "+"])
+    assert !btk.filters.system.find_flags_supported([".", "-execdir", "echo", "{}", ";"])
+    assert !btk.filters.system.find_flags_supported([".", "-ok", "rm", "{}", ";"])
+    assert !btk.filters.system.find_flags_supported([".", "-okdir", "rm", "{}", ";"])
+    assert !btk.filters.system.find_flags_supported([".", "-delete"])
+    assert !btk.filters.system.find_flags_supported([".", "-fprint", "out"])
+    assert !btk.filters.system.find_flags_supported([".", "-fprint0", "out"])
+    assert !btk.filters.system.find_flags_supported([".", "-fprintf", "out", "%p\n"])
+    assert !btk.filters.system.find_flags_supported([".", "-fls", "out"])
+    assert !btk.filters.system.find_flags_supported([".", "-ls"])
+    assert !btk.filters.system.find_flags_supported([".", "-printf", "%p\n"])
+    assert !btk.filters.system.find_flags_supported([".", "-print0"])
+    assert !btk.filters.system.find_flags_supported([".", "-quit"])
+
+    // Malformed / unbalanced expressions
+    assert !btk.filters.system.find_flags_supported([".", "(", "-type", "f"])
+    assert !btk.filters.system.find_flags_supported([".", ")"])
+    assert !btk.filters.system.find_flags_supported([".", "-maxdepth", "abc"])
+    assert !btk.filters.system.find_flags_supported([".", "-type", "b"])
+    assert !btk.filters.system.find_flags_supported([".", "-type", "f", "extra_path"])
+}
+
+test "find fails closed on empty output, expansion, embedded newlines, ambiguous names, CRLF, and errors" {
+    assert btk.filters.system.filter_find(find_input("", ["."], .Code { code: 0u8 })) == .Passthrough { reason: .EmptyOutput }
+    // Small output where grouping cannot shrink falls back via OutputExpanded.
+    assert btk.filters.system.filter_find(find_input(".\n./a.txt\n", ["."], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
+
+    // Embedded newline continuation line (`b` does not start with `./`)
+    let embedded = ".\n./src/a\nb\n./src/c\n./src/d\n"
+    assert btk.filters.system.filter_find(find_input(embedded, ["."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // File literally named `:` inside a directory would collide with `dir/:` header
+    let colon_file = "./src/a.txt\n./src/:\n./src/b.txt\n"
+    assert btk.filters.system.filter_find(find_input(colon_file, ["."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Top-level starting path beginning with space would look indented
+    let lead_root = " dir/a.txt\n dir/b.txt\n dir/c.txt\n"
+    assert btk.filters.system.filter_find(find_input(lead_root, [" dir"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // CRLF and non-zero exit (permission denied)
+    assert btk.filters.system.filter_find(find_input("./src/a.txt\r\n./src/b.txt\r\n", ["."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    assert btk.filters.system.filter_find(find_input("./src/a.txt\n./src/b.txt\n", ["."], .Code { code: 1u8 })) == .Passthrough { reason: .NonZeroExit }
+}
+
+test "find handles large 250-path tree with bounded allocation and large shrinkage" {
+    let raw = std.text.Builder.new()
+    for d in 0u64..5u64 {
+        for f in 0u64..50u64 {
+            raw.push_str("src/filters/component_")
+            raw.push_u64(d)
+            raw.push_str("/module_")
+            raw.push_u64(f)
+            raw.push_line(".blood")
+        }
+    }
+    let raw_text = raw.finish()
+    match btk.filters.system.filter_find(find_input(raw_text, ["src", "-type", "f"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() * 2u64 < raw_text.len()
+            assert s.contains("src/filters/component_0/:\n")
+            assert s.contains("  module_0.blood\n")
+            assert s.contains("src/filters/component_4/:\n")
+            assert s.contains("  module_49.blood\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}

@@ -5,10 +5,11 @@
 BTK is Kevin Carbeti’s independent, Apache-2.0 command-line project written in Blood.
 M1 delivers core CLI dispatch, single-execution passthrough and separate-stream
 raw capture, explicit `bypass`, and pure Blood output filters for `git status`,
-`git diff`, and `git log`. All other commands (including M2 targets such as
-`ls`, `find`, `grep`, and `rg`) and machine-readable or unrecognized Git flags
-pass through directly unchanged. There is no raw history persistence and zero
-RTK runtime dependency.
+`git diff`, and `git log`. M2 adds pure Blood system and search filters for
+`ls`, `find`, `grep`, and `rg`. All other commands, stdin-reading searches,
+side-effect actions, and machine-readable or unrecognized flags pass through
+directly unchanged. There is no raw history persistence and zero RTK runtime
+dependency.
 
 ## Build and test
 
@@ -20,9 +21,10 @@ nix-shell --run scripts/build.sh
 nix-shell --run scripts/test.sh
 ```
 
-On other glibc Linux hosts or Apple Silicon macOS, install Bash, curl, tar,
-SHA-256 tools (sha256sum or shasum), cmp, Clang 16+ and the native linker
-and development headers. Use Xcode command line tools on macOS.
+`shell.nix` provides Clang, LLD, `patchelf`, and `ripgrep` (`rg`). On other
+glibc Linux hosts or Apple Silicon macOS, install Bash, curl, tar, SHA-256
+tools (`sha256sum` or `shasum`), `cmp`, `rg` (ripgrep), Clang 16+, and the
+native linker and development headers. Use Xcode command line tools on macOS.
 
 ```sh
 scripts/build.sh
@@ -33,7 +35,7 @@ The test command rebuilds first, runs `blood check`, `blood lint`, native
 `BLOOD_NO_VERDICT_CACHE=1 blood test`, black-box CLI checks, and the 3-way
 differential conformance suite (`tests/differential/run_conformance.sh`). The
 initial build downloads pinned Blood v0.0.28 into gitignored `.toolchain/`,
-and the conformance suite downloads the test-only Apache-2.0 `rtk-oss` v0.49.0
+and the conformance suite downloads the test-only Apache-2.0 `rtk-oss` v1.4.0
 binary into gitignored `.toolchain/rtk-oss/` with SHA-256 verification. Blood
 maintains its own user cache outside the checkout.
 
@@ -43,6 +45,10 @@ maintains its own user cache outside the checkout.
 build/btk git status
 build/btk git diff
 build/btk git log -n 5
+build/btk ls -la
+build/btk find src -type f
+build/btk grep -rn pattern src
+build/btk rg -n pattern src
 build/btk bypass git status
 build/btk --help
 build/btk --version
@@ -51,20 +57,23 @@ build/btk printf '%s\n' 'two words; echo INJECTED'
 
 `--help`/`-h` and `--version`/`-V` are recognized only as the first argument to
 `btk` and never swallow target command flags (for example, `btk git --help`
-passes through to `git`). `btk bypass <cmd> [args...]` runs `<cmd>` directly
-via inherited streams without filtering.
+and `btk ls --help` pass through directly). `btk bypass <cmd> [args...]` runs
+`<cmd>` directly via inherited streams without filtering.
 
 Missing command input or bare `btk bypass` returns `2`, a missing executable
 returns `127`, and other process errors or unknown status return `125`. A
 signaled child yields `128` plus its signal number. BTK does not proxy signals
 sent solely to its PID on passthrough runs.
 
-## M1 Git filter support matrix
+## Filter support matrix (M1 + M2)
 
-BTK executes the underlying `git` command **exactly once** with your original
-`argv`. Unsupported flags, unrecognized Git global flags, non-zero exit codes,
-non-UTF-8/binary output, ANSI escapes, unrecognized formats, and outputs that
-would not shrink fall back to the original output without re-executing `git`.
+BTK executes every requested command **exactly once** with your original `argv`.
+Unsupported flags, stdin-consuming invocations, side-effect actions, non-zero
+exit codes, non-UTF-8/binary output, CRLF, ANSI escapes, unrecognized formats,
+and outputs that would not shrink fall back to the original output without
+re-executing the child.
+
+### M1 Git filters
 
 - **Git global flags before subcommand**:
   - Supported for filtering: `-C <dir>`, `--no-pager`.
@@ -104,6 +113,67 @@ would not shrink fall back to the original output without re-executing `git`.
     `-z`, `-p`/`--patch`, `-u`, `--graph`, `--stdin`, `--notes*`,
     `--show-signature`, `--date*`, `--abbrev-commit`, `--no-abbrev-commit`,
     `--color[=always|auto]`, `-h`/`--help`, and any other unrecognized flag.
+
+### M2 System and search filters
+
+- **`ls`**:
+  - Supported: default, `-1`, `-l`, `-a`/`--all`, `-A`/`--almost-all`,
+    `-h`/`--human-readable`, `-F`/`--classify`, `-r`/`--reverse`, `-t`, `-S`,
+    `--color=never`, `--color=none`, `--`, and path operands. Compresses
+    strictly validated GNU/POSIX long listings (`-l`, `-la`, `-lh`, `-lah`,
+    multi-directory headers, POSIX and ISO dates) into `<type> <size> <name>`
+    preserving exact filenames (spaces, leading spaces, leading dashes,
+    Unicode, symlinks), and groups multi-path single-column listings by
+    directory prefix when strictly smaller.
+  - Passthrough: `-Z`, `--zero`, `--dired`, `-b`/`--escape`,
+    `-Q`/`--quote-name`, `--quoting-style=*`, `--color[=always|auto]`,
+    `-i`/`--inode`, `-s`/`--size`, `-R`/`--recursive`, `-m`, `-x`, `-C`,
+    `-d`/`--directory`, `--full-time`, `--time-style=*`, `-g`, `-o`, `-n`,
+    bare `-` (before `--`), `--help`, BSD `@` attributes / day-before-month
+    dates, character/block device rows, and any other unrecognized flag.
+- **`find`**:
+  - Supported: pure read-only listing options and predicates only — leading
+    `-H`/`-L`/`-P`, starting paths, `-maxdepth <N>`, `-mindepth <N>`,
+    `-type f|d|l`, `-name <PAT>`, `-iname <PAT>`, `-path <PAT>`,
+    `-ipath <PAT>`, `!`/`-not`, `-a`/`-and`, `-o`/`-or`, `(`, `)`, `-print`.
+    Groups paths by parent directory (`dir/:\n  name`) when strictly smaller
+    while preserving every exact path verbatim.
+  - Passthrough: ALL side-effect or custom/binary output actions (`-exec`,
+    `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf`,
+    `-fls`, `-ls`, `-printf`, `-print0`, `-quit`, etc.), unbalanced
+    parentheses, unsupported predicates/types, and any other unrecognized flag.
+- **`grep`**:
+  - Supported: line-oriented searches with explicit non-`-` path operand(s)
+    where filename prefixes are emitted (`-H`/`--with-filename`,
+    `-r`/`-R`/`--recursive`/`--dereference-recursive`, or 2+ path operands),
+    plus `-n`/`--line-number`, `-i`/`--ignore-case`, `-F`/`--fixed-strings`,
+    `-E`/`--extended-regexp`, `-w`/`--word-regexp`, `-v`/`--invert-match`,
+    `-e <PAT>`/`--regexp <PAT>`/`--regexp=<PAT>`, `--color=never`,
+    `--colour=never`, `--`. Groups matches under `<path>:\n  [line:]text`.
+  - Passthrough: ANY stdin-reading invocation (no path operand, bare `-`
+    before or after `--`, `-f`/`--file*`), single-file search without
+    `-H`/`-r`/`-R`, `-l`/`--files-with-matches`, `-L`/`--files-without-match`,
+    `-c`/`--count`, `-o`/`--only-matching`, `-Z`/`--null`, `-z`/`--null-data`,
+    `-b`/`--byte-offset`, `-A`/`-B`/`-C` context flags, `--color=always`,
+    paths containing ambiguous colons, non-zero exits (no-match `1` / error
+    `2`), and any other unrecognized flag.
+- **`rg` (ripgrep)**:
+  - Supported: line-oriented searches with at least one explicit non-`-` path
+    operand, plus `-n`/`--line-number`, `-i`/`--ignore-case`,
+    `-S`/`--smart-case`, `-F`/`--fixed-strings`, `-w`/`--word-regexp`,
+    `-v`/`--invert-match`, `-H`/`--with-filename`, `-e <PAT>`/`--regexp[= ]<PAT>`,
+    `-g <GLOB>`/`--glob[= ]<GLOB>`, `-t <TYPE>`/`--type[= ]<TYPE>`,
+    `--no-heading`, `--heading`, `--color=never`, `--`. Groups piped
+    `path[:line]:text` matches under `<path>:\n  [line:]text` and validates
+    `--heading` blocks safely.
+  - Passthrough: ANY stdin-reading invocation (`rg "pat"` with no path operand,
+    bare `-` before or after `--`, `-f`/`--file*`), `--json`, `-0`/`--null`,
+    `--null-data`, `--vimgrep`, `-l`/`--files-with-matches`,
+    `-L`/`--files-without-match`, `-c`/`--count`, `--count-matches`, `--stats`,
+    `-o`/`--only-matching`, `--files`, `--type-list`, `--color=always`,
+    `-b`/`--byte-offset`, `-A`/`-B`/`-C` context flags, single-file output
+    without filename prefixes, paths containing ambiguous colons, non-zero
+    exits (`1` / `2`), and any other unrecognized flag.
 
 Verified locally on NixOS x86_64. Linux arm64 and macOS arm64 are untested
 here. See [architecture](docs/ARCHITECTURE.md) for evidence, conformance
