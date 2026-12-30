@@ -1,0 +1,102 @@
+# Known Limitations
+
+This document collects the known limitations and explicit design boundaries of
+BTK across M0–M4.
+
+## 1. Capture Limit and Filter Budgets
+
+- **128 MiB per-stream capture ceiling (exit `125`)**: When a command qualifies
+  for filtering, BTK captures `stdout` and `stderr` via Blood's
+  `std.sys.run_bytes_batch`, which caps each stream at `128 MiB`
+  (`std.sys.MAX_CAPTURE_BYTES`). If either stream exceeds `128 MiB`, the child
+  is terminated and reaped, BTK writes the `IoError` diagnostic to `stderr`,
+  and exits `125` without re-executing the command or returning partial output.
+  Use `btk bypass <cmd> ...` for commands expected to emit more than 128 MiB on
+  a single stream.
+- **8 MiB / 50,000-line M2 filter budget**: To prevent memory amplification,
+  `ls`, `find`, `grep`, and `rg` enforce a zero-allocation pre-split limit of
+  `8 MiB` and `50,000` newlines. Outputs above this threshold (but under
+  128 MiB) pass through verbatim with exit status preserved.
+
+## 2. Filenames, Locales, and Input Formats
+
+- **Embedded newlines in filenames (`ls` and `find`)**: Line-delimited `ls` and
+  `find` output cannot unambiguously distinguish a deliberately crafted
+  filename containing embedded newlines when every split fragment also resolves
+  to a distinct existing path of matching kind on disk. BTK rejects the common
+  forged cases via host `lstat`, duplicate detection, operand-prefix checks,
+  and `.`/`..` basename checks, falling back to verbatim output. Callers
+  requiring newline-safe paths should use `ls --zero` or `find ... -print0`,
+  both of which BTK passes through untouched.
+- **Non-English `git status` and day-first `ls` locales**: `git status`
+  filtering recognizes standard English long-format output only; localized
+  output fails closed to passthrough. `ls -l` recognizes English
+  `Mon DD HH:MM|YYYY` and ISO `YYYY-MM-DD HH:MM` timestamps; day-before-month
+  locales (e.g. `en_GB`) and non-empty `TIME_STYLE`, `QUOTING_STYLE`, or
+  `CLICOLOR_FORCE` pass through unchanged.
+- **macOS `ls -l` extended attributes (`@`)**: Entries carrying the BSD `@`
+  extended-attribute suffix fail closed to passthrough so metadata indicators
+  are never silently dropped.
+- **`grep` and `rg` require `-n` and explicit non-stdin paths**: Searches
+  without `-n`/`--line-number`, single regular files without `-H`, stdin/fd
+  reads (including bare `-`, `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`,
+  `/dev/tty`, FIFOs, `-f`/`--file*`, and `grep -R`), paths containing colons
+  (e.g. `7:1/read_ahead_kb`, `report:7`), or non-empty `GREP_OPTIONS` /
+  `RIPGREP_CONFIG_PATH` pass through unchanged.
+- **Binary, ANSI, CRLF, non-UTF-8, and non-zero outputs**: Any output
+  containing NUL (`0x00`), ESC (`0x1b`), CR (`\r`), or invalid UTF-8, or any
+  command exiting non-zero, falls back to exact original bytes.
+
+## 3. Intentional Field Omissions (Signalled / Schema-Preserving Compression)
+
+BTK never drops files, entries, paths, commits, hunks, `+`/`-` diff lines, or
+search matches, but four filters intentionally omit verbose columns or
+boilerplate:
+
+- **`ls -l`**: Drops permission bits (retaining type character `-`/`d`/`l`/`p`/`s`),
+  link count, owner, group, and modification timestamps (`total N` header
+  omitted). Use `btk bypass ls -la` when those columns are needed.
+- **`git log`**: Summarizes multi-line commit bodies behind `(+N body line(s))`,
+  shortens SHAs to 7 hex characters, and omits author emails and
+  time-of-day/timezone (keeping `YYYY-MM-DD`). Use `btk bypass git log` to read
+  full commit bodies or full hashes.
+- **`git diff`**: Collapses non-adjacent unchanged context behind
+  `... (N unchanged)` markers and drops `index <sha>..<sha>` lines. Compressed
+  diffs are for human/agent reading, not direct `git apply`/`patch` input (use
+  `btk bypass git diff`).
+- **`git status`**: Strips Git instructional hint lines (`(use "git ...")`).
+
+## 4. Signals and Exit Codes
+
+- **Passthrough signals not relayed**: On direct passthrough runs, the child
+  shares the foreground process group and BTK does not proxy signals sent
+  solely to BTK's PID.
+- **Signal exit mapping**: Signaled children map to `128 + signal` (POSIX shell
+  convention), which cannot be distinguished from a normal child exit with the
+  same numeric code.
+
+## 5. Platform Validation and Portability
+
+- **Validated platform**: Only **Linux `x86_64`** (glibc) has been built,
+  tested, benchmarked, and smoke-tested end-to-end.
+- **Unvalidated platforms**: **macOS Apple Silicon (`darwin-arm64`)** and
+  **Linux `aarch64`** build/packaging targets are prepared in scripts and
+  workflows, but have **NOT** been executed on hardware.
+- **Unsupported platforms**: **Intel macOS (`darwin-x86_64`)** is unsupported by
+  the pinned Blood v0.0.28 toolchain. **Windows** and **musl Linux** are
+  unsupported.
+- **Linux glibc baseline**: Release binaries link dynamically against
+  `libc.so.6` (requiring **glibc >= 2.34** when built with
+  `-z nopack-relative-relocs` via `scripts/package_release.sh` on NixOS, or
+  **glibc >= 2.36** when built with Blood's default
+  `-Wl,-z,pack-relative-relocs` on glibc >= 2.36 hosts such as Ubuntu 24.04).
+
+## 6. Scope and Non-Goals in Current Releases
+
+- **Output-token reduction is not API cost reduction**: See the methodology
+  caveats in [BENCHMARKS.md](BENCHMARKS.md).
+- **No persistence or configuration file**: BTK stores no raw command or output
+  history and exposes no configuration file in M0–M4.
+- **Narrow command scope**: Only `git status`, `git diff`, `git log`, `ls`,
+  `find`, `grep`, and `rg` have filters; all other commands pass through
+  directly.

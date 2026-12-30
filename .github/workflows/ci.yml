@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every job is gated so GitHub Actions never runs while the repository is private.
+  linux-x86_64:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils clang lld ripgrep time
+
+      - name: Build BTK
+        run: scripts/build.sh
+
+      - name: Run full test suite
+        run: scripts/test.sh
+
+      - name: Smoke-check release packaging
+        run: scripts/package_release.sh --out-dir build/ci-release
+
+  # macOS Apple Silicon target (prepared; not yet executed while repository is private).
+  macos-arm64:
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: brew install ripgrep
+
+      - name: Build BTK
+        run: scripts/build.sh
+
+      - name: Run full test suite
+        run: scripts/test.sh

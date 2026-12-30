@@ -1,0 +1,55 @@
+# Rendered from packaging/homebrew/btk.rb.template by scripts/render_homebrew_formula.sh.
+# Platform validation status:
+#   - Linux x86_64: validated.
+#   - macOS Apple Silicon (darwin-arm64): build target prepared; NOT yet hardware-validated.
+#   - Linux aarch64: build target prepared; NOT yet hardware-validated.
+#   - Intel macOS (darwin-x86_64): unsupported by the pinned Blood toolchain.
+class Btk < Formula
+  desc "Blood Token Killer - fast, fail-closed CLI output compressor"
+  homepage "https://github.com/CarbeDev/btk"
+  version "__VERSION__"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/CarbeDev/btk/releases/download/v#{version}/btk-#{version}-darwin-arm64.tar.gz"
+      sha256 "__SHA256_DARWIN_ARM64__"
+    end
+
+    on_intel do
+      odie "btk is not supported on Intel macOS (the Blood toolchain supports Apple Silicon only)."
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/CarbeDev/btk/releases/download/v#{version}/btk-#{version}-linux-x86_64.tar.gz"
+      sha256 "__SHA256_LINUX_X86_64__"
+    end
+
+    on_arm do
+      url "https://github.com/CarbeDev/btk/releases/download/v#{version}/btk-#{version}-linux-aarch64.tar.gz"
+      sha256 "__SHA256_LINUX_AARCH64__"
+    end
+  end
+
+  def install
+    bin.install "btk"
+    doc.install "README.md", "LICENSE", "NOTICE"
+  end
+
+  def caveats
+    <<~EOS
+      Platform validation status:
+        - Linux x86_64: validated.
+        - macOS Apple Silicon (arm64) and Linux aarch64: prepared targets, NOT yet hardware-validated.
+        - Intel macOS (x86_64): unsupported by the pinned Blood toolchain.
+    EOS
+  end
+
+  test do
+    assert_match "btk #{version}", shell_output("#{bin}/btk --version")
+    assert_match "BTK", shell_output("#{bin}/btk --help")
+    assert_equal "ok\n", shell_output("#{bin}/btk bypass echo ok")
+  end
+end

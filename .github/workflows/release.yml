@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Every job is gated so GitHub Actions never runs while the repository is private.
+  build:
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+          # Prepared targets; not yet hardware-validated while repository is private.
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+          - target: darwin-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils clang lld ripgrep time
+
+      - name: Install macOS test dependencies
+        if: runner.os == 'macOS'
+        run: brew install ripgrep
+
+      - name: Run build and test suite
+        run: scripts/test.sh
+
+      - name: Package release archive
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          scripts/package_release.sh "$version" --out-dir dist
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/btk-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS and validate Homebrew formula
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          (
+            cd dist
+            LC_ALL=C sha256sum btk-*.tar.gz > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          scripts/render_homebrew_formula.sh --from-sha256sums "$version" dist/SHA256SUMS -o dist/btk.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/btk.rb
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            dist/btk-*.tar.gz \
+            dist/SHA256SUMS \
+            --title "BTK $RELEASE_TAG" \
+            --generate-notes

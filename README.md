@@ -9,10 +9,31 @@ raw capture, explicit `bypass`, and pure Blood output filters for `git status`,
 `ls`, `find`, `grep`, and `rg`. M3 adds a reproducible benchmark harness
 (`scripts/bench.sh` + `scripts/bench.py`), a single-command local validation
 runner (`scripts/validate_local.sh`), cross-platform macOS/BSD portability
-fixes, and documented results in [benchmarks](docs/BENCHMARKS.md). All other
-commands, stdin-reading searches, side-effect actions, and machine-readable or
-unrecognized flags pass through directly unchanged. There is no raw history
-persistence and zero RTK runtime dependency.
+fixes, and documented results in [benchmarks](docs/BENCHMARKS.md). M4 adds
+open-source release readiness: installation and compatibility docs, known
+limitations, an agent usage skill, portable release packaging with SHA-256
+checksums, a Homebrew formula template, gated CI/release workflows, and
+contribution/release checklists. All other commands, stdin-reading searches,
+side-effect actions, and machine-readable or unrecognized flags pass through
+directly unchanged. There is no raw history persistence and zero RTK runtime
+dependency.
+
+## Documentation
+
+- [Installation](docs/INSTALL.md) — source builds, GitHub Release artifacts,
+  Homebrew (once a tap exists), prerequisites, and platform validation status.
+- [Compatibility Matrix](docs/COMPATIBILITY.md) — per-command compression vs.
+  passthrough rules and test coverage.
+- [Known Limitations](docs/LIMITATIONS.md) — capture ceiling, filter budgets,
+  locale/newline/signal boundaries, and platform limits.
+- [Agent Usage Skill](skills/btk/SKILL.md) — concise instructions for AI coding
+  agents.
+- [Benchmarks](docs/BENCHMARKS.md) — Foundry (`Linux x86_64`) token, latency,
+  memory, and data-integrity measurements.
+- [Architecture](docs/ARCHITECTURE.md) — package layout, execution model, and
+  reference boundaries.
+- [Contributing](CONTRIBUTING.md) and [Releasing](docs/RELEASING.md) — workflow
+  conventions, invariants, and release checklist.
 
 ## Build, test, benchmark, and local validation
 
@@ -228,7 +249,9 @@ overhead breakdown, peak RSS, binary sizes, and `rtk-oss` truncation/behavior
 audit), along with the macOS BSD filter compression vs. passthrough matrix.
 
 Verified locally on Foundry (`NixOS 26.05 x86_64`). **macOS (Apple Silicon
-`Darwin-arm64`) validation has NOT yet been run** and will be executed locally
-on Kevin's MacBook via `scripts/validate_local.sh`. Linux `aarch64` is also
-untested here. See [architecture](docs/ARCHITECTURE.md) for implementation
-details, conformance evidence, and limits.
+`Darwin-arm64`) validation has NOT yet been run** (deferred by Kevin) and
+**Linux `aarch64` has never been executed**. Intel macOS (`x86_64`) is
+unsupported by the pinned Blood v0.0.28 toolchain. See
+[docs/INSTALL.md](docs/INSTALL.md), [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md),
+[docs/LIMITATIONS.md](docs/LIMITATIONS.md), and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.

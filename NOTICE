@@ -1,0 +1,15 @@
+BTK — Blood Token Killer
+Copyright 2026 Kevin Carbeti
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+BTK is an independent command-line implementation written in Blood. No source
+code, binaries, or test fixtures from RTK (rtk-ai/rtk) are included, adapted,
+or required at runtime.
+
+Development and test tooling notes (not bundled in BTK binaries):
+- Blood compiler toolchain (pinned v0.0.28, https://github.com/anomalyco/blood)
+  is downloaded transiently into `.toolchain/` at build time.
+- Apache-2.0 `rtk-oss` (pinned v1.4.0, https://github.com/rtk-ai/rtk) is
+  downloaded transiently into `.toolchain/rtk-oss/` solely as an external
+  black-box reference for differential conformance and benchmark tests.

@@ -1,0 +1,299 @@
+# BTK Command Compatibility Matrix
+
+BTK executes every requested command **exactly once** with your original `argv`
+and zero shell interpolation. Commands and flags outside the conservative
+allowlists below route directly to zero-buffering inherited-stream passthrough.
+Captured outputs that exit non-zero, contain NUL/ESC/CR/invalid UTF-8, fail
+strict grammar or host `lstat` validation, exceed filter budgets, or would not
+shrink fall back to exact original captured bytes without re-executing the
+child.
+
+Only behavior covered by BTK's unit tests (`tests/unit/*_tests.blood`),
+black-box CLI checks (`scripts/test.sh`), and 3-way differential conformance
+suite (`tests/differential/run_conformance.sh`) is listed as supported below.
+
+## Quick Overview
+
+| Command | Compression mode | Compresses when... | Passes through unchanged when... |
+| --- | --- | --- | --- |
+| `git status` | Schema-preserving (strips hints) | Standard English long format + allowlisted flags | `--porcelain*`, `-s`, `-z`, `-b`, `-uall`, `-v`, non-English output, non-zero exit |
+| `git diff` | Signalled context collapse (`... (N unchanged)`) | Standard unified diff + allowlisted flags | `--name-only`, `--stat*`, `--numstat`, `--raw`, `--binary`, bare `-`, `diff --cc`, non-zero exit |
+| `git log` | Signalled body summary (`(+N body lines)`) | Standard medium format + allowlisted flags | `--oneline`, `--format*`, `--pretty*`, `-p`, `--graph`, `--stat*`, `--date*`, non-zero exit |
+| `ls` | Schema-preserving (`-l`) / prefix-grouped (`-1`) | Standard GNU/BSD `-l`/`-la`/`-lh`/`-lF` or multi-path single-column | Sort flags (`-S`, `-t`), `-l1`/`-1l`, `-i`, `-R`, `-Q`, `--zero`, env overrides, `@` xattr, >8 MiB / >50k lines |
+| `find` | Lossless 1:1 directory grouping (`dir/:\n  name`) | Pure read-only predicates (`-type f\|d\|l`, `-name`, `-maxdepth`, etc.) | Any side-effect/output action (`-exec`, `-delete`, `-print0`, `-printf`, `-ls`), >8 MiB / >50k lines |
+| `grep` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (`-r` dir, `-H`, or 2+ paths) | Stdin/fd paths, missing `-n`, single file without `-H`, `-R`, `-c`/`-l`/`-o`/`-A/-B/-C`, `GREP_OPTIONS`, colon paths, exit `1`/`2` |
+| `rg` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (dir, `-H`, or 2+ paths) | Stdin/fd paths, missing `-n`, single file without `-H`, `--json`, `-0`, `--vimgrep`, `-c`/`-l`/`-o`/`-A/-B/-C`, `RIPGREP_CONFIG_PATH`, colon paths, exit `1`/`2` |
+| `bypass` | None (always passthrough) | Never | Always executes `<cmd> [args...]` directly with inherited streams |
+| All other commands | None (always passthrough) | Never | Always executes directly with inherited streams |
+
+## Global CLI Rules
+
+- `--help` / `-h` and `--version` / `-V` are handled only as the **first**
+  argument to `btk`. Target flags such as `btk git --help` or `btk ls --help`
+  pass through unchanged.
+- `btk` with no arguments or bare `btk bypass` writes usage to `stderr` and
+  exits `2`.
+- **Git global flags before the subcommand**:
+  - Supported for filtering: `-C <dir>`, `--no-pager`.
+  - Passthrough: `-c <k=v>`, `-p` / `--paginate`, `--git-dir`, `--work-tree`,
+    attached `-C<dir>`, and any other leading `-*` flag.
+
+## Per-Command Matrix
+
+### 1. `git status`
+
+- **Compresses**:
+  - Default long format (clean, dirty, detached `HEAD`, merge conflicts,
+    upstream ahead/behind/diverged tracking).
+  - Pathspecs (including after `--`).
+  - Flags: `--long`, `-u`, `-uno`, `-unormal`, `--untracked-files`,
+    `--untracked-files=no`, `--untracked-files=normal`, `--renames`,
+    `--no-renames`, `--ahead-behind`, `--no-ahead-behind`.
+  - Output format: `branch: ...`, `staged:`, `unstaged:`, `unmerged:`,
+    `untracked:` with compact status codes (`M`, `A`, `D`, `R`, `C`, `T`,
+    `UU`, etc.) and instructional hint lines removed. Preserves exact leading
+    spaces in filenames via Git's fixed-column prefix layout.
+- **Passes through unchanged**:
+  - Machine-readable / alternate formats: `--porcelain*`, `-z`, `-s` /
+    `--short`, `-b` / `--branch`, `--show-stash`, `--ignored*`, `-uall`,
+    `--untracked-files=all`, `-v` / `--verbose`, `-h` / `--help`, and any
+    unrecognized flag.
+  - Non-English localized Git status output, ANSI escapes, CRLF, non-zero exit
+    (e.g. exit `128` outside a Git repo), or non-shrinking output.
+- **Known limitations**: English Git output only; strips instructional hints.
+- **Test coverage**: `tests/unit/git_status_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh`, and conformance cases
+  `status-clean`, `status-dirty`, `status-detached`, `status-conflict`,
+  `status-porcelain`, `status-non-repo`, `git-exactly-once`.
+
+### 2. `git diff`
+
+- **Compresses**:
+  - Default unified diff (modified, added, deleted, renamed, copied, mode
+    changes, binary-differ headers), refs/ranges/pathspecs (including after
+    `--`, except bare `-`).
+  - Flags: `--cached` / `--staged`, `-w` / `--ignore-all-space`, `-b` /
+    `--ignore-space-change`, `--ignore-space-at-eol`, `--ignore-blank-lines`,
+    `--ignore-cr-at-eol`, `--patience`, `--minimal`, `--histogram`,
+    `--diff-algorithm=*`, `-M` / `-M<n>%` / `--find-renames[=<n>%]`, `-C` /
+    `-C<n>%` / `--find-copies[=<n>%]`, `--no-renames`, `-U <n>` / `-U<n>` /
+    `--unified=<n>`, `--color=never`, `--no-color`, `--no-ext-diff`.
+  - Output format: compact file header + hunk headers + 100% of `+`/`-` change
+    lines, with non-adjacent unchanged context collapsed behind explicit
+    `... (N unchanged)` counts.
+- **Passes through unchanged**:
+  - Machine-readable / summary / alternate formats: `--raw`, `--numstat`,
+    `--shortstat`, `--name-only`, `--name-status`, `--stat*`, `--dirstat*`,
+    `--summary`, `--compact-summary`, `--check`, `--binary`, `-z`,
+    `--exit-code`, `-q` / `--quiet`, `--word-diff*`, `--color-words*`,
+    `--no-patch` / `-s`, `--no-index`, `--color[=always|auto]`, `-h` /
+    `--help`, and any unrecognized flag.
+  - Stdin-consuming bare `-` (before or after `--`), combined conflict diffs
+    (`diff --cc` / `@@@`), `GIT binary patch`, non-UTF-8/binary diff content,
+    empty diffs, non-zero exit (e.g. invalid ref exit `128`).
+- **Known limitations**: Drops `index <sha>..<sha>` metadata lines and
+  collapses non-adjacent unchanged context behind `... (N unchanged)`. Use
+  `btk bypass git diff` if applying the output directly with `git apply` or
+  `patch`.
+- **Test coverage**: `tests/unit/git_diff_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh` (including non-UTF-8 and
+  `git diff -- -` stdin regressions), and conformance cases `diff-modified`,
+  `diff-add-del`, `diff-name-only`, `diff-empty`, `diff-invalid-ref`,
+  `git-exactly-once`.
+
+### 3. `git log`
+
+- **Compresses**:
+  - Default medium commit format, refs/ranges/pathspecs (including after `--`).
+  - Flags: `-<N>`, `-n <N>` / `-n<N>`, `--max-count[= ]<N>`, `--skip[= ]<N>`,
+    `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`,
+    `--no-merges`, `--reverse`, `--follow`, `--author[= ]<pat>`,
+    `--committer[= ]<pat>`, `--grep[= ]<pat>`, `--since[= ]<date>`,
+    `--after[= ]<date>`, `--until[= ]<date>`, `--before[= ]<date>`,
+    `--decorate[=short|full|auto|no]`, `--no-decorate`, `--color=never`,
+    `--no-color`.
+  - Output format: one compact line per commit with 7-char SHA, `YYYY-MM-DD`
+    date, author name, optional decoration/merge markers, subject, and explicit
+    `(+N body line(s))` count when a multi-line body is present.
+- **Passes through unchanged**:
+  - Alternate / machine-readable / patch formats: `--format*`, `--pretty*`,
+    `--oneline`, `--raw`, `--name-only`, `--name-status`, `--numstat`,
+    `--shortstat`, `--stat*`, `-z`, `-p` / `--patch`, `-u`, `--graph`,
+    `--stdin`, `--notes*`, `--show-signature`, `--date*`, `--abbrev-commit`,
+    `--no-abbrev-commit`, `--color[=always|auto]`, bare `-`, `-h` / `--help`,
+    and any unrecognized flag.
+  - Non-zero exit (e.g. unborn branch exit `128`), ANSI/CRLF/non-UTF-8 output.
+- **Known limitations**: Summarizes multi-line commit bodies behind
+  `(+N body line(s))`, abbreviates SHAs to 7 hex chars, and omits author emails
+  and time-of-day/timezone. Use `btk bypass git log` to read full commit bodies
+  or full hashes.
+- **Test coverage**: `tests/unit/git_log_tests.blood`,
+  `tests/unit/cli_tests.blood`, and conformance cases `log-multi`, `log-n2`,
+  `log-oneline`, `log-format`, `log-unborn`, `git-exactly-once`.
+
+### 4. `ls`
+
+- **Compresses**:
+  - Long listings (`-l`, `-la`, `-lA`, `-lh`, `-lF`, `-lr`, `-lah`, plus long
+    equivalents `--all`, `--almost-all`, `--human-readable`, `--classify`,
+    `--reverse`, `--color=never`, `--color=none`, `--`, and path operands) into
+    `<type> <size> <name>` (with multi-directory headers preserved). Accepts
+    GNU/POSIX and standard macOS BSD columns (including BSD `-lh` `B` byte
+    suffixes and BSD `-lF` `link@ -> target`, POSIX and ISO dates). Preserves
+    exact filenames including spaces, leading spaces, leading dashes, Unicode,
+    and symlink targets, verified on host via `lstat`.
+  - Multi-path single-column listings (`ls` / `ls -1` with path operands that
+    share directory prefixes) grouped by directory prefix when strictly
+    smaller.
+- **Passes through unchanged**:
+  - Bare `ls` / `ls <dir>` without `-l` when output is a flat directory listing
+    without shared path prefixes (cannot shrink).
+  - Conflicting `-l` + `-1` selectors (`-l1`, `-1l`).
+  - Explicit sort flags (`-S`, `-t`, `-c`, `-u`, `-v`, `-X`, `--sort=*`, and
+    combined forms such as `-lS`, `-lt`).
+  - Machine-readable, metadata, recursive, or custom-format flags: `-Z`,
+    `--zero`, `--dired`, `-b` / `--escape`, `-Q` / `--quote-name`,
+    `--quoting-style=*`, `--color[=always|auto]`, `-i` / `--inode`, `-s` /
+    `--size`, `-R` / `--recursive`, `-m`, `-x`, `-C`, `-d` / `--directory`,
+    `--full-time`, `--time-style=*`, `-g`, `-o`, `-n`, bare `-` (before `--`),
+    `--help`, and any unrecognized flag.
+  - Non-empty environment variables: `TIME_STYLE`, `QUOTING_STYLE`,
+    `CLICOLOR_FORCE`.
+  - Output formats that fail closed: macOS BSD `@` extended attributes,
+    day-before-month locales (e.g. `30 Dec`), char/block devices, duplicate
+    names within a block, embedded-newline forged rows failing `lstat`, outputs
+    exceeding 8 MiB or 50,000 lines, non-zero exit (e.g. permission denied).
+- **Known limitations**: Long-format compression intentionally drops
+  permission bits (retaining entry type), link count, owner, group, and
+  timestamps. Crafted filenames with embedded newlines whose every split
+  fragment also resolves to a distinct existing path of matching kind cannot be
+  distinguished from line-delimited output; use `ls --zero` for newline-safe
+  listings.
+- **Test coverage**: `tests/unit/system_ls_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh` (env guards, `-l1`/`-1l`,
+  `-S`/`-t`, forged newline `lstat`, unusual names, large output, permission
+  denied), and conformance cases `ls-long`, `ls-human`, `ls-empty`,
+  `ls-unusual`, `ls-large`, `ls-unsupported-i`, `ls-error-denied`,
+  `m2-exactly-once`.
+
+### 5. `find`
+
+- **Compresses**:
+  - Pure read-only listing invocations using only leading `-H` / `-L` / `-P`,
+    starting paths (default `.`), `-maxdepth <N>`, `-mindepth <N>`,
+    `-type f|d|l`, `-name <PAT>`, `-iname <PAT>`, `-path <PAT>`, `-ipath <PAT>`,
+    `!` / `-not`, `-a` / `-and`, `-o` / `-or`, balanced `(` / `)`, and `-print`.
+  - Output format: lossless 1:1 directory grouping (`dir/:\n  name`) applied
+    per directory only when strictly smaller, with host `lstat` verification on
+    every emitted path (O(emitted paths), no parent directory scans).
+- **Passes through unchanged**:
+  - ALL side-effect actions (`-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`,
+    `-fprint`, `-fprint0`, `-fprintf`, `-fls`) and custom/binary output actions
+    (`-ls`, `-printf`, `-print0`, `-quit`, etc.).
+  - Unbalanced parentheses, unsupported predicates or `-type` values, duplicate
+    paths, `.`/`..` child basenames, lines not matching operand prefixes,
+    embedded-newline paths failing `lstat`, outputs exceeding 8 MiB or 50,000
+    lines, empty outputs, non-zero exit (e.g. permission denied exit `1`).
+- **Known limitations**: Crafted filenames containing embedded newlines whose
+  every split fragment resolves to a distinct existing path cannot be
+  distinguished from raw line-delimited `find` output; use `find ... -print0`
+  (passes through untouched) for newline-safe traversal.
+- **Test coverage**: `tests/unit/system_find_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh` (`-exec`, `-delete`,
+  `-print0`, forged newline paths, `/nix/store` `ulimit -v 8192` regression,
+  unusual names, large output, permission denied), and conformance cases
+  `find-tree`, `find-type-f`, `find-empty`, `find-unusual`, `find-large`,
+  `find-print0`, `find-error-denied`, `m2-exactly-once`.
+
+### 6. `grep`
+
+- **Compresses**:
+  - Line-numbered (`-n` / `--line-number`) searches with explicit non-stdin/fd
+    path operand(s) where filename prefixes are guaranteed:
+    - `-H` / `--with-filename` with 1+ verified regular file/directory paths, OR
+    - 2+ verified regular file/directory paths, OR
+    - `-r` / `--recursive` with a single host-verified directory (`lstat`).
+  - Additional allowlisted flags: `-i` / `--ignore-case`, `-F` /
+    `--fixed-strings`, `-E` / `--extended-regexp`, `-w` / `--word-regexp`,
+    `-v` / `--invert-match`, `-e <PAT>` / `--regexp[= ]<PAT>`, `--color=never`,
+    `--colour=never`, `--`.
+  - Requires `GREP_OPTIONS` to be unset or empty.
+  - Output format: lossless 1:1 grouping under `<path>:\n  <line>:<text>`,
+    verified on host via `lstat` (each header must be a non-directory).
+- **Passes through unchanged**:
+  - ANY stdin/fd-reading invocation: no path operand, bare `-` (before or after
+    `--`), `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`, FIFOs or
+    devices, symlinks targeting stdin/fd paths, `-f` / `--file*`, and `-R` /
+    `--dereference-recursive`.
+  - Searches without `-n` / `--line-number`, or single regular file without
+    `-H` (even with `-r`).
+  - Non-empty `GREP_OPTIONS`.
+  - Machine-readable / summary / context flags: `-l` / `--files-with-matches`,
+    `-L` / `--files-without-match`, `-c` / `--count`, `-o` / `--only-matching`,
+    `-Z` / `--null`, `-z` / `--null-data`, `-b` / `--byte-offset`, `-A` / `-B` /
+    `-C` context flags, `--color=always`, and any unrecognized flag.
+  - Colon-ambiguous paths or match lines with secondary `:<positive-digits>:`
+    ambiguity, outputs exceeding 8 MiB or 50,000 lines, non-zero exits (`1` no
+    match, `2` error), or non-shrinking output.
+- **Known limitations**: Requires `-n` and explicit non-stdin paths; paths
+  containing colons fail closed to passthrough.
+- **Test coverage**: `tests/unit/search_grep_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh` (piped stdin, `-f -`,
+  `/dev/stdin`/`/dev/fd/0`/`/proc/self/fd/0`, `-R`, `GREP_OPTIONS`, colon
+  paths, single-file preservation, 60k-line `ulimit -v 262144` budget fallback,
+  exit `1` / permission denied), and conformance cases `grep-recursive`,
+  `grep-nomatch`, `grep-unusual`, `grep-large`, `grep-count`,
+  `grep-error-denied`, `m2-exactly-once`.
+
+### 7. `rg` (ripgrep)
+
+- **Compresses**:
+  - Line-numbered (`-n` / `--line-number`) searches with explicit non-stdin/fd
+    path operand(s) where filename prefixes are guaranteed:
+    - `-H` / `--with-filename` with 1+ verified regular file/directory paths, OR
+    - 2+ verified regular file/directory paths, OR
+    - A single host-verified directory (`lstat`).
+  - Additional allowlisted flags: `-i` / `--ignore-case`, `-S` /
+    `--smart-case`, `-F` / `--fixed-strings`, `-w` / `--word-regexp`, `-v` /
+    `--invert-match`, `-e <PAT>` / `--regexp[= ]<PAT>`, `-g <GLOB>` /
+    `--glob[= ]<GLOB>`, `-t <TYPE>` / `--type[= ]<TYPE>`, `--no-heading`,
+    `--heading`, `--color=never`, `--`.
+  - Requires `RIPGREP_CONFIG_PATH` to be unset or empty.
+  - Output format: lossless 1:1 grouping under `<path>:\n  <line>:<text>`
+    (also validates `--heading` blocks), verified on host via `lstat`.
+- **Passes through unchanged**:
+  - ANY stdin/fd-reading invocation: no path operand (`rg pat`), bare `-`
+    (before or after `--`), `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`,
+    `/dev/tty`, FIFOs or devices, symlinks targeting stdin/fd paths, `-f` /
+    `--file*`.
+  - Searches without `-n` / `--line-number` or with `-N` / `--no-line-number`,
+    or single regular file without `-H`.
+  - Non-empty `RIPGREP_CONFIG_PATH`.
+  - Machine-readable / summary / context / symlink flags: `--json`, `-0` /
+    `--null`, `--null-data`, `--vimgrep`, `-l` / `--files-with-matches`,
+    `--files-without-match`, `-L` / `--follow`, `-c` / `--count`,
+    `--count-matches`, `--stats`, `-o` / `--only-matching`, `--files`,
+    `--type-list`, `--color=always`, `-b` / `--byte-offset`, `-A` / `-B` / `-C`
+    context flags, and any unrecognized flag.
+  - Colon-ambiguous paths, outputs exceeding 8 MiB or 50,000 lines, non-zero
+    exits (`1` no match, `2` error), or non-shrinking output.
+- **Known limitations**: Requires `-n` and an explicit path operand (even `.`,
+  unlike raw `rg` which defaults to searching `.` when stdin is a TTY); paths
+  containing colons fail closed to passthrough.
+- **Test coverage**: `tests/unit/search_rg_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh` (piped stdin, `-f -`,
+  `/dev/stdin`/`/dev/fd/0`/`/dev/fd/3`/`/proc/self/fd/0`, `RIPGREP_CONFIG_PATH`,
+  colon paths, single-file preservation, 60k-line & >9 MiB `ulimit -v 262144`
+  budget fallback, exit `1` / permission denied), and conformance cases
+  `rg-line-num`, `rg-no-line-num`, `rg-colon-path`, `rg-nomatch`, `rg-unusual`,
+  `rg-large`, `rg-json`, `rg-error-denied`, `m2-exactly-once`.
+
+### 8. `bypass`
+
+- **Behavior**: `btk bypass <command> [args...]` unconditionally executes
+  `<command>` directly once via inherited `stdin`, `stdout`, and `stderr` with
+  zero buffering, zero capture limit, and zero filtering.
+- **Error case**: Bare `btk bypass` (no target command) prints usage to
+  `stderr` and exits `2`.
+- **Test coverage**: `tests/unit/cli_tests.blood`, `scripts/test.sh`, and
+  conformance case `bypass-git-status`.
