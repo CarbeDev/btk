@@ -6,7 +6,7 @@ Thank you for your interest in contributing to BTK (Blood Token Killer).
 
 - **NixOS**: Ensure `<nixpkgs>` is configured and wrap build/test commands in
   `nix-shell --run` (see `shell.nix`).
-- **Other glibc Linux hosts / Apple Silicon macOS (unvalidated)**: Install Bash
+- **Other glibc Linux hosts / Apple Silicon macOS**: Install Bash
   (3.2+ on macOS), `curl`, `tar`, `sha256sum` or `shasum`, `git`, `rg`
   (ripgrep), `cmp`, `awk`, `python3`, and Clang 16+ with native linker (`lld`
   on Linux; Xcode Command Line Tools on macOS).

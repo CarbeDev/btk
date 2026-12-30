@@ -77,11 +77,18 @@ boilerplate:
 
 ## 5. Platform Validation and Portability
 
-- **Validated platform**: Only **Linux `x86_64`** (glibc) has been built,
-  tested, benchmarked, and smoke-tested end-to-end.
-- **Unvalidated platforms**: **macOS Apple Silicon (`darwin-arm64`)** and
-  **Linux `aarch64`** build/packaging targets are prepared in scripts and
-  workflows, but have **NOT** been executed on hardware.
+- **CI-validated platforms**: **Linux `x86_64`** (`ubuntu-24.04`), **Linux
+  `aarch64`** (`ubuntu-24.04-arm`), and **macOS Apple Silicon (`darwin-arm64`,
+  `macos-15`)** all passed build, unit tests, black-box CLI tests, 3-way
+  differential conformance, and release packaging in GitHub Actions CI
+  ([release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
+  on tag `v0.1.0`; build and the full test suite also passed on `linux-x86_64`
+  and `macos-arm64` in PR #6
+  [run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
+- **Benchmark coverage**: Performance, latency, RSS, and token benchmarks in
+  [BENCHMARKS.md](BENCHMARKS.md) were measured only on **Linux `x86_64`**
+  (Foundry / NixOS 26.05); benchmark results are not claimed for `linux-aarch64`
+  or `darwin-arm64`.
 - **Unsupported platforms**: **Intel macOS (`darwin-x86_64`)** is unsupported by
   the pinned Blood v0.0.28 toolchain. **Windows** and **musl Linux** are
   unsupported.
@@ -89,7 +96,8 @@ boilerplate:
   `libc.so.6` (requiring **glibc >= 2.34** when built with
   `-z nopack-relative-relocs` via `scripts/package_release.sh` on NixOS, or
   **glibc >= 2.36** when built with Blood's default
-  `-Wl,-z,pack-relative-relocs` on glibc >= 2.36 hosts such as Ubuntu 24.04).
+  `-Wl,-z,pack-relative-relocs` on glibc >= 2.36 hosts such as GitHub Actions
+  `ubuntu-24.04` / `ubuntu-24.04-arm`).
 
 ## 6. Scope and Non-Goals in Current Releases
 
