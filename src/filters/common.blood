@@ -1,0 +1,98 @@
+namespace btk.filters
+
+/// Why a filter declined to rewrite output and fell back to original bytes.
+@derive(std.Eq, std.Show, Copy)
+pub enum PassthroughReason {
+    UnsupportedFlags,
+    NonZeroExit,
+    EmptyOutput,
+    InvalidUtf8,
+    BinaryOrControl,
+    UnsupportedFormat,
+    OutputExpanded,
+}
+
+/// Pure, subprocess-free input passed to every filter.
+pub struct FilterInput {
+    pub subcommand: str,
+    pub args: Vec<str>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit: std.sys.Exit,
+}
+
+/// Outcome of applying a filter to captured command output.
+@derive(std.Eq)
+pub enum FilterOutcome {
+    Filtered { stdout: Vec<u8>, stderr: Vec<u8> },
+    Passthrough { reason: PassthroughReason },
+}
+
+/// Returns true only when the child terminated normally with exit code 0.
+pub fn is_zero_exit(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+/// Returns true when bytes contain NUL (binary) or ESC (ANSI terminal escapes).
+pub fn has_nul_or_esc(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 0u8 || b == 27u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when bytes contain carriage return (`\r`), so filters do not drop CRLF distinctions.
+pub fn has_cr(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes raw stdout bytes as strict plain UTF-8 text without NUL or ANSI escapes.
+pub fn decode_plain_utf8(bytes: [u8]) -> std.Result<str, PassthroughReason> {
+    if bytes.len == 0u64 {
+        return .Err(.EmptyOutput)
+    }
+    if has_nul_or_esc(bytes) {
+        return .Err(.BinaryOrControl)
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8),
+    }
+    .Ok(text)
+}
+
+/// Converts a UTF-8 string into an owned byte vector.
+pub fn str_to_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+/// Copies a byte slice into an owned byte vector.
+pub fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len)
+    b.push_bytes(src)
+    b.into_vec()
+}
+
+/// Enforces the non-expansion invariant and preserves stderr unchanged.
+pub fn finalize_filtered(filtered_text: str, orig_stdout: [u8], orig_stderr: [u8]) -> FilterOutcome {
+    let out_bytes = str_to_bytes(filtered_text)
+    if out_bytes.len() >= orig_stdout.len {
+        return .Passthrough { reason: .OutputExpanded }
+    }
+    .Filtered {
+        stdout: out_bytes,
+        stderr: clone_bytes(orig_stderr),
+    }
+}

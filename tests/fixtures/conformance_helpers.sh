@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Shared temporary Git repository fixture builders for BTK differential conformance.
+
+fixture_git_env() {
+    local work="$1"
+    export HOME="$work/home"
+    export XDG_CONFIG_HOME="$work/xdg_config"
+    export XDG_DATA_HOME="$work/xdg_data"
+    export GIT_CONFIG_NOSYSTEM=1
+    export GIT_CONFIG_GLOBAL=/dev/null
+    export GIT_CEILING_DIRECTORIES="$work"
+    export GIT_AUTHOR_NAME="Test User"
+    export GIT_AUTHOR_EMAIL="test@example.com"
+    export GIT_COMMITTER_NAME="Test User"
+    export GIT_COMMITTER_EMAIL="test@example.com"
+    export GIT_AUTHOR_DATE="2026-12-30T10:00:00+00:00"
+    export GIT_COMMITTER_DATE="2026-12-30T10:00:00+00:00"
+    export RTK_TELEMETRY_DISABLED=1
+    export LC_ALL=C
+    mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+}
+
+fixture_init_repo() {
+    local dir="$1"
+    mkdir -p "$dir"
+    git -C "$dir" init -q -b main
+    git -C "$dir" config user.name "Test User"
+    git -C "$dir" config user.email "test@example.com"
+}
+
+fixture_clean_repo() {
+    local dir="$1"
+    fixture_init_repo "$dir"
+    printf 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+    printf 'beta original\n' >"$dir/beta.txt"
+    git -C "$dir" add alpha.txt beta.txt
+    git -C "$dir" commit -q -m "Initial commit"
+}
+
+fixture_dirty_repo() {
+    local dir="$1"
+    fixture_clean_repo "$dir"
+    printf 'line 1\nline 2\nline 3\nline 4 modified\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+    printf 'staged content\n' >"$dir/staged.txt"
+    git -C "$dir" add staged.txt
+    printf 'untracked content\n' >"$dir/untracked.txt"
+}
+
+fixture_detached_repo() {
+    local dir="$1"
+    fixture_clean_repo "$dir"
+    git -C "$dir" checkout -q --detach HEAD
+    printf 'detached change\n' >>"$dir/alpha.txt"
+}
+
+fixture_conflict_repo() {
+    local dir="$1"
+    fixture_init_repo "$dir"
+    printf 'base line\n' >"$dir/shared.txt"
+    git -C "$dir" add shared.txt
+    git -C "$dir" commit -q -m "Base commit"
+    git -C "$dir" checkout -q -b side
+    printf 'side branch change\n' >"$dir/shared.txt"
+    git -C "$dir" commit -q -am "Side branch edit"
+    git -C "$dir" checkout -q main
+    printf 'main branch change\n' >"$dir/shared.txt"
+    git -C "$dir" commit -q -am "Main branch edit"
+    git -C "$dir" merge side >/dev/null 2>&1 || true
+    if [[ -z "$(git -C "$dir" ls-files -u)" ]]; then
+        echo "FIXTURE ERROR: expected unmerged index entries in $dir" >&2
+        return 1
+    fi
+}
+
+fixture_diff_modified_repo() {
+    local dir="$1"
+    fixture_clean_repo "$dir"
+    printf 'line 1\nline 2\nline 3\nline 4 modified\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+}
+
+fixture_diff_add_del_repo() {
+    local dir="$1"
+    fixture_clean_repo "$dir"
+    printf 'added line\n' >"$dir/added.txt"
+    git -C "$dir" add added.txt
+    rm "$dir/beta.txt"
+    printf 'line 1\nline 2\nline 3\nline 4 updated\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+}
+
+fixture_log_repo() {
+    local dir="$1"
+    fixture_init_repo "$dir"
+    printf 'one\n' >"$dir/file.txt"
+    git -C "$dir" add file.txt
+    GIT_AUTHOR_DATE="2026-12-28T09:00:00+00:00" GIT_COMMITTER_DATE="2026-12-28T09:00:00+00:00" \
+        git -C "$dir" commit -q -m "Initial commit"
+
+    printf 'two\n' >>"$dir/file.txt"
+    GIT_AUTHOR_DATE="2026-12-29T10:00:00+00:00" GIT_COMMITTER_DATE="2026-12-29T10:00:00+00:00" \
+        git -C "$dir" commit -q -am "Add alpha feature"
+
+    printf 'three\n' >>"$dir/file.txt"
+    GIT_AUTHOR_DATE="2026-12-30T11:00:00+00:00" GIT_COMMITTER_DATE="2026-12-30T11:00:00+00:00" \
+        git -C "$dir" commit -q -am $'Fix beta edge case\n\nExtra context line 1\nExtra context line 2'
+    git -C "$dir" tag v0.1.0
+}
+
+fixture_unborn_repo() {
+    local dir="$1"
+    fixture_init_repo "$dir"
+}
+
+fixture_non_repo() {
+    local dir="$1"
+    mkdir -p "$dir"
+}

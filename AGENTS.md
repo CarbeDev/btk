@@ -2,7 +2,11 @@
 
 Keep code, documentation, comments and commits in English. Keep the executable
 in Blood. Use one package, explicit visibility and small functions. Shell is
-for bootstrap, builds and black-box tests. M0 ends at direct execution.
+for bootstrap, builds, black-box CLI tests, and the differential conformance
+runner. M1 covers CLI dispatch, direct passthrough and separate-stream capture,
+`bypass`, and Git filters (`git status`, `git diff`, `git log`); non-Git
+commands (such as `ls`, `find`, `grep`, `rg`) remain on safe passthrough until
+M2.
 
 ## Twelve invariants
 
@@ -21,13 +25,18 @@ for bootstrap, builds and black-box tests. M0 ends at direct execution.
 
 ## Workflow and completion
 
-Use the verified Blood v0.0.28 archive via `scripts/build.sh` and
-`scripts/test.sh`. On NixOS wrap each in `nix-shell --run`. Never commit
-toolchains or binaries. Keep changes local unless explicitly directed.
-Check the diff and run both commands before completion. Report evidence,
-scope, limitations and the commit. If Blood blocks a requirement, preserve a
-minimal Blood reproduction, document it and report BLOCKED.
+BTK uses Neon for implementation and Astra for review. Use the verified Blood
+v0.0.28 archive via `scripts/build.sh` and `scripts/test.sh`. On NixOS wrap
+each in `nix-shell --run`. Never commit toolchains or binaries. Keep changes
+local unless explicitly directed. Check the diff and run both commands before
+completion. Report evidence, scope, limitations and the commit. If Blood
+blocks a requirement, preserve a minimal Blood reproduction, document it and
+report BLOCKED.
 
-Consult only Apache-2.0 RTK root and text material at the revision in
-[architecture](docs/ARCHITECTURE.md). Never reuse or port BUSL-1.1 engine,
-plugin or proxy material. The distributed RTK executable links the engine.
+Consult only Apache-2.0 RTK material at the revision pinned in
+[architecture](docs/ARCHITECTURE.md). RTK offers an Apache-2.0 `rtk-oss`
+edition (`cargo build --no-default-features` / `rtk-oss-*` release assets) with
+zero BUSL-1.1 code, used strictly as a test-only differential reference (never
+run `rtk init` or touch global config). Never download, reuse, or port the
+default `rtk` binary or BUSL-1.1 `rtk-engine`, `rtk-plugin`, or `rtk-proxy`
+material.

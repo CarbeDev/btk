@@ -1,0 +1,112 @@
+namespace btk.tests
+
+priv fn log_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "log",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "git log compresses multi-commit history preserving hashes, refs, dates, authors, and subjects" {
+    let raw = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c (HEAD -> main, tag: v0.1.0)\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Second commit\n\n    Body line one\n    Body line two\n\ncommit b29a510dcf2980233c99f8f39e8607f3cdfec7b5\nAuthor: Jane Doe <jane@example.com>\nDate:   Thu Jan 5 09:00:00 2026 +0000\n\n    Initial commit\n"
+    match btk.filters.git.filter_log(log_input(raw, ["-n", "2"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == "d165f42 (HEAD -> main, tag: v0.1.0) 2026-12-30 Test User: Second commit (+2 body lines)\nb29a510 2026-01-05 Jane Doe: Initial commit\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git log handles merge parents and indented body lines starting with commit or diff headers" {
+    let raw = "commit 99887766554433221100aabbccddeeff00112233\nMerge: 1122334 5566778\nAuthor: Kevin Carbeti <kevin@example.com>\nDate:   Mon Feb 14 12:00:00 2026 +0000\n\n    Merge branch 'feat/x'\n\n    commit 0123456789abcdef0123456789abcdef01234567\n    diff --git a/foo.txt b/foo.txt\n"
+    match btk.filters.git.filter_log(log_input(raw, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == "9988776 [merge 1122334 5566778] 2026-02-14 Kevin Carbeti: Merge branch 'feat/x' (+2 body lines)\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git log fails closed on configured short, custom, duplicate-header, and non-medium formats" {
+    // Configured `format.pretty=short` (no Date: header).
+    let short_fmt = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c (HEAD -> main)\nAuthor: Test User <test@example.com>\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(short_fmt, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Custom format omitting Date: and embedding custom indented metadata (`ticket: XYZ-1`).
+    let custom_fmt = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\n\n    Second commit\n    ticket: XYZ-1\n"
+    assert btk.filters.git.filter_log(log_input(custom_fmt, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Custom format using abbreviated commit hash (`%h`).
+    let abbrev_fmt = "commit d165f42\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(abbrev_fmt, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Duplicate Author header or missing blank separator line.
+    let dup_author = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: A <a@e.com>\nAuthor: B <b@e.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Subject\n"
+    assert btk.filters.git.filter_log(log_input(dup_author, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let no_blank = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: A <a@e.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n"
+    assert btk.filters.git.filter_log(log_input(no_blank, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Trailing metadata on Date: or non-date values must fail closed.
+    let trailing_date = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   2026-12-30 | ticket: XYZ-1\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(trailing_date, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let tbd_date = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   TBD\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(tbd_date, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let ctime_trailing = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000 | extra\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(ctime_trailing, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Multi-byte UTF-8 inside ISO-length date must pass through cleanly without `utf8_boundary` trap.
+    let utf8_date = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   2026-12-30T10:50:0é\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(utf8_date, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+}
+
+test "git log falls back on empty output, unsupported flags, patches, non-zero exit, and invalid UTF-8" {
+    assert btk.filters.git.filter_log(log_input("", [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .EmptyOutput }
+
+    let oneline = "d165f42 Second commit\nb29a510 Initial commit\n"
+    assert btk.filters.git.filter_log(log_input(oneline, ["--oneline"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_log(log_input(oneline, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let with_patch = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test <t@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Subject\n\ndiff --git a/x b/x\n"
+    assert btk.filters.git.filter_log(log_input(with_patch, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+    assert btk.filters.git.filter_log(log_input(with_patch, [], .Code { code: 128u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+
+    let bad: Vec<u8> = Vec.new()
+    bad.push_bytes(b"commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\n")
+    bad.push(255u8)
+    let bad_in = btk.filters.FilterInput {
+        subcommand: "log",
+        args: Vec.new(),
+        stdout: bad,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.git.filter_log(bad_in) == .Passthrough { reason: .InvalidUtf8 }
+}

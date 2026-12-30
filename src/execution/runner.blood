@@ -1,0 +1,57 @@
+namespace btk.execution
+
+/// Captured result of a single direct subprocess invocation with separate raw byte streams.
+pub struct CapturedOutput {
+    pub exit: std.sys.Exit,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Maps a Blood POSIX termination status to a shell-convention exit code.
+pub fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 125u8 },
+        .Unknown => 125u8,
+    }
+}
+
+/// Maps a subprocess spawn or I/O error to a shell-convention exit code.
+pub fn spawn_error_code(err: std.sys.IoError) -> u8 {
+    if err.kind is .NotFound { 127u8 } else { 125u8 }
+}
+
+/// Executes raw argv directly once with inherited stdin/stdout/stderr (zero buffering).
+pub fn run_passthrough(move argv: Vec<std.bytes.Bytes>) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    std.sys.run_raw_inherit(cmd, opts)?
+}
+
+/// Executes raw argv directly once and captures raw stdout and stderr bytes separately.
+/// Uses Blood's polled multi-stream capture (`run_bytes_batch`, width 1) so interleaved
+/// writes on stdout and stderr cannot deadlock on pipe buffers.
+pub fn run_captured(move argv: Vec<std.bytes.Bytes>) -> CapturedOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmds: Vec<std.sys.RawCommand> = Vec.with_capacity(1u64)
+    cmds.push(std.sys.RawCommand.new(move argv))
+    let results = std.sys.run_bytes_batch(cmds, 1u64)?
+    match results.try_pop() {
+        .Some(out) => {
+            if out.spawn is .Some(err) {
+                fail err
+            }
+            CapturedOutput {
+                exit: out.status,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            }
+        },
+        .None => fail std.sys.IoError { kind: .Invalid, path: "" },
+    }
+}

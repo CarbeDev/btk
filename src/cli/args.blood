@@ -1,0 +1,128 @@
+namespace btk.cli
+
+pub const VERSION_LINE: str = "btk 0.1.0\n"
+
+pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass] <command> [args...]\n"
+
+pub const BYPASS_USAGE: str = "btk: bypass requires a command\nusage: btk bypass <command> [args...]\n"
+
+pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported git output)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nM1 filtered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n\nAll other commands and machine-readable flags pass through directly.\n"
+
+/// Execution decision produced by CLI argument parsing.
+pub enum Dispatch {
+    ShowHelp,
+    ShowVersion,
+    UsageError { message: str },
+    Passthrough { argv: Vec<std.bytes.Bytes> },
+    Filtered {
+        filter: btk.registry.FilterId,
+        subcommand: str,
+        subcommand_args: Vec<str>,
+        argv: Vec<std.bytes.Bytes>,
+    },
+}
+
+priv struct GitMatch {
+    filter: btk.registry.FilterId,
+    subcommand: str,
+    subcommand_args: Vec<str>,
+}
+
+priv fn decode_arg(word: std.bytes.Bytes) -> Option<str> {
+    let s = word.to_str() catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn is_git_program(prog: str) -> bool {
+    prog == "git" || prog.ends_with("/git")
+}
+
+priv fn slice_tail(argv: [std.bytes.Bytes], from: u64) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(argv.len - from)
+    for i in from..argv.len {
+        let copy = std.bytes.Bytes.with_capacity(argv[i].len())
+        copy.push_bytes(argv[i].view_of())
+        out.push(move copy)
+    }
+    out
+}
+
+/// Scans safe Git global flags (`-C <dir>`, `--no-pager`) before the subcommand.
+/// Any unrecognized global flag (e.g. `-c`, `-p`, `--paginate`, `--git-dir`, `-C<dir>`) falls back safely.
+priv fn classify_git(argv: [std.bytes.Bytes]) -> Option<GitMatch> {
+    let i: u64 = 1u64
+    while i < argv.len {
+        let tok = match decode_arg(argv[i]) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        if tok == "-C" {
+            if i + 1u64 >= argv.len {
+                return .None
+            }
+            i += 2u64
+            continue
+        }
+        if tok == "--no-pager" {
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("-") {
+            return .None
+        }
+        let sub_args: Vec<str> = Vec.with_capacity(argv.len - i - 1u64)
+        for k in i + 1u64..argv.len {
+            match decode_arg(argv[k]) {
+                .Some(s) => sub_args.push(s),
+                .None => return .None,
+            }
+        }
+        let filter = match btk.registry.resolve_git(tok, sub_args.view_of()) {
+            .Some(id) => id,
+            .None => return .None,
+        }
+        return .Some(GitMatch {
+            filter,
+            subcommand: tok,
+            subcommand_args: sub_args,
+        })
+    }
+    .None
+}
+
+/// Classifies raw POSIX argv (excluding BTK's own argv[0]) into an execution plan.
+pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
+    if argv.is_empty() {
+        return .UsageError { message: USAGE_LINE }
+    }
+    let first = match decode_arg(argv[0u64]) {
+        .Some(s) => s,
+        .None => return .Passthrough { argv },
+    }
+    if first == "--help" || first == "-h" {
+        return .ShowHelp
+    }
+    if first == "--version" || first == "-V" {
+        return .ShowVersion
+    }
+    if first == "bypass" {
+        if argv.len() < 2u64 {
+            return .UsageError { message: BYPASS_USAGE }
+        }
+        let rest = slice_tail(argv.view_of(), 1u64)
+        return .Passthrough { argv: rest }
+    }
+    if is_git_program(first) {
+        if classify_git(argv.view_of()) is .Some(m) {
+            return .Filtered {
+                filter: m.filter,
+                subcommand: m.subcommand,
+                subcommand_args: m.subcommand_args,
+                argv,
+            }
+        }
+    }
+    .Passthrough { argv }
+}

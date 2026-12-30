@@ -1,0 +1,103 @@
+namespace btk.tests
+
+priv fn raw_word(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn raw_argv(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len)
+    for w in words {
+        out.push(raw_word(w))
+    }
+    out
+}
+
+test "exit status mapping covers code, signal, and unknown" {
+    assert btk.execution.exit_code(.Code { code: 0u8 }) == 0u8
+    assert btk.execution.exit_code(.Code { code: 42u8 }) == 42u8
+    assert btk.execution.exit_code(.Code { code: 255u8 }) == 255u8
+    assert btk.execution.exit_code(.Signal { number: 15u8 }) == 143u8
+    assert btk.execution.exit_code(.Signal { number: 9u8 }) == 137u8
+    assert btk.execution.exit_code(.Unknown) == 125u8
+    assert btk.execution.spawn_error_code(std.sys.IoError { kind: .NotFound, path: "missing" }) == 127u8
+    assert btk.execution.spawn_error_code(std.sys.IoError { kind: .Denied, path: "denied" }) == 125u8
+}
+
+test "captured execution runs once with separate binary stdout and stderr and exit code" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-cap")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let marker = "${std.r#test.TempDir.path(dir)}/count"
+        let script = "echo once >>\"$$1\"; printf 'out\\000\\377'; printf 'err\\000\\376' >&2; exit 42"
+        let argv = raw_argv(["sh", "-c", script, "fixture", marker.clone()])
+        let cap = btk.execution.run_captured(move argv)?
+        assert btk.execution.exit_code(cap.exit) == 42u8
+        assert std.sys.Fs.read_text(marker)? == "once\n"
+        assert cap.stdout.len() == 5u64
+        assert cap.stdout[0u64] == 'o'
+        assert cap.stdout[3u64] == 0u8
+        assert cap.stdout[4u64] == 255u8
+        assert cap.stderr.len() == 5u64
+        assert cap.stderr[0u64] == 'e'
+        assert cap.stderr[3u64] == 0u8
+        assert cap.stderr[4u64] == 254u8
+    }
+}
+
+test "captured execution preserves raw non-UTF-8 argv without shell interpolation" {
+    provide { std.sys.Host } {
+        let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(4u64)
+        argv.push(raw_word("printf"))
+        argv.push(raw_word("<%s>"))
+        argv.push(raw_word("two words; echo INJECTED $$(echo bad)"))
+        let raw_arg = std.bytes.Bytes.new()
+        raw_arg.push_byte(255u8)
+        argv.push(move raw_arg)
+        let cap = btk.execution.run_captured(move argv)?
+        assert btk.execution.exit_code(cap.exit) == 0u8
+        assert cap.stderr.is_empty()
+        let out = cap.stdout.view_of()
+        assert std.bytes.starts_with(out, b"<two words; echo INJECTED $(echo bad)><")
+        assert out[out.len - 2u64] == 255u8
+        assert out[out.len - 1u64] == '>'
+    }
+}
+
+test "captured execution handles >128 KiB interleaved stdout and stderr without deadlock" {
+    provide { std.sys.Host } {
+        // 64 rounds x 4096 bytes = 262144 bytes (256 KiB) on stdout AND 256 KiB on stderr.
+        let script = "chunk=$$(printf '%04096d' 0); echunk=$$(printf '%04096d' 1); i=0; while [ $$i -lt 64 ]; do printf '%s' \"$$chunk\"; printf '%s' \"$$echunk\" >&2; i=$$((i+1)); done"
+        let argv = raw_argv(["sh", "-c", script])
+        let cap = btk.execution.run_captured(move argv)?
+        assert btk.execution.exit_code(cap.exit) == 0u8
+        assert cap.stdout.len() == 262144u64
+        assert cap.stderr.len() == 262144u64
+        assert cap.stdout[0u64] == '0'
+        assert cap.stdout[262143u64] == '0'
+        assert cap.stderr[0u64] == '0'
+        assert cap.stderr[4095u64] == '1'
+        assert cap.stderr[262143u64] == '1'
+    }
+}
+
+test "captured execution preserves signal termination and missing executable error" {
+    provide { std.sys.Host } {
+        let sig_argv = raw_argv(["sh", "-c", "kill -TERM $$$$"])
+        let sig_cap = btk.execution.run_captured(move sig_argv)?
+        assert btk.execution.exit_code(sig_cap.exit) == 143u8
+
+        let dir = std.r#test.TempDir.with_prefix("btk-miss")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let missing = "${std.r#test.TempDir.path(dir)}/does-not-exist"
+        let miss_argv = raw_argv([missing])
+        let miss_code: u8 = try {
+            let _ = btk.execution.run_captured(move miss_argv)?
+            0u8
+        } catch {
+            err => btk.execution.spawn_error_code(err),
+        }
+        assert miss_code == 127u8
+    }
+}

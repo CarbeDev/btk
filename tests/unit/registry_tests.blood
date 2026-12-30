@@ -1,0 +1,89 @@
+namespace btk.tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    btk.filters.str_to_bytes(s)
+}
+
+test "registry resolves supported git filters and declines unsupported commands" {
+    assert btk.registry.resolve_git("status", []) == .Some(.GitStatus)
+    assert btk.registry.resolve_git("diff", ["--cached"]) == .Some(.GitDiff)
+    assert btk.registry.resolve_git("log", ["-n", "3"]) == .Some(.GitLog)
+    assert btk.registry.resolve_git("commit", []) == .None
+    assert btk.registry.resolve_git("status", ["--porcelain"]) == .None
+    assert btk.registry.resolve_git("diff", ["--stat"]) == .None
+    assert btk.registry.resolve_git("log", ["--oneline"]) == .None
+}
+
+test "registry enforces expansion guard and preserves stderr separation" {
+    let orig = "On branch main\nnothing to commit, working tree clean\n"
+    let err_msg = "warning: some git notice\n"
+    let input = btk.filters.FilterInput {
+        subcommand: "status",
+        args: Vec.new(),
+        stdout: bytes_of(orig),
+        stderr: bytes_of(err_msg),
+        exit: .Code { code: 0u8 },
+    }
+    match btk.registry.apply(.GitStatus, input) {
+        .Filtered { stdout, stderr } => {
+            let out_s = std.text.from_utf8_slice(stdout.view_of())?
+            let err_s = std.text.from_utf8_slice(stderr.view_of())?
+            assert stdout.len() < orig.len()
+            assert out_s == "branch: main\nclean\n"
+            assert err_s == err_msg
+            assert !out_s.contains("warning:")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Expansion guard rejects equal or larger filtered output.
+    let expanded = btk.filters.finalize_filtered("longer output text\n", b"short\n", b"")
+    assert expanded == .Passthrough { reason: .OutputExpanded }
+    let same_len = btk.filters.finalize_filtered("12345\n", b"abcde\n", b"")
+    assert same_len == .Passthrough { reason: .OutputExpanded }
+}
+
+test "registry falls back on non-zero exit, invalid UTF-8, NUL, and ANSI escapes" {
+    let sample = "On branch main\nnothing to commit, working tree clean\n"
+    let nonzero = btk.filters.FilterInput {
+        subcommand: "status",
+        args: Vec.new(),
+        stdout: bytes_of(sample),
+        stderr: bytes_of("fatal: not a git repository\n"),
+        exit: .Code { code: 128u8 },
+    }
+    assert btk.registry.apply(.GitStatus, nonzero) == .Passthrough { reason: .NonZeroExit }
+
+    let signaled = btk.filters.FilterInput {
+        subcommand: "status",
+        args: Vec.new(),
+        stdout: bytes_of(sample),
+        stderr: Vec.new(),
+        exit: .Signal { number: 15u8 },
+    }
+    assert btk.registry.apply(.GitStatus, signaled) == .Passthrough { reason: .NonZeroExit }
+
+    let bad_utf8: Vec<u8> = Vec.new()
+    bad_utf8.push_bytes(b"On branch main\n")
+    bad_utf8.push(255u8)
+    let invalid = btk.filters.FilterInput {
+        subcommand: "status",
+        args: Vec.new(),
+        stdout: bad_utf8,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.registry.apply(.GitStatus, invalid) == .Passthrough { reason: .InvalidUtf8 }
+
+    let with_ansi: Vec<u8> = Vec.new()
+    with_ansi.push(27u8)
+    with_ansi.push_bytes(b"[32mOn branch main\n")
+    let ansi_in = btk.filters.FilterInput {
+        subcommand: "status",
+        args: Vec.new(),
+        stdout: with_ansi,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.registry.apply(.GitStatus, ansi_in) == .Passthrough { reason: .BinaryOrControl }
+}
