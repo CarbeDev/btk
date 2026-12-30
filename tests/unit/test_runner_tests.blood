@@ -224,6 +224,11 @@ test "btk test preserves Vitest file summaries and non-test indented checkmark d
     let doctor_out = "Checking environment...\n  ✓ Node.js v20.11.0 installed\n  ✓ Git 2.45.0 installed\n  ✓ Dependencies up to date\n  ✔ Config file valid\nAll checks complete.\n"
     assert btk.filters.filter_test_runner(test_input(doctor_out, "", .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFormat }
+
+    // Non-test checker with mixed `✓` and bare `✖` failure lines must NOT trigger checkmark omission.
+    let doctor_fail = "Checking environment...\n  ✓ Node.js v20.11.0 installed\n  ✓ Git 2.45.0 installed\n  ✓ Clang 18 installed\n  ✖ ripgrep missing from PATH\n"
+    assert btk.filters.filter_test_runner(test_input(doctor_fail, "", .Code { code: 1u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
 }
 
 test "btk test preserves passing-looking lines inside Cargo, pytest, TAP YAML, and Jest/Vitest failure diagnostics" {

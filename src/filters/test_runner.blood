@@ -199,12 +199,13 @@ priv fn has_checkmark_runner_context(lines: [str]) -> bool {
         {
             return true
         }
-        // Node `--test` spec reporter framing
+        // Node `--test` spec reporter framing (never match a bare `✖ ` line alone)
         if trimmed.starts_with("▶ ")
             || line.starts_with("ℹ tests ")
             || line.starts_with("ℹ pass ")
             || line.starts_with("ℹ fail ")
-            || trimmed.starts_with("✖ ")
+            || line.starts_with("ℹ duration_ms ")
+            || trimmed == "✖ failing tests:"
         {
             return true
         }
