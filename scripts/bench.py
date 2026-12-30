@@ -1001,6 +1001,40 @@ def split_raw_lf_keepends(data: bytes) -> list[bytes]:
     return lines
 
 
+def split_rg_raw_file_blocks(data: bytes) -> list[tuple[bytes, tuple[bytes, ...]]] | None:
+    """Split raw `rg -n` stdout into contiguous per-file raw-byte blocks.
+
+    Concurrent `rg` traversal can reorder whole file blocks across threads, but emits each file's
+    matches contiguously in exact in-file order. Preserves every raw byte and line terminator;
+    returns `None` on lines lacking a path prefix or on non-contiguous (interleaved) file paths.
+    """
+    lines = split_raw_lf_keepends(data)
+    if not lines:
+        return []
+    blocks: list[tuple[bytes, tuple[bytes, ...]]] = []
+    seen_paths: set[bytes] = set()
+    cur_path: bytes | None = None
+    cur_lines: list[bytes] = []
+    for ln in lines:
+        colon = ln.find(b":")
+        if colon <= 0:
+            return None
+        path = ln[:colon]
+        if path != cur_path:
+            if cur_path is not None:
+                blocks.append((cur_path, tuple(cur_lines)))
+            if path in seen_paths:
+                return None
+            seen_paths.add(path)
+            cur_path = path
+            cur_lines = [ln]
+        else:
+            cur_lines.append(ln)
+    if cur_path is not None:
+        blocks.append((cur_path, tuple(cur_lines)))
+    return blocks
+
+
 def audit_bypass_output(
     cmd_id: str,
     raw_res: RunMeasurement,
@@ -1012,12 +1046,16 @@ def audit_bypass_output(
     if byp_res.exit_code != raw_res.exit_code:
         bypass_flags.append(f"exit_code_diff ({byp_res.exit_code} != {raw_res.exit_code})")
     if cmd_id == "rg":
-        # `rg` searches files concurrently across threads, so complete LF-terminated lines may
-        # appear in a different order across invocations; compare raw byte lengths and raw
-        # terminator-preserving byte lines so removed/added newlines, CRLF, or byte edits fail.
-        if len(byp_res.stdout) != len(raw_res.stdout) or sorted(split_raw_lf_keepends(byp_res.stdout)) != sorted(
-            split_raw_lf_keepends(raw_res.stdout)
-        ):
+        # Concurrent `rg` can reorder whole contiguous per-file blocks, never matches within a
+        # file. Compare raw byte lengths and multisets of contiguous raw-byte per-file blocks
+        # (preserving exact intra-file order, line terminators, and raw bytes).
+        raw_blocks = split_rg_raw_file_blocks(raw_res.stdout)
+        byp_blocks = split_rg_raw_file_blocks(byp_res.stdout)
+        if raw_blocks is None or byp_blocks is None:
+            rg_ok = byp_res.stdout == raw_res.stdout
+        else:
+            rg_ok = len(byp_res.stdout) == len(raw_res.stdout) and sorted(byp_blocks) == sorted(raw_blocks)
+        if not rg_ok:
             bypass_flags.append(
                 f"stdout_diff (raw={len(raw_res.stdout)}B, bypass={len(byp_res.stdout)}B)"
             )
@@ -1948,21 +1986,46 @@ def run_self_tests() -> int:
     assert audit_output("grep", "btk", srch_fx, _m(raw_srch), _m("src/a.blood:\n  8:hit one\n  19:hit two\n"))["ok"]
     assert not audit_output("grep", "btk", srch_fx, _m(raw_srch), _m("src/a.blood:\n  8:hit one\n  20:hit two\n"))["ok"]
 
-    # 6. Exact byte-preserving bypass audit checks (including rg trailing newline, CRLF, and raw bytes).
-    raw_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\nb.blood:2:hit two\n", b"")
-    perm_rg_b = RunMeasurement(0, 1.0, b"b.blood:2:hit two\na.blood:1:hit one\n", b"")
-    no_lf_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\nb.blood:2:hit two", b"")
-    extra_lf_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\nb.blood:2:hit two\n\n", b"")
-    crlf_rg_b = RunMeasurement(0, 1.0, b"a.blood:1:hit one\r\nb.blood:2:hit two\r\n", b"")
+    # 6. Exact byte-preserving bypass audit checks (whole-file rg block reordering allowed;
+    #    intra-file reordering, interleaving, trailing newline, CRLF, and raw-byte changes fail).
+    raw_rg_b = RunMeasurement(
+        0, 1.0, b"a.blood:8:hit one\na.blood:19:hit two\nb.blood:8:hit three\nb.blood:19:hit four\n", b""
+    )
+    perm_file_blocks_rg_b = RunMeasurement(
+        0, 1.0, b"b.blood:8:hit three\nb.blood:19:hit four\na.blood:8:hit one\na.blood:19:hit two\n", b""
+    )
+    intra_file_reordered_rg_b = RunMeasurement(
+        0, 1.0, b"a.blood:19:hit two\na.blood:8:hit one\nb.blood:8:hit three\nb.blood:19:hit four\n", b""
+    )
+    interleaved_rg_b = RunMeasurement(
+        0, 1.0, b"a.blood:8:hit one\nb.blood:8:hit three\na.blood:19:hit two\nb.blood:19:hit four\n", b""
+    )
+    no_lf_rg_b = RunMeasurement(
+        0, 1.0, b"a.blood:8:hit one\na.blood:19:hit two\nb.blood:8:hit three\nb.blood:19:hit four", b""
+    )
+    extra_lf_rg_b = RunMeasurement(
+        0, 1.0, b"a.blood:8:hit one\na.blood:19:hit two\nb.blood:8:hit three\nb.blood:19:hit four\n\n", b""
+    )
+    crlf_rg_b = RunMeasurement(
+        0, 1.0, b"a.blood:8:hit one\r\na.blood:19:hit two\r\nb.blood:8:hit three\r\nb.blood:19:hit four\r\n", b""
+    )
     raw_nonutf8 = RunMeasurement(0, 1.0, b"a.blood:1:\xff\n", b"")
     bad_nonutf8 = RunMeasurement(0, 1.0, b"a.blood:1:\xfe\n", b"")
 
-    assert audit_bypass_output("rg", raw_rg_b, perm_rg_b, [])["ok"], "rg bypass should accept permuted exact LF lines"
+    assert audit_bypass_output("rg", raw_rg_b, perm_file_blocks_rg_b, [])["ok"], (
+        "rg bypass should accept legitimate whole-file block reordering"
+    )
+    assert not audit_bypass_output("rg", raw_rg_b, intra_file_reordered_rg_b, [])["ok"], (
+        "rg bypass must fail when matches within the same file are reordered"
+    )
+    assert not audit_bypass_output("rg", raw_rg_b, interleaved_rg_b, [])["ok"], (
+        "rg bypass must fail when file blocks are interleaved/split"
+    )
     assert not audit_bypass_output("rg", raw_rg_b, no_lf_rg_b, [])["ok"], "rg bypass must fail when final newline is removed"
     assert not audit_bypass_output("rg", raw_rg_b, extra_lf_rg_b, [])["ok"], "rg bypass must fail when extra final newline is added"
     assert not audit_bypass_output("rg", raw_rg_b, crlf_rg_b, [])["ok"], "rg bypass must fail on LF -> CRLF change"
     assert not audit_bypass_output("rg", raw_nonutf8, bad_nonutf8, [])["ok"], "rg bypass must fail on raw non-UTF-8 byte change"
-    assert not audit_bypass_output("ls", raw_rg_b, perm_rg_b, [])["ok"], "non-rg bypass must require exact byte order"
+    assert not audit_bypass_output("ls", raw_rg_b, perm_file_blocks_rg_b, [])["ok"], "non-rg bypass must require exact byte order"
 
     # 7. External `time` selection logic: probe actual GNU vs BSD capability regardless of PATH order.
     with tempfile.TemporaryDirectory(prefix="btk-time-selftest-") as td:
