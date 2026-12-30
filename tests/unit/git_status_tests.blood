@@ -1,0 +1,124 @@
+namespace btk.tests
+
+priv fn status_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "status",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "git status filters clean repository with and without upstream" {
+    let clean = "On branch main\nYour branch is up to date with 'origin/main'.\n\nnothing to commit, working tree clean\n"
+    match btk.filters.git.filter_status(status_input(clean, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < clean.len()
+            assert s == "branch: main\nup to date with 'origin/main'.\nclean\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let local_clean = "On branch feat/m1\nnothing to commit, working tree clean\n"
+    match btk.filters.git.filter_status(status_input(local_clean, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "branch: feat/m1\nclean\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git status preserves staged, unstaged, renamed, deleted, and untracked paths while stripping hints" {
+    let dirty = "On branch main\nYour branch is ahead of 'origin/main' by 2 commits.\n  (use \"git push\" to publish your local commits)\n\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n\tnew file:   src/new.blood\n\trenamed:    old name.txt -> new name.txt\n\tdeleted:    obsolete.txt\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n\tmodified:   src/main.blood\n\tdeleted:    removed.txt\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\tnotes.md\n\n"
+    match btk.filters.git.filter_status(status_input(dirty, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < dirty.len()
+            assert s.contains("branch: main\n")
+            assert s.contains("ahead of 'origin/main' by 2 commits.\n")
+            assert s.contains("staged:\n")
+            assert s.contains("  A src/new.blood\n")
+            assert s.contains("  R old name.txt -> new name.txt\n")
+            assert s.contains("  D obsolete.txt\n")
+            assert s.contains("unstaged:\n")
+            assert s.contains("  M src/main.blood\n")
+            assert s.contains("  D removed.txt\n")
+            assert s.contains("untracked:\n")
+            assert s.contains("  notes.md\n")
+            assert !s.contains("use \"git ")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git status preserves merge conflicts, detached HEAD, and diverged branch state" {
+    let conflict = "On branch main\nYou have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\nUnmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n\tboth modified:   conflict.txt\n\tdeleted by them: gone.txt\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n"
+    match btk.filters.git.filter_status(status_input(conflict, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.contains("branch: main\n")
+            assert s.contains("You have unmerged paths.\n")
+            assert s.contains("unmerged:\n")
+            assert s.contains("  UU conflict.txt\n")
+            assert s.contains("  UD gone.txt\n")
+            assert !s.contains("git merge --abort")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let detached = "HEAD detached at 1a2b3c4\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n\tmodified:   app.blood\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n"
+    match btk.filters.git.filter_status(status_input(detached, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.contains("HEAD detached at 1a2b3c4\n")
+            assert s.contains("  M app.blood\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let diverged = "On branch main\nYour branch and 'origin/main' have diverged,\nand have 1 and 2 different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n\nnothing to commit, working tree clean\n"
+    match btk.filters.git.filter_status(status_input(diverged, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.contains("diverged from 'origin/main'\n")
+            assert s.contains("and have 1 and 2 different commits each, respectively.\n")
+            assert s.contains("clean\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git status falls back safely on porcelain format, unsupported flags, and unrecognized text" {
+    let porcelain = " M alpha.txt\n?? untracked.txt\n"
+    assert btk.filters.git.filter_status(status_input(porcelain, ["--porcelain"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_status(status_input(porcelain, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+    assert btk.filters.git.filter_status(status_input("Sur la branche main\n", [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+    assert btk.filters.git.filter_status(status_input("", [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .EmptyOutput }
+
+    // Unborn repository with no commits yet.
+    let unborn = "On branch main\n\nNo commits yet\n\nnothing to commit (create/copy files and use \"git add\" to track)\n"
+    match btk.filters.git.filter_status(status_input(unborn, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < unborn.len()
+            assert s == "branch: main\nNo commits yet\nclean (no commits yet)\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Already minimal status output that cannot shrink triggers expansion guard.
+    let minimal = "HEAD detached at 1234567\n"
+    assert btk.filters.git.filter_status(status_input(minimal, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .OutputExpanded }
+}

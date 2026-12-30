@@ -1,0 +1,68 @@
+namespace btk.tests
+
+priv fn log_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "log",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "git log compresses multi-commit history preserving hashes, refs, dates, authors, and subjects" {
+    let raw = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c (HEAD -> main, tag: v0.1.0)\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Second commit\n\n    Body line one\n    Body line two\n\ncommit b29a510dcf2980233c99f8f39e8607f3cdfec7b5\nAuthor: Jane Doe <jane@example.com>\nDate:   Thu Jan 5 09:00:00 2026 +0000\n\n    Initial commit\n"
+    match btk.filters.git.filter_log(log_input(raw, ["-n", "2"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == "d165f42 (HEAD -> main, tag: v0.1.0) 2026-12-30 Test User: Second commit (+2 body lines)\nb29a510 2026-01-05 Jane Doe: Initial commit\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git log preserves merge parent metadata and handles single commit cleanly" {
+    let raw = "commit 99887766554433221100aabbccddeeff00112233\nMerge: 1122334 5566778\nAuthor: Kevin Carbeti <kevin@example.com>\nDate:   Mon Feb 14 12:00:00 2026 +0000\n\n    Merge branch 'feat/x'\n"
+    match btk.filters.git.filter_log(log_input(raw, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s == "9988776 [merge 1122334 5566778] 2026-02-14 Kevin Carbeti: Merge branch 'feat/x'\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git log falls back on empty output, unsupported flags, and non-medium formats" {
+    assert btk.filters.git.filter_log(log_input("", [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .EmptyOutput }
+
+    let oneline = "d165f42 Second commit\nb29a510 Initial commit\n"
+    assert btk.filters.git.filter_log(log_input(oneline, ["--oneline"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_log(log_input(oneline, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let with_patch = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test <t@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Subject\n\ndiff --git a/x b/x\n"
+    assert btk.filters.git.filter_log(log_input(with_patch, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+    assert btk.filters.git.filter_log(log_input(with_patch, [], .Code { code: 128u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+
+    let bad: Vec<u8> = Vec.new()
+    bad.push_bytes(b"commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\n")
+    bad.push(255u8)
+    let bad_in = btk.filters.FilterInput {
+        subcommand: "log",
+        args: Vec.new(),
+        stdout: bad,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.git.filter_log(bad_in) == .Passthrough { reason: .InvalidUtf8 }
+}

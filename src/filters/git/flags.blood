@@ -1,0 +1,259 @@
+namespace btk.filters.git
+
+/// Supported Git subcommands for M1 filtering.
+@derive(std.Eq, std.Show, Copy)
+pub enum GitSubcommand {
+    Status,
+    Diff,
+    Log,
+}
+
+/// Parses a Git subcommand name supported by M1 filters.
+pub fn parse_subcommand(name: str) -> Option<GitSubcommand> {
+    if name == "status" {
+        .Some(.Status)
+    } else if name == "diff" {
+        .Some(.Diff)
+    } else if name == "log" {
+        .Some(.Log)
+    } else {
+        .None
+    }
+}
+
+/// Returns true when every argument is eligible for filtering on `sub`.
+/// Machine-readable, interactive, format-altering, or unrecognized flags fall back safely.
+pub fn flags_supported(sub: GitSubcommand, args: [str]) -> bool {
+    match sub {
+        .Status => status_flags_supported(args),
+        .Diff => diff_flags_supported(args),
+        .Log => log_flags_supported(args),
+    }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_percent_or_empty(s: str) -> bool {
+    if s.len() == 0u64 {
+        return true
+    }
+    let body = if s.ends_with("%") {
+        s[0u64..s.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+    is_ascii_digits(body)
+}
+
+priv fn is_status_allowed_flag(flag: str) -> bool {
+    flag == "--long"
+        || flag == "-u"
+        || flag == "-uno"
+        || flag == "-unormal"
+        || flag == "--untracked-files"
+        || flag == "--untracked-files=no"
+        || flag == "--untracked-files=normal"
+        || flag == "--renames"
+        || flag == "--no-renames"
+        || flag == "--ahead-behind"
+        || flag == "--no-ahead-behind"
+        || flag == "--color=never"
+        || flag == "--no-color"
+}
+
+priv fn status_flags_supported(args: [str]) -> bool {
+    for a in args {
+        if a == "--" {
+            return true
+        }
+        if !a.starts_with("-") {
+            continue
+        }
+        if !is_status_allowed_flag(a) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_diff_allowed_single(flag: str) -> bool {
+    flag == "--cached"
+        || flag == "--staged"
+        || flag == "-w"
+        || flag == "--ignore-all-space"
+        || flag == "-b"
+        || flag == "--ignore-space-change"
+        || flag == "--ignore-space-at-eol"
+        || flag == "--ignore-blank-lines"
+        || flag == "--ignore-cr-at-eol"
+        || flag == "--patience"
+        || flag == "--minimal"
+        || flag == "--histogram"
+        || flag == "-M"
+        || flag == "--find-renames"
+        || flag == "-C"
+        || flag == "--find-copies"
+        || flag == "--no-renames"
+        || flag == "--color=never"
+        || flag == "--no-color"
+        || flag == "--no-ext-diff"
+}
+
+priv fn is_diff_allowed_attached(flag: str) -> bool {
+    if flag.starts_with("--diff-algorithm=") {
+        return flag.len() > 17u64
+    }
+    if flag.starts_with("--unified=") {
+        return is_ascii_digits(flag[10u64..flag.len()].clone())
+    }
+    if flag.starts_with("-U") && flag.len() > 2u64 {
+        return is_ascii_digits(flag[2u64..flag.len()].clone())
+    }
+    if flag.starts_with("--find-renames=") {
+        return is_percent_or_empty(flag[15u64..flag.len()].clone())
+    }
+    if flag.starts_with("--find-copies=") {
+        return is_percent_or_empty(flag[14u64..flag.len()].clone())
+    }
+    if flag.starts_with("-M") && flag.len() > 2u64 {
+        return is_percent_or_empty(flag[2u64..flag.len()].clone())
+    }
+    if flag.starts_with("-C") && flag.len() > 2u64 {
+        return is_percent_or_empty(flag[2u64..flag.len()].clone())
+    }
+    false
+}
+
+priv fn diff_flags_supported(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            return true
+        }
+        if a == "-" {
+            return false
+        }
+        if !a.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        if a == "-U" {
+            if i + 1u64 >= args.len || !is_ascii_digits(args[i + 1u64]) {
+                return false
+            }
+            i += 2u64
+            continue
+        }
+        if is_diff_allowed_single(a) || is_diff_allowed_attached(a) {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn is_log_allowed_single(flag: str) -> bool {
+    flag == "--all"
+        || flag == "--branches"
+        || flag == "--tags"
+        || flag == "--remotes"
+        || flag == "--first-parent"
+        || flag == "--merges"
+        || flag == "--no-merges"
+        || flag == "--reverse"
+        || flag == "--follow"
+        || flag == "--decorate"
+        || flag == "--decorate=short"
+        || flag == "--decorate=full"
+        || flag == "--decorate=auto"
+        || flag == "--decorate=no"
+        || flag == "--no-decorate"
+        || flag == "--color=never"
+        || flag == "--no-color"
+}
+
+priv fn is_log_allowed_attached(flag: str) -> bool {
+    if flag.len() > 1u64 && is_ascii_digits(flag[1u64..flag.len()].clone()) {
+        return true
+    }
+    if flag.starts_with("-n") && flag.len() > 2u64 {
+        return is_ascii_digits(flag[2u64..flag.len()].clone())
+    }
+    if flag.starts_with("--max-count=") {
+        return is_ascii_digits(flag[12u64..flag.len()].clone())
+    }
+    if flag.starts_with("--skip=") {
+        return is_ascii_digits(flag[7u64..flag.len()].clone())
+    }
+    flag.starts_with("--author=")
+        || flag.starts_with("--committer=")
+        || flag.starts_with("--grep=")
+        || flag.starts_with("--since=")
+        || flag.starts_with("--after=")
+        || flag.starts_with("--until=")
+        || flag.starts_with("--before=")
+}
+
+priv fn is_log_numeric_pair(flag: str) -> bool {
+    flag == "-n" || flag == "--max-count" || flag == "--skip"
+}
+
+priv fn is_log_value_pair(flag: str) -> bool {
+    flag == "--author"
+        || flag == "--committer"
+        || flag == "--grep"
+        || flag == "--since"
+        || flag == "--after"
+        || flag == "--until"
+        || flag == "--before"
+}
+
+priv fn log_flags_supported(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            return true
+        }
+        if a == "-" {
+            return false
+        }
+        if !a.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        if is_log_numeric_pair(a) {
+            if i + 1u64 >= args.len || !is_ascii_digits(args[i + 1u64]) {
+                return false
+            }
+            i += 2u64
+            continue
+        }
+        if is_log_value_pair(a) {
+            if i + 1u64 >= args.len {
+                return false
+            }
+            i += 2u64
+            continue
+        }
+        if is_log_allowed_single(a) || is_log_allowed_attached(a) {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    true
+}

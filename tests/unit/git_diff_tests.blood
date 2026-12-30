@@ -1,0 +1,97 @@
+namespace btk.tests
+
+priv fn diff_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "diff",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "git diff compresses multi-file diff while preserving paths, hunks, and changed lines" {
+    let raw = "diff --git a/src/a.blood b/src/a.blood\nindex 1111111..2222222 100644\n--- a/src/a.blood\n+++ b/src/a.blood\n@@ -1,7 +1,7 @@ fn alpha()\n ctx1\n ctx2\n ctx3\n-old_value\n+new_value\n ctx4\n ctx5\n ctx6\ndiff --git a/src/b.blood b/src/b.blood\nindex 3333333..4444444 100644\n--- a/src/b.blood\n+++ b/src/b.blood\n@@ -1,2 +1,3 @@\n line1\n+added_line\n line2\n"
+    match btk.filters.git.filter_diff(diff_input(raw, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s.contains("=== src/a.blood\n")
+            assert s.contains("@@ -1,7 +1,7 @@ fn alpha()\n")
+            assert s.contains(" ctx3\n-old_value\n+new_value\n ctx4\n")
+            assert !s.contains(" ctx1\n")
+            assert !s.contains(" ctx6\n")
+            assert !s.contains("index 1111111")
+            assert s.contains("=== src/b.blood\n")
+            assert s.contains("+added_line\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git diff preserves new, deleted, renamed, mode-change, and binary markers" {
+    let raw = "diff --git a/added.txt b/added.txt\nnew file mode 100644\nindex 0000000..aaaaaaa\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+hello\ndiff --git a/removed.txt b/removed.txt\ndeleted file mode 100644\nindex bbbbbbb..0000000\n--- a/removed.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-goodbye\ndiff --git a/old name.txt b/new name.txt\nsimilarity index 100%\nrename from old name.txt\nrename to new name.txt\ndiff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\ndiff --git a/logo.png b/logo.png\nindex 1234567..89abcde 100644\nBinary files a/logo.png and b/logo.png differ\n"
+    match btk.filters.git.filter_diff(diff_input(raw, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s.contains("=== added.txt [new]\n")
+            assert s.contains("+hello\n")
+            assert s.contains("=== removed.txt [deleted]\n")
+            assert s.contains("-goodbye\n")
+            assert s.contains("=== old name.txt -> new name.txt [renamed]\n")
+            assert s.contains("=== run.sh [mode 100644->100755]\n")
+            assert s.contains("=== logo.png [binary]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git diff collapses long inner context runs explicitly without silent truncation" {
+    let raw = "diff --git a/file.txt b/file.txt\nindex 1111111..2222222 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,9 +1,9 @@\n-first_old\n+first_new\n mid1\n mid2\n mid3\n mid4\n mid5\n-last_old\n+last_new\n\\ No newline at end of file\n"
+    match btk.filters.git.filter_diff(diff_input(raw, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.contains("-first_old\n+first_new\n")
+            assert s.contains(" mid1\n  ... (3 unchanged)\n mid5\n")
+            assert s.contains("-last_old\n+last_new\n\\ No newline at end of file\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git diff falls back on binary patch, empty diff, unsupported flags, and stat format" {
+    assert btk.filters.git.filter_diff(diff_input("", [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .EmptyOutput }
+
+    let bin_patch = "diff --git a/a.bin b/a.bin\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 4\nLcmZQzU|<0R00031\n"
+    assert btk.filters.git.filter_diff(diff_input(bin_patch, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .BinaryOrControl }
+
+    let stat_out = " alpha.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"
+    assert btk.filters.git.filter_diff(diff_input(stat_out, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    assert btk.filters.git.filter_diff(diff_input(stat_out, ["--stat"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_diff(diff_input("a.txt\n", ["--name-only"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_diff(diff_input("diff --git a/x b/x\n", [], .Code { code: 128u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+
+    let bad: Vec<u8> = Vec.new()
+    bad.push_bytes(b"diff --git a/x b/x\n")
+    bad.push(255u8)
+    let bad_in = btk.filters.FilterInput {
+        subcommand: "diff",
+        args: Vec.new(),
+        stdout: bad,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.git.filter_diff(bad_in) == .Passthrough { reason: .InvalidUtf8 }
+}

@@ -1,0 +1,36 @@
+namespace btk.registry
+
+/// Identified filter target in the M1 registry.
+@derive(std.Eq, std.Show, Copy)
+pub enum FilterId {
+    GitStatus,
+    GitDiff,
+    GitLog,
+}
+
+/// Resolves a Git subcommand and argument slice to an eligible filter, or `.None` for passthrough.
+pub fn resolve_git(subcommand: str, args: [str]) -> Option<FilterId> {
+    match btk.filters.git.parse_subcommand(subcommand) {
+        .Some(sub) => {
+            if btk.filters.git.flags_supported(sub, args) {
+                match sub {
+                    .Status => .Some(.GitStatus),
+                    .Diff => .Some(.GitDiff),
+                    .Log => .Some(.GitLog),
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Applies the selected filter purely to captured command output.
+pub fn apply(id: FilterId, input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    match id {
+        .GitStatus => btk.filters.git.filter_status(input),
+        .GitDiff => btk.filters.git.filter_diff(input),
+        .GitLog => btk.filters.git.filter_log(input),
+    }
+}

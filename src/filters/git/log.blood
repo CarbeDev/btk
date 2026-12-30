@@ -1,0 +1,211 @@
+namespace btk.filters.git
+
+priv struct LogCommit {
+    short_hash: str,
+    refs: str,
+    merge_parents: str,
+    author: str,
+    date: str,
+    subject: str,
+    body_lines: u64,
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn parse_commit_line(line: str) -> Option<(str, str)> {
+    if !line.starts_with("commit ") {
+        return .None
+    }
+    let rest = line[7u64..line.len()].clone()
+    let hex_end: u64 = 0u64
+    while hex_end < rest.len() && is_hex_byte(rest.byte(hex_end)) {
+        hex_end += 1u64
+    }
+    if hex_end < 7u64 {
+        return .None
+    }
+    let short_hash = rest[0u64..7u64].clone()
+    if hex_end == rest.len() {
+        return .Some((short_hash, ""))
+    }
+    let tail = rest[hex_end..rest.len()].clone()
+    if !tail.starts_with(" (") || !tail.ends_with(")") {
+        return .None
+    }
+    .Some((short_hash, tail[1u64..tail.len()].clone()))
+}
+
+priv fn strip_author_email(raw: str) -> str {
+    let trimmed = raw.trim()
+    let pair = std.text.split_once(trimmed, " <") catch {
+        std.NotFound {} => return trimmed,
+    }
+    let name = pair.before.trim()
+    if name.len() > 0u64 { name } else { trimmed }
+}
+
+priv fn month_to_num(mon: str) -> Option<str> {
+    if mon == "Jan" { .Some("01") }
+    else if mon == "Feb" { .Some("02") }
+    else if mon == "Mar" { .Some("03") }
+    else if mon == "Apr" { .Some("04") }
+    else if mon == "May" { .Some("05") }
+    else if mon == "Jun" { .Some("06") }
+    else if mon == "Jul" { .Some("07") }
+    else if mon == "Aug" { .Some("08") }
+    else if mon == "Sep" { .Some("09") }
+    else if mon == "Oct" { .Some("10") }
+    else if mon == "Nov" { .Some("11") }
+    else if mon == "Dec" { .Some("12") }
+    else { .None }
+}
+
+/// Formats git's default ctime date (`Wed Dec 30 10:50:06 2026 +0000`) as `YYYY-MM-DD`,
+/// falling back safely to the raw date text for custom formats.
+priv fn format_compact_date(raw: str) -> str {
+    let trimmed = raw.trim()
+    let parts = std.text.split_whitespace(trimmed)
+    if parts.len() >= 5u64 {
+        if month_to_num(parts[1u64]) is .Some(mm) {
+            let day = parts[2u64]
+            let year = parts[4u64]
+            if is_ascii_digits(day) && day.len() <= 2u64 && is_ascii_digits(year) && year.len() == 4u64 {
+                let dd = if day.len() == 1u64 { "0$day" } else { day.clone() }
+                return "$year-$mm-$dd"
+            }
+        }
+    }
+    if trimmed.len() >= 10u64 && trimmed.byte(4u64) == '-' && trimmed.byte(7u64) == '-' {
+        let y = trimmed[0u64..4u64].clone()
+        let m = trimmed[5u64..7u64].clone()
+        let d = trimmed[8u64..10u64].clone()
+        if is_ascii_digits(y) && is_ascii_digits(m) && is_ascii_digits(d) {
+            return "$y-$m-$d"
+        }
+    }
+    trimmed
+}
+
+priv fn emit_commit(mut out: std.text.Builder, c: LogCommit) {
+    out.push_str(c.short_hash)
+    if c.refs.len() > 0u64 {
+        out.push_str(" ")
+        out.push_str(c.refs)
+    }
+    if c.merge_parents.len() > 0u64 {
+        out.push_str(" [merge ")
+        out.push_str(c.merge_parents)
+        out.push_str("]")
+    }
+    if c.date.len() > 0u64 {
+        out.push_str(" ")
+        out.push_str(c.date)
+    }
+    if c.author.len() > 0u64 {
+        out.push_str(" ")
+        out.push_str(c.author)
+    }
+    if c.subject.len() > 0u64 {
+        out.push_str(": ")
+        out.push_str(c.subject)
+    }
+    if c.body_lines == 1u64 {
+        out.push_str(" (+1 body line)")
+    } else if c.body_lines > 1u64 {
+        out.push_str(" (+")
+        out.push_u64(c.body_lines)
+        out.push_str(" body lines)")
+    }
+    out.push_str("\n")
+}
+
+/// Compresses standard default-format `git log` output into compact one-line commit records
+/// preserving abbreviated commit hash, decorations, merge parents, date, author, and subject.
+pub fn filter_log(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    if !flags_supported(.Log, input.args.view_of()) {
+        return .Passthrough { reason: .UnsupportedFlags }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+
+    let out = std.text.Builder.with_capacity(text.len())
+    let n = lines.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+
+    while i < n {
+        let head = match parse_commit_line(lines[i]) {
+            .Some(v) => v,
+            .None => return .Passthrough { reason: .UnsupportedFormat },
+        }
+        let commit = LogCommit {
+            short_hash: head.0,
+            refs: head.1,
+            merge_parents: "",
+            author: "",
+            date: "",
+            subject: "",
+            body_lines: 0u64,
+        }
+        i += 1u64
+        while i < n && lines[i].len() > 0u64 {
+            let line = lines[i]
+            if line.starts_with("Author:") {
+                commit.author = strip_author_email(line[7u64..line.len()].clone())
+            } else if line.starts_with("Date:") {
+                commit.date = format_compact_date(line[5u64..line.len()].clone())
+            } else if line.starts_with("Merge:") {
+                commit.merge_parents = line[6u64..line.len()].trim()
+            } else {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
+            i += 1u64
+        }
+        if commit.author.len() == 0u64 {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        // Consume blank separator between headers and commit message body.
+        while i < n && lines[i].len() == 0u64 {
+            i += 1u64
+        }
+        // Consume indented commit message lines until the next commit header or EOF.
+        while i < n {
+            let line = lines[i]
+            if line.starts_with("    ") {
+                let msg = line[4u64..line.len()].trim()
+                if msg.len() > 0u64 {
+                    if commit.subject.len() == 0u64 {
+                        commit.subject = msg
+                    } else {
+                        commit.body_lines += 1u64
+                    }
+                }
+                i += 1u64
+            } else if line.len() == 0u64 {
+                i += 1u64
+            } else if parse_commit_line(line) is .Some { .. } {
+                break
+            } else {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
+        }
+        emit_commit(mut out, commit)
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}

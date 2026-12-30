@@ -1,0 +1,206 @@
+namespace btk.filters.git
+
+@derive(std.Eq, Copy)
+priv enum StatusSection {
+    Header,
+    Staged,
+    Unstaged,
+    Unmerged,
+    Untracked,
+    Ignored,
+}
+
+priv fn is_status_hint(line: str) -> bool {
+    if !line.starts_with("  (") || !line.ends_with(")") {
+        return false
+    }
+    line.starts_with("  (use \"git ")
+        || line.starts_with("  (fix conflicts ")
+        || line.starts_with("  (all conflicts fixed:")
+        || line.starts_with("  (run \"git ")
+        || line.starts_with("  (include what will be committed)")
+}
+
+priv fn format_change_entry(body: str) -> str {
+    let pairs: [(str, str); 13] = [
+        ("modified:", "M"),
+        ("new file:", "A"),
+        ("deleted:", "D"),
+        ("renamed:", "R"),
+        ("copied:", "C"),
+        ("typechange:", "T"),
+        ("both modified:", "UU"),
+        ("both added:", "AA"),
+        ("both deleted:", "DD"),
+        ("added by us:", "AU"),
+        ("added by them:", "UA"),
+        ("deleted by us:", "DU"),
+        ("deleted by them:", "UD"),
+    ]
+    for p in pairs {
+        if body.starts_with(p.0) {
+            let rest = body[p.0.len()..body.len()].trim_start()
+            return "  ${p.1} $rest"
+        }
+    }
+    "  $body"
+}
+
+priv fn format_header_tracking(line: str) -> Option<str> {
+    if line.starts_with("Your branch is up to date with ") {
+        let rest = line[31u64..line.len()].clone()
+        return .Some("up to date with $rest")
+    }
+    if line.starts_with("Your branch is ahead of ") {
+        let rest = line[24u64..line.len()].clone()
+        return .Some("ahead of $rest")
+    }
+    if line.starts_with("Your branch is behind ") {
+        let rest = line[22u64..line.len()].clone()
+        let cleaned = rest.strip_suffix(", and can be fast-forwarded.") catch {
+            std.NotFound {} => rest,
+        }
+        return .Some("behind $cleaned")
+    }
+    if line.starts_with("Your branch and ") {
+        let rest = line[16u64..line.len()].clone()
+        let upstream = rest.strip_suffix(" have diverged,") catch {
+            std.NotFound {} => return .Some(line.clone()),
+        }
+        return .Some("diverged from $upstream")
+    }
+    .None
+}
+
+priv fn match_section_header(line: str) -> Option<(StatusSection, str)> {
+    if line == "Changes to be committed:" {
+        return .Some((.Staged, "staged:"))
+    }
+    if line == "Changes not staged for commit:" {
+        return .Some((.Unstaged, "unstaged:"))
+    }
+    if line == "Unmerged paths:" {
+        return .Some((.Unmerged, "unmerged:"))
+    }
+    if line == "Untracked files:" {
+        return .Some((.Untracked, "untracked:"))
+    }
+    if line == "Ignored files:" {
+        return .Some((.Ignored, "ignored:"))
+    }
+    .None
+}
+
+/// Compresses standard long-format `git status` output while preserving branch/upstream state,
+/// conflict/merge/rebase state, all file paths and change statuses, and actionable warnings.
+pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    if !flags_supported(.Status, input.args.view_of()) {
+        return .Passthrough { reason: .UnsupportedFlags }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    let lines = std.text.lines(text)
+    let out = std.text.Builder.with_capacity(text.len())
+    let section: StatusSection = .Header
+    let recognized = false
+    let has_entries = false
+
+    for line in lines {
+        if line.len() == 0u64 {
+            continue
+        }
+        if is_status_hint(line) {
+            continue
+        }
+        if line.starts_with("On branch ") {
+            recognized = true
+            section = .Header
+            out.push_str("branch: ")
+            out.push_line(line[10u64..line.len()].clone())
+            continue
+        }
+        if line.starts_with("HEAD detached ") || line == "Not currently on any branch." {
+            recognized = true
+            section = .Header
+            out.push_line(line)
+            continue
+        }
+        if line == "No commits yet" || line == "Initial commit" {
+            recognized = true
+            out.push_line(line)
+            continue
+        }
+        if section is .Header {
+            if format_header_tracking(line) is .Some(compact) {
+                recognized = true
+                out.push_line(compact)
+                continue
+            }
+        }
+        if match_section_header(line) is .Some(sec) {
+            recognized = true
+            section = sec.0
+            out.push_line(sec.1)
+            continue
+        }
+        if line == "nothing to commit, working tree clean" {
+            recognized = true
+            out.push_line("clean")
+            continue
+        }
+        if line == "nothing to commit (create/copy files and use \"git add\" to track)" {
+            recognized = true
+            out.push_line("clean (no commits yet)")
+            continue
+        }
+        if line == "nothing to commit (use -u to show untracked files)" {
+            recognized = true
+            out.push_line("clean (untracked hidden)")
+            continue
+        }
+        if line == "no changes added to commit (use \"git add\" and/or \"git commit -a\")" {
+            recognized = true
+            if !has_entries {
+                out.push_line("no staged changes")
+            }
+            continue
+        }
+        if line == "nothing added to commit but untracked files present (use \"git add\" to track)" {
+            recognized = true
+            if !has_entries {
+                out.push_line("untracked files present")
+            }
+            continue
+        }
+        if line.starts_with("\t") {
+            has_entries = true
+            let body = line[1u64..line.len()].clone()
+            match section {
+                .Staged | .Unstaged | .Unmerged => out.push_line(format_change_entry(body)),
+                .Untracked | .Ignored | .Header => {
+                    out.push_str("  ")
+                    out.push_line(body)
+                },
+            }
+            continue
+        }
+        if line.starts_with("You have unmerged paths.")
+            || line.starts_with("All conflicts fixed ")
+            || line.starts_with("You are currently ")
+            || line.starts_with("interactive rebase ")
+        {
+            recognized = true
+        }
+        out.push_line(line)
+    }
+
+    if !recognized {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}
