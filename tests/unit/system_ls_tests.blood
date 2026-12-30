@@ -36,6 +36,16 @@ test "ls long format supports human-readable sizes, ISO dates, ACL suffix, and m
         .Passthrough { .. } => assert false,
     }
 
+    // macOS BSD `ls -lhF` emits `B` byte suffixes, double-spaced columns, and `link@ -> target`.
+    let bsd_human_raw = "total 16\n-rw-r--r--  1 runner  staff    33B Dec 30 11:48 a.txt\nlrwxr-xr-x  1 runner  staff     5B Dec 30 11:48 link_a@ -> a.txt\ndrwxr-xr-x  3 runner  staff    96B Dec 30 11:48 sub/\n"
+    match btk.filters.system.filter_ls(ls_input(bsd_human_raw, ["-lhF"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "- 33B a.txt\nl 5B link_a@ -> a.txt\nd 96B sub/\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
     let multi_raw = "docs:\ntotal 12\n-rw-r--r-- 1 dev users 8 Dec 30 11:48 readme.md\n\nsrc:\ntotal 16\n-rw-r--r-- 1 dev users 33 Dec 30 11:48 a.txt\n\nempty:\ntotal 0\n"
     match btk.filters.system.filter_ls(ls_input(multi_raw, ["-l", "docs", "src", "empty"], .Code { code: 0u8 })) {
         .Filtered { stdout, .. } => {
@@ -189,6 +199,11 @@ test "ls host verification accepts real entries and rejects forged non-existent 
 
         let valid = "- 6 a.txt\nd 4096 sub\n"
         assert btk.filters.system.verify_ls_on_host(["-l", root.clone()], btk.filters.str_to_bytes(valid).view_of())
+
+        // BSD `ls -lF` appends `@` before ` -> ` on symlinks; host verification accepts it with `-F`.
+        std.sys.Fs.symlink("a.txt", "$root/link_a")?
+        let bsd_classify = "- 6B a.txt\nl 5B link_a@ -> a.txt\nd 96B sub/\n"
+        assert btk.filters.system.verify_ls_on_host(["-lhF", root.clone()], btk.filters.str_to_bytes(bsd_classify).view_of())
 
         // Forged newline row (`fake.txt` does not exist on disk) must fail host verification.
         let forged = "- 6 a.txt\n- 0 fake.txt\n"

@@ -8,7 +8,7 @@ fixture_git_env() {
     export XDG_DATA_HOME="$work/xdg_data"
     export XDG_CACHE_HOME="$work/xdg_cache"
     export XDG_STATE_HOME="$work/xdg_state"
-    unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE
+    unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE CLICOLOR_FORCE
     export GIT_CONFIG_NOSYSTEM=1
     export GIT_CONFIG_GLOBAL=/dev/null
     export GIT_CEILING_DIRECTORIES="$work"

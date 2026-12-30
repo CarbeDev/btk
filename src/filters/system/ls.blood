@@ -112,7 +112,8 @@ pub fn ls_flags_supported(args: [str]) -> bool {
 }
 
 priv fn is_human_unit(b: u8) -> bool {
-    b == 'K'
+    b == 'B'
+        || b == 'K'
         || b == 'M'
         || b == 'G'
         || b == 'T'
@@ -703,6 +704,7 @@ priv fn verify_ls_long_entry_on_host(full_path: str, kind: u8, classify: bool) -
     let last = full_path.byte(full_path.len() - 1u64)
     let stripped_ok = (kind == 'd' && last == '/')
         || (kind == '-' && last == '*')
+        || (kind == 'l' && last == '@')
         || (kind == 'p' && last == '|')
         || (kind == 's' && last == '=')
     if !stripped_ok {

@@ -1,8 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export LC_ALL=C
+unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE CLICOLOR_FORCE
 scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
+
+HOST_OS="$(uname -s)"
+IS_GNU_LS=0
+if ls --version >/dev/null 2>&1; then
+    IS_GNU_LS=1
+fi
+IS_GNU_GREP=0
+if grep --version 2>/dev/null | grep -qi GNU; then
+    IS_GNU_GREP=1
+fi
+
+byte_size() {
+    wc -c <"$1" | tr -d '[:space:]'
+}
+
+run_with_mem_limit() {
+    if [[ "$HOST_OS" == "Linux" ]]; then
+        (ulimit -v 262144; "$@")
+    else
+        # macOS dyld shared cache requires >2 GiB virtual address space, so RLIMIT_AS cannot be
+        # capped to 256 MiB there; the identical 60k-line / >9 MiB budget-fallback checks still run.
+        "$@"
+    fi
+}
 
 tmp=$(mktemp -d)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -151,7 +177,11 @@ for tool in grep rg; do
     [[ "$rc" -eq 1 && ! -s "$tmp/out" && ! -s "$tmp/err" ]]
 
     # Explicit stdin / fd aliases must never lose stdin.
-    for alias_path in /dev/stdin /dev/fd/0 /proc/self/fd/0; do
+    alias_paths=(/dev/stdin /dev/fd/0)
+    if [[ "$HOST_OS" == "Linux" ]]; then
+        alias_paths+=(/proc/self/fd/0)
+    fi
+    for alias_path in "${alias_paths[@]}"; do
         raw_rc=0
         printf '%s' "$stdin_payload" | "$tool" -nH match "$alias_path" >"$tmp/raw_alias.out" 2>"$tmp/raw_alias.err" || raw_rc=$?
         btk_rc=0
@@ -164,7 +194,11 @@ done
 # grep -R / --dereference-recursive can follow symlinks to /dev/stdin inside a directory -> passthrough.
 mkdir -p "$tmp/m2_grep_R"
 ln -s /dev/stdin "$tmp/m2_grep_R/in"
-for rflag in -Rn --dereference-recursive; do
+grep_r_flags=(-Rn)
+if [[ "$IS_GNU_GREP" -eq 1 ]]; then
+    grep_r_flags+=(--dereference-recursive)
+fi
+for rflag in "${grep_r_flags[@]}"; do
     raw_rc=0
     if [[ "$rflag" == "-Rn" ]]; then
         printf 'needle\n' | grep -Rn needle "$tmp/m2_grep_R" >"$tmp/raw_gR.out" 2>"$tmp/raw_gR.err" || raw_rc=$?
@@ -179,7 +213,7 @@ for rflag in -Rn --dereference-recursive; do
     cmp -s "$tmp/raw_gR.out" "$tmp/btk_gR.out"
     grep -qF "$tmp/m2_grep_R/in:1:needle" "$tmp/btk_gR.out"
 done
-echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, /dev/stdin, /dev/fd/0, /proc/self/fd/0, grep -R, exit 1)'
+echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, stdin/fd aliases, grep -R, exit 1)'
 
 # 1b. Host env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l conflict.
 printf -- '--vimgrep\n' >"$tmp/rg_vimgrep.conf"
@@ -211,26 +245,34 @@ QUOTING_STYLE=shell-escape ls -l "$tmp/m2/sub" >"$tmp/raw_ls_qs"
 QUOTING_STYLE=shell-escape build/btk ls -l "$tmp/m2/sub" >"$tmp/btk_ls_qs"
 cmp -s "$tmp/raw_ls_qs" "$tmp/btk_ls_qs"
 
+CLICOLOR_FORCE=1 ls -l "$tmp/m2/sub" >"$tmp/raw_ls_cf"
+CLICOLOR_FORCE=1 build/btk ls -l "$tmp/m2/sub" >"$tmp/btk_ls_cf"
+cmp -s "$tmp/raw_ls_cf" "$tmp/btk_ls_cf"
+
 for conflict_flags in -l1 -1l; do
     ls "$conflict_flags" "$tmp/m2/sub" >"$tmp/raw_ls_conf"
     expect_status 0 ls "$conflict_flags" "$tmp/m2/sub"
     cmp -s "$tmp/raw_ls_conf" "$tmp/out"
 done
 
-# Non-default ls sort flags (-S, -t, -lS, -lt, --sort=*) must preserve exact sort order via passthrough.
+# Non-default ls sort flags (-S, -t, -lS, -lt, and GNU --sort=*) must preserve exact sort order via passthrough.
 mkdir -p "$tmp/m2_sort/dir_alpha" "$tmp/m2_sort/dir_beta"
 printf 'small\n' >"$tmp/m2_sort/dir_alpha/small.txt"
 printf '012345678901234567890123456789\n' >"$tmp/m2_sort/dir_alpha/big.txt"
 printf '0123456789012345\n' >"$tmp/m2_sort/dir_beta/medium.txt"
-touch -d '2026-01-01 00:00:00' "$tmp/m2_sort/dir_alpha/small.txt"
-touch -d '2026-01-02 00:00:00' "$tmp/m2_sort/dir_beta/medium.txt"
-touch -d '2026-01-03 00:00:00' "$tmp/m2_sort/dir_alpha/big.txt"
-for sort_flag in -S -t -lS -lt --sort=size --sort=time; do
+touch -t 202601010000 "$tmp/m2_sort/dir_alpha/small.txt"
+touch -t 202601020000 "$tmp/m2_sort/dir_beta/medium.txt"
+touch -t 202601030000 "$tmp/m2_sort/dir_alpha/big.txt"
+sort_flags=(-S -t -lS -lt)
+if [[ "$IS_GNU_LS" -eq 1 ]]; then
+    sort_flags+=(--sort=size --sort=time)
+fi
+for sort_flag in "${sort_flags[@]}"; do
     ls "$sort_flag" "$tmp/m2_sort/dir_alpha/small.txt" "$tmp/m2_sort/dir_alpha/big.txt" "$tmp/m2_sort/dir_beta/medium.txt" >"$tmp/raw_ls_sort"
     expect_status 0 ls "$sort_flag" "$tmp/m2_sort/dir_alpha/small.txt" "$tmp/m2_sort/dir_alpha/big.txt" "$tmp/m2_sort/dir_beta/medium.txt"
     cmp -s "$tmp/raw_ls_sort" "$tmp/out"
 done
-echo 'PASS M2 env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE), ls -l1/-1l, and ls -S/-t passthrough'
+echo 'PASS M2 env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE, CLICOLOR_FORCE), ls -l1/-1l, and ls -S/-t passthrough'
 
 # 1c. Colon-containing paths (e.g. 7:1/read_ahead_kb, single-match c:1:d.txt) and single-file / fd content preservation.
 mkdir -p "$tmp/m2_colon/7:1" "$tmp/m2_colon/7:2" "$tmp/m2_single"
@@ -300,7 +342,7 @@ if [[ -d /nix/store ]]; then
     [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]]
     grep -qF "$(basename "$nix_p1")" "$tmp/btk_nix_find"
     grep -qF "$(basename "$nix_p2")" "$tmp/btk_nix_find"
-    [[ "$(wc -c <"$tmp/btk_nix_find")" -lt "$(wc -c <"$tmp/raw_nix_find")" ]]
+    [[ "$(byte_size "$tmp/btk_nix_find")" -lt "$(byte_size "$tmp/raw_nix_find")" ]]
 fi
 
 mkdir -p "$tmp/m2_forged_ls"
@@ -328,25 +370,29 @@ build/btk rg -n hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/btk_fd3_rgn"
 cmp -s "$tmp/raw_fd3_rgn" "$tmp/btk_fd3_rgn"
 echo 'PASS M2 colon-containing paths, single-file content, and /dev/fd/3 preservation'
 
-# 1d. Memory-budget regression under tight virtual memory (`ulimit -v 262144`, >50k lines & >8 MiB).
+# 1d. Memory-budget regression (>50k lines & >8 MiB; enforced under `ulimit -v 262144` on Linux).
 mkdir -p "$tmp/m2_mem"
 awk 'BEGIN { for (i = 1; i <= 60000; i++) printf "needle line %d\n", i }' >"$tmp/m2_mem/many.txt"
 grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/raw_mem_grep"
-(ulimit -v 262144; build/btk grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_grep" 2>"$tmp/btk_mem_grep.err")
+run_with_mem_limit build/btk grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_grep" 2>"$tmp/btk_mem_grep.err"
 [[ ! -s "$tmp/btk_mem_grep.err" ]]
 cmp -s "$tmp/raw_mem_grep" "$tmp/btk_mem_grep"
 
 rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/raw_mem_rg"
-(ulimit -v 262144; build/btk rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_rg" 2>"$tmp/btk_mem_rg.err")
+run_with_mem_limit build/btk rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_rg" 2>"$tmp/btk_mem_rg.err"
 [[ ! -s "$tmp/btk_mem_rg.err" ]]
 cmp -s "$tmp/raw_mem_rg" "$tmp/btk_mem_rg"
 
 awk 'BEGIN { pad = sprintf("%0950d", 0); for (i = 1; i <= 9500; i++) printf "needle %d %s\n", i, pad }' >"$tmp/m2_mem/wide.txt"
 rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/raw_mem_wide"
-(ulimit -v 262144; build/btk rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/btk_mem_wide" 2>"$tmp/btk_mem_wide.err")
+run_with_mem_limit build/btk rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/btk_mem_wide" 2>"$tmp/btk_mem_wide.err"
 [[ ! -s "$tmp/btk_mem_wide.err" ]]
 cmp -s "$tmp/raw_mem_wide" "$tmp/btk_mem_wide"
-echo 'PASS M2 memory budget fallback under ulimit -v 262144 (60,000 lines & >9 MiB, exit 0, exact bytes)'
+if [[ "$HOST_OS" == "Linux" ]]; then
+    echo 'PASS M2 memory budget fallback under ulimit -v 262144 (60,000 lines & >9 MiB, exit 0, exact bytes)'
+else
+    echo 'PASS M2 memory budget fallback (60,000 lines & >9 MiB, exit 0, exact bytes; ulimit -v skipped on non-Linux)'
+fi
 
 # 2. find side-effect actions (-exec, -delete) and binary -print0 pass through safely.
 : >"$tmp/m2_find/killme.txt"
@@ -399,25 +445,25 @@ for i in $(seq 1 150); do
 done
 ls -l "$tmp/m2_large/pkg" >"$tmp/raw_l_ls"
 expect_status 0 ls -l "$tmp/m2_large/pkg"
-[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_ls")" ]]
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_l_ls")" ]]
 grep -qF 'item_1.txt' "$tmp/out"
 grep -qF 'item_150.txt' "$tmp/out"
 
 find "$tmp/m2_large" -type f >"$tmp/raw_l_find"
 expect_status 0 find "$tmp/m2_large" -type f
-[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_find")" ]]
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_l_find")" ]]
 grep -qF 'item_1.txt' "$tmp/out"
 grep -qF 'item_150.txt' "$tmp/out"
 
 grep -rn needle "$tmp/m2_large" >"$tmp/raw_l_grep"
 expect_status 0 grep -rn needle "$tmp/m2_large"
-[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_grep")" ]]
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_l_grep")" ]]
 grep -qF 'needle row 1 a' "$tmp/out"
 grep -qF 'needle row 150 b' "$tmp/out"
 
 rg -n needle "$tmp/m2_large" >"$tmp/raw_l_rg"
 expect_status 0 rg -n needle "$tmp/m2_large"
-[[ "$(wc -c <"$tmp/out")" -lt "$(wc -c <"$tmp/raw_l_rg")" ]]
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_l_rg")" ]]
 grep -qF 'needle row 1 a' "$tmp/out"
 grep -qF 'needle row 150 b' "$tmp/out"
 echo 'PASS M2 unusual filenames, embedded-newline fail-closed, and large-output compression'

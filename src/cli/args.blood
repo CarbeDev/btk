@@ -216,7 +216,7 @@ priv fn search_paths_safe_on_host(paths: [str]) -> bool needs { std.sys.Fs } {
 /// Applies host-environment and filesystem pre-capture safety guards to a parsed dispatch:
 /// - Routes `rg` to passthrough when `RIPGREP_CONFIG_PATH` is set and non-empty.
 /// - Routes `grep` to passthrough when `GREP_OPTIONS` is set and non-empty.
-/// - Routes `ls` to passthrough when `TIME_STYLE` or `QUOTING_STYLE` is set and non-empty.
+/// - Routes `ls` to passthrough when `TIME_STYLE`, `QUOTING_STYLE`, or `CLICOLOR_FORCE` is set and non-empty.
 /// - Routes single-path `grep`/`rg` without `-H` to passthrough unless `lstat(path)` confirms
 ///   a real directory, and rejects FIFOs/devices or symlinks pointing to stdin/fd paths.
 pub fn apply_host_guards(move dispatch: Dispatch) -> Dispatch needs { std.sys.Env, std.sys.Fs } {
@@ -224,7 +224,10 @@ pub fn apply_host_guards(move dispatch: Dispatch) -> Dispatch needs { std.sys.En
         .Filtered { filter, subcommand, subcommand_args, argv } => {
             match filter {
                 .SystemLs => {
-                    if env_is_non_empty("TIME_STYLE") || env_is_non_empty("QUOTING_STYLE") {
+                    if env_is_non_empty("TIME_STYLE")
+                        || env_is_non_empty("QUOTING_STYLE")
+                        || env_is_non_empty("CLICOLOR_FORCE")
+                    {
                         return .Passthrough { argv }
                     }
                 },

@@ -31,26 +31,47 @@ RAW_PASS=0 RAW_FAIL=0
 RTK_PASS=0 RTK_FAIL=0 RTK_UNSUP=0 RTK_BLOCKED=0
 BTK_PASS=0 BTK_FAIL=0
 
-# Per-command summary buckets (associative arrays in Bash 4+/5+).
+# Per-command summary buckets (indexed arrays for Bash 3.2 compatibility on macOS).
 CMD_GROUPS=("git-status" "git-diff" "git-log" "ls" "find" "grep" "rg" "meta")
-declare -A GRP_RAW_PASS GRP_RAW_FAIL GRP_RTK_PASS GRP_RTK_FAIL GRP_RTK_UNSUP GRP_RTK_BLOCKED GRP_BTK_PASS GRP_BTK_FAIL
-for g in "${CMD_GROUPS[@]}"; do
-    GRP_RAW_PASS[$g]=0; GRP_RAW_FAIL[$g]=0
-    GRP_RTK_PASS[$g]=0; GRP_RTK_FAIL[$g]=0; GRP_RTK_UNSUP[$g]=0; GRP_RTK_BLOCKED[$g]=0
-    GRP_BTK_PASS[$g]=0; GRP_BTK_FAIL[$g]=0
-done
+GRP_RAW_PASS=(0 0 0 0 0 0 0 0)
+GRP_RAW_FAIL=(0 0 0 0 0 0 0 0)
+GRP_RTK_PASS=(0 0 0 0 0 0 0 0)
+GRP_RTK_FAIL=(0 0 0 0 0 0 0 0)
+GRP_RTK_UNSUP=(0 0 0 0 0 0 0 0)
+GRP_RTK_BLOCKED=(0 0 0 0 0 0 0 0)
+GRP_BTK_PASS=(0 0 0 0 0 0 0 0)
+GRP_BTK_FAIL=(0 0 0 0 0 0 0 0)
+
+group_index() {
+    case "$1" in
+        git-status) echo 0 ;;
+        git-diff)   echo 1 ;;
+        git-log)    echo 2 ;;
+        ls)         echo 3 ;;
+        find)       echo 4 ;;
+        grep)       echo 5 ;;
+        rg)         echo 6 ;;
+        meta)       echo 7 ;;
+        *)
+            echo "Unknown command group: $1" >&2
+            exit 1
+            ;;
+    esac
+}
 
 record_status() {
     local grp="$1" impl="$2" st="$3"
+    local idx
+    idx="$(group_index "$grp")"
     case "$impl:$st" in
-        raw:PASS)        RAW_PASS=$((RAW_PASS + 1));       GRP_RAW_PASS[$grp]=$((GRP_RAW_PASS[$grp] + 1)) ;;
-        raw:FAIL)        RAW_FAIL=$((RAW_FAIL + 1));       GRP_RAW_FAIL[$grp]=$((GRP_RAW_FAIL[$grp] + 1)) ;;
-        rtk:PASS)        RTK_PASS=$((RTK_PASS + 1));       GRP_RTK_PASS[$grp]=$((GRP_RTK_PASS[$grp] + 1)) ;;
-        rtk:FAIL)        RTK_FAIL=$((RTK_FAIL + 1));       GRP_RTK_FAIL[$grp]=$((GRP_RTK_FAIL[$grp] + 1)) ;;
-        rtk:UNSUPPORTED) RTK_UNSUP=$((RTK_UNSUP + 1));     GRP_RTK_UNSUP[$grp]=$((GRP_RTK_UNSUP[$grp] + 1)) ;;
-        rtk:BLOCKED)     RTK_BLOCKED=$((RTK_BLOCKED + 1)); GRP_RTK_BLOCKED[$grp]=$((GRP_RTK_BLOCKED[$grp] + 1)) ;;
-        btk:PASS)        BTK_PASS=$((BTK_PASS + 1));       GRP_BTK_PASS[$grp]=$((GRP_BTK_PASS[$grp] + 1)) ;;
-        btk:FAIL)        BTK_FAIL=$((BTK_FAIL + 1));       GRP_BTK_FAIL[$grp]=$((GRP_BTK_FAIL[$grp] + 1)) ;;
+        raw:PASS)        RAW_PASS=$((RAW_PASS + 1));       GRP_RAW_PASS[$idx]=$((GRP_RAW_PASS[$idx] + 1)) ;;
+        raw:FAIL)        RAW_FAIL=$((RAW_FAIL + 1));       GRP_RAW_FAIL[$idx]=$((GRP_RAW_FAIL[$idx] + 1)) ;;
+        rtk:PASS)        RTK_PASS=$((RTK_PASS + 1));       GRP_RTK_PASS[$idx]=$((GRP_RTK_PASS[$idx] + 1)) ;;
+        rtk:FAIL)        RTK_FAIL=$((RTK_FAIL + 1));       GRP_RTK_FAIL[$idx]=$((GRP_RTK_FAIL[$idx] + 1)) ;;
+        rtk:UNSUPPORTED) RTK_UNSUP=$((RTK_UNSUP + 1));     GRP_RTK_UNSUP[$idx]=$((GRP_RTK_UNSUP[$idx] + 1)) ;;
+        rtk:BLOCKED)     RTK_BLOCKED=$((RTK_BLOCKED + 1)); GRP_RTK_BLOCKED[$idx]=$((GRP_RTK_BLOCKED[$idx] + 1)) ;;
+        btk:PASS)        BTK_PASS=$((BTK_PASS + 1));       GRP_BTK_PASS[$idx]=$((GRP_BTK_PASS[$idx] + 1)) ;;
+        btk:FAIL)        BTK_FAIL=$((BTK_FAIL + 1));       GRP_BTK_FAIL[$idx]=$((GRP_BTK_FAIL[$idx] + 1)) ;;
     esac
 }
 
@@ -1038,12 +1059,15 @@ run_exactly_once_m2_case
 echo ""
 echo "PER-COMMAND SUMMARY:"
 printf "%-12s %-18s %-38s %-18s\n" "COMMAND" "RAW(P/F)" "RTK-OSS(P/F/U/B)" "BTK(P/F)"
-for g in "${CMD_GROUPS[@]}"; do
+idx=0
+while [[ "$idx" -lt "${#CMD_GROUPS[@]}" ]]; do
+    g="${CMD_GROUPS[$idx]}"
     printf "%-12s PASS=%-2s FAIL=%-2s    PASS=%-2s FAIL=%-2s UNSUP=%-2s BLOCKED=%-2s   PASS=%-2s FAIL=%-2s\n" \
         "$g" \
-        "${GRP_RAW_PASS[$g]}" "${GRP_RAW_FAIL[$g]}" \
-        "${GRP_RTK_PASS[$g]}" "${GRP_RTK_FAIL[$g]}" "${GRP_RTK_UNSUP[$g]}" "${GRP_RTK_BLOCKED[$g]}" \
-        "${GRP_BTK_PASS[$g]}" "${GRP_BTK_FAIL[$g]}"
+        "${GRP_RAW_PASS[$idx]}" "${GRP_RAW_FAIL[$idx]}" \
+        "${GRP_RTK_PASS[$idx]}" "${GRP_RTK_FAIL[$idx]}" "${GRP_RTK_UNSUP[$idx]}" "${GRP_RTK_BLOCKED[$idx]}" \
+        "${GRP_BTK_PASS[$idx]}" "${GRP_BTK_FAIL[$idx]}"
+    idx=$((idx + 1))
 done
 
 echo ""
