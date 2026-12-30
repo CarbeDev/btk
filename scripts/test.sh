@@ -85,4 +85,22 @@ expect_status 0 ls "$tmp/repo"
 cmp -s "$tmp/raw_ls" "$tmp/out"
 echo 'PASS git -C filtering, -c color passthrough, non-UTF-8 diff fallback, and non-M1 passthrough'
 
+# Regression: stdin-consuming `git diff -- - <file>` must preserve stdin, stdout, stderr, and exit status.
+raw_rc=0
+git -C / diff -- - "$PWD/README.md" <"$PWD/README.md" >"$tmp/raw_stdin_eq.out" 2>"$tmp/raw_stdin_eq.err" || raw_rc=$?
+btk_rc=0
+build/btk git -C / diff -- - "$PWD/README.md" <"$PWD/README.md" >"$tmp/btk_stdin_eq.out" 2>"$tmp/btk_stdin_eq.err" || btk_rc=$?
+[[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" ]]
+cmp -s "$tmp/raw_stdin_eq.out" "$tmp/btk_stdin_eq.out"
+cmp -s "$tmp/raw_stdin_eq.err" "$tmp/btk_stdin_eq.err"
+
+raw_rc=0
+git -C / diff -- - "$PWD/README.md" </dev/null >"$tmp/raw_stdin_diff.out" 2>"$tmp/raw_stdin_diff.err" || raw_rc=$?
+btk_rc=0
+build/btk git -C / diff -- - "$PWD/README.md" </dev/null >"$tmp/btk_stdin_diff.out" 2>"$tmp/btk_stdin_diff.err" || btk_rc=$?
+[[ "$raw_rc" -eq 1 && "$btk_rc" -eq "$raw_rc" ]]
+cmp -s "$tmp/raw_stdin_diff.out" "$tmp/btk_stdin_diff.out"
+cmp -s "$tmp/raw_stdin_diff.err" "$tmp/btk_stdin_diff.err"
+echo 'PASS stdin-consuming git diff -- - preserves stdin, streams, and exit code'
+
 tests/differential/run_conformance.sh

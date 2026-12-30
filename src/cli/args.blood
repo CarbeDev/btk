@@ -49,8 +49,8 @@ priv fn slice_tail(argv: [std.bytes.Bytes], from: u64) -> Vec<std.bytes.Bytes> {
     out
 }
 
-/// Scans safe Git global flags (`-C <dir>`, `-C<dir>`, `--no-pager`) before the subcommand.
-/// Any unrecognized global flag (e.g. `-c`, `-p`, `--paginate`, `--git-dir`) falls back safely.
+/// Scans safe Git global flags (`-C <dir>`, `--no-pager`) before the subcommand.
+/// Any unrecognized global flag (e.g. `-c`, `-p`, `--paginate`, `--git-dir`, `-C<dir>`) falls back safely.
 priv fn classify_git(argv: [std.bytes.Bytes]) -> Option<GitMatch> {
     let i: u64 = 1u64
     while i < argv.len {
@@ -63,10 +63,6 @@ priv fn classify_git(argv: [std.bytes.Bytes]) -> Option<GitMatch> {
                 return .None
             }
             i += 2u64
-            continue
-        }
-        if tok.starts_with("-C") && tok.len() > 2u64 {
-            i += 1u64
             continue
         }
         if tok == "--no-pager" {

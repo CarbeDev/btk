@@ -35,6 +35,25 @@ test "git status filters clean repository with and without upstream" {
     }
 }
 
+test "git status preserves exact leading whitespace in filenames and rename destinations" {
+    let spaced = "On branch main\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n\trenamed:      two.txt ->   dest.txt\n\tnew file:    new.txt\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n\tmodified:    lead.txt\n\tdeleted:    del.txt\n\nUnmerged paths:\n  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n\tboth modified:    lead_c.txt\n\tboth added:       add_t.txt\n\tdeleted by them:  gone.txt\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\t untracked_lead.txt\n\n"
+    match btk.filters.git.filter_status(status_input(spaced, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < spaced.len()
+            assert s.contains("  R   two.txt ->   dest.txt\n")
+            assert s.contains("  A  new.txt\n")
+            assert s.contains("  M  lead.txt\n")
+            assert s.contains("  D del.txt\n")
+            assert s.contains("  UU  lead_c.txt\n")
+            assert s.contains("  AA  add_t.txt\n")
+            assert s.contains("  UD  gone.txt\n")
+            assert s.contains("   untracked_lead.txt\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
 test "git status preserves staged, unstaged, renamed, deleted, and untracked paths while stripping hints" {
     let dirty = "On branch main\nYour branch is ahead of 'origin/main' by 2 commits.\n  (use \"git push\" to publish your local commits)\n\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n\tnew file:   src/new.blood\n\trenamed:    old name.txt -> new name.txt\n\tdeleted:    obsolete.txt\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n\tmodified:   src/main.blood\n\tdeleted:    removed.txt\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\tnotes.md\n\n"
     match btk.filters.git.filter_status(status_input(dirty, [], .Code { code: 0u8 })) {
@@ -59,14 +78,14 @@ test "git status preserves staged, unstaged, renamed, deleted, and untracked pat
 }
 
 test "git status preserves merge conflicts, detached HEAD, and diverged branch state" {
-    let conflict = "On branch main\nYou have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\nUnmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n\tboth modified:   conflict.txt\n\tdeleted by them: gone.txt\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n"
+    let conflict = "On branch main\nYou have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\nUnmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n\tboth modified:   shared.txt\n\tdeleted by them: gone.txt\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n"
     match btk.filters.git.filter_status(status_input(conflict, [], .Code { code: 0u8 })) {
         .Filtered { stdout, .. } => {
             let s = std.text.from_utf8_slice(stdout.view_of())?
             assert s.contains("branch: main\n")
             assert s.contains("You have unmerged paths.\n")
             assert s.contains("unmerged:\n")
-            assert s.contains("  UU conflict.txt\n")
+            assert s.contains("  UU shared.txt\n")
             assert s.contains("  UD gone.txt\n")
             assert !s.contains("git merge --abort")
         },
@@ -95,7 +114,7 @@ test "git status preserves merge conflicts, detached HEAD, and diverged branch s
     }
 }
 
-test "git status falls back safely on porcelain format, unsupported flags, and unrecognized text" {
+test "git status fails closed on partial, unrecognized, porcelain, or CRLF layouts" {
     let porcelain = " M alpha.txt\n?? untracked.txt\n"
     assert btk.filters.git.filter_status(status_input(porcelain, ["--porcelain"], .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFlags }
@@ -105,6 +124,19 @@ test "git status falls back safely on porcelain format, unsupported flags, and u
         == .Passthrough { reason: .UnsupportedFormat }
     assert btk.filters.git.filter_status(status_input("", [], .Code { code: 0u8 }))
         == .Passthrough { reason: .EmptyOutput }
+
+    // Partially recognized status followed by unsupported structure (e.g. embedded verbose diff or unknown text).
+    let partial_header = "On branch main\nUnexpected custom status block\n"
+    assert btk.filters.git.filter_status(status_input(partial_header, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let partial_verbose = "On branch main\nChanges to be committed:\n\tnew file:   a.txt\n\ndiff --git a/a.txt b/a.txt\n+hi\n"
+    assert btk.filters.git.filter_status(status_input(partial_verbose, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let bad_entry = "On branch main\nChanges not staged for commit:\n\tunknown label: a.txt\n"
+    assert btk.filters.git.filter_status(status_input(bad_entry, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
 
     // Unborn repository with no commits yet.
     let unborn = "On branch main\n\nNo commits yet\n\nnothing to commit (create/copy files and use \"git add\" to track)\n"

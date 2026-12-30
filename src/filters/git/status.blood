@@ -21,32 +21,48 @@ priv fn is_status_hint(line: str) -> bool {
         || line.starts_with("  (include what will be committed)")
 }
 
-priv fn format_change_entry(body: str) -> str {
-    let pairs: [(str, str); 13] = [
-        ("modified:", "M"),
-        ("new file:", "A"),
-        ("deleted:", "D"),
-        ("renamed:", "R"),
-        ("copied:", "C"),
-        ("typechange:", "T"),
-        ("both modified:", "UU"),
-        ("both added:", "AA"),
-        ("both deleted:", "DD"),
-        ("added by us:", "AU"),
-        ("added by them:", "UA"),
-        ("deleted by us:", "DU"),
-        ("deleted by them:", "UD"),
+/// Consumes only Git's exact 12-column fixed prefix for staged/unstaged entries, preserving all
+/// filename whitespace (including leading spaces in paths and rename destinations) verbatim.
+priv fn format_staged_or_unstaged_entry(body: str) -> Option<str> {
+    let pairs: [(str, str); 6] = [
+        ("modified:   ", "M"),
+        ("new file:   ", "A"),
+        ("deleted:    ", "D"),
+        ("renamed:    ", "R"),
+        ("copied:     ", "C"),
+        ("typechange: ", "T"),
     ]
     for p in pairs {
-        if body.starts_with(p.0) {
-            let rest = body[p.0.len()..body.len()].trim_start()
-            return "  ${p.1} $rest"
+        if body.starts_with(p.0) && body.len() > p.0.len() {
+            let path = body[p.0.len()..body.len()].clone()
+            return .Some("  ${p.1} $path")
         }
     }
-    "  $body"
+    .None
 }
 
-priv fn format_header_tracking(line: str) -> Option<str> {
+/// Consumes only Git's exact 17-column fixed prefix for unmerged entries, preserving all
+/// filename whitespace verbatim.
+priv fn format_unmerged_entry(body: str) -> Option<str> {
+    let pairs: [(str, str); 7] = [
+        ("both modified:   ", "UU"),
+        ("both added:      ", "AA"),
+        ("both deleted:    ", "DD"),
+        ("added by us:     ", "AU"),
+        ("added by them:   ", "UA"),
+        ("deleted by us:   ", "DU"),
+        ("deleted by them: ", "UD"),
+    ]
+    for p in pairs {
+        if body.starts_with(p.0) && body.len() > p.0.len() {
+            let path = body[p.0.len()..body.len()].clone()
+            return .Some("  ${p.1} $path")
+        }
+    }
+    .None
+}
+
+priv fn format_header_tracking(line: str, mut expect_diverged_counts: bool) -> Option<str> {
     if line.starts_with("Your branch is up to date with ") {
         let rest = line[31u64..line.len()].clone()
         return .Some("up to date with $rest")
@@ -62,11 +78,15 @@ priv fn format_header_tracking(line: str) -> Option<str> {
         }
         return .Some("behind $cleaned")
     }
+    if line.starts_with("Your branch is based on ") {
+        return .Some(line.clone())
+    }
     if line.starts_with("Your branch and ") {
         let rest = line[16u64..line.len()].clone()
         let upstream = rest.strip_suffix(" have diverged,") catch {
-            std.NotFound {} => return .Some(line.clone()),
+            std.NotFound {} => return .None,
         }
+        expect_diverged_counts = true
         return .Some("diverged from $upstream")
     }
     .None
@@ -91,14 +111,44 @@ priv fn match_section_header(line: str) -> Option<(StatusSection, str)> {
     .None
 }
 
+priv fn is_known_state_line(line: str) -> bool {
+    line == "You have unmerged paths."
+        || line.starts_with("All conflicts fixed ")
+        || line.starts_with("You are currently ")
+        || line.starts_with("interactive rebase ")
+        || line.starts_with("rebase in progress;")
+        || line.starts_with("Last command done ")
+        || line.starts_with("Last commands done ")
+        || line.starts_with("Next command to do ")
+        || line.starts_with("Next commands to do ")
+        || line == "No commands remaining."
+        || line == "No commands done."
+        || line.starts_with("Your stash currently has ")
+}
+
+priv fn is_rebase_state_line(line: str) -> bool {
+    line.starts_with("interactive rebase ")
+        || line.starts_with("rebase in progress;")
+        || line.starts_with("Last command done ")
+        || line.starts_with("Last commands done ")
+        || line.starts_with("Next command to do ")
+        || line.starts_with("Next commands to do ")
+        || line.starts_with("You are currently rebasing ")
+        || line.starts_with("You are currently editing ")
+}
+
 /// Compresses standard long-format `git status` output while preserving branch/upstream state,
-/// conflict/merge/rebase state, all file paths and change statuses, and actionable warnings.
+/// conflict/merge/rebase state, and exact file paths/statuses. Fails closed on CRLF, partial,
+/// localized, or unrecognized status layouts.
 pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     if !btk.filters.is_zero_exit(input.exit) {
         return .Passthrough { reason: .NonZeroExit }
     }
     if !flags_supported(.Status, input.args.view_of()) {
         return .Passthrough { reason: .UnsupportedFlags }
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
     }
     let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
         .Ok(s) => s,
@@ -109,38 +159,26 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
     let section: StatusSection = .Header
     let recognized = false
     let has_entries = false
+    let in_rebase = false
+    let expect_diverged_counts = false
 
     for line in lines {
         if line.len() == 0u64 {
             continue
         }
-        if is_status_hint(line) {
-            continue
-        }
-        if line.starts_with("On branch ") {
-            recognized = true
-            section = .Header
-            out.push_str("branch: ")
-            out.push_line(line[10u64..line.len()].clone())
-            continue
-        }
-        if line.starts_with("HEAD detached ") || line == "Not currently on any branch." {
-            recognized = true
-            section = .Header
-            out.push_line(line)
-            continue
-        }
-        if line == "No commits yet" || line == "Initial commit" {
-            recognized = true
-            out.push_line(line)
-            continue
-        }
-        if section is .Header {
-            if format_header_tracking(line) is .Some(compact) {
-                recognized = true
-                out.push_line(compact)
+        if expect_diverged_counts {
+            expect_diverged_counts = false
+            if line.starts_with("and have ") {
+                out.push_line(line)
                 continue
             }
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        if is_status_hint(line) {
+            if !recognized {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
+            continue
         }
         if match_section_header(line) is .Some(sec) {
             recognized = true
@@ -177,29 +215,86 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
             }
             continue
         }
+        if line.starts_with("Your stash currently has ") {
+            if !recognized {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
+            out.push_line(line)
+            continue
+        }
         if line.starts_with("\t") {
-            has_entries = true
             let body = line[1u64..line.len()].clone()
+            if body.len() == 0u64 {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
             match section {
-                .Staged | .Unstaged | .Unmerged => out.push_line(format_change_entry(body)),
-                .Untracked | .Ignored | .Header => {
+                .Staged | .Unstaged => {
+                    match format_staged_or_unstaged_entry(body) {
+                        .Some(formatted) => {
+                            has_entries = true
+                            out.push_line(formatted)
+                        },
+                        .None => return .Passthrough { reason: .UnsupportedFormat },
+                    }
+                },
+                .Unmerged => {
+                    match format_unmerged_entry(body) {
+                        .Some(formatted) => {
+                            has_entries = true
+                            out.push_line(formatted)
+                        },
+                        .None => return .Passthrough { reason: .UnsupportedFormat },
+                    }
+                },
+                .Untracked | .Ignored => {
+                    has_entries = true
                     out.push_str("  ")
                     out.push_line(body)
                 },
+                .Header => return .Passthrough { reason: .UnsupportedFormat },
             }
             continue
         }
-        if line.starts_with("You have unmerged paths.")
-            || line.starts_with("All conflicts fixed ")
-            || line.starts_with("You are currently ")
-            || line.starts_with("interactive rebase ")
-        {
-            recognized = true
+        if !(section is .Header) {
+            return .Passthrough { reason: .UnsupportedFormat }
         }
-        out.push_line(line)
+        if line.starts_with("On branch ") && line.len() > 10u64 {
+            recognized = true
+            out.push_str("branch: ")
+            out.push_line(line[10u64..line.len()].clone())
+            continue
+        }
+        if line.starts_with("HEAD detached ") || line == "Not currently on any branch." {
+            recognized = true
+            out.push_line(line)
+            continue
+        }
+        if line == "No commits yet" || line == "Initial commit" {
+            recognized = true
+            out.push_line(line)
+            continue
+        }
+        if format_header_tracking(line, mut expect_diverged_counts) is .Some(compact) {
+            recognized = true
+            out.push_line(compact)
+            continue
+        }
+        if is_known_state_line(line) {
+            recognized = true
+            if is_rebase_state_line(line) {
+                in_rebase = true
+            }
+            out.push_line(line)
+            continue
+        }
+        if in_rebase && line.starts_with("   ") {
+            out.push_line(line)
+            continue
+        }
+        return .Passthrough { reason: .UnsupportedFormat }
     }
 
-    if !recognized {
+    if !recognized || expect_diverged_counts {
         return .Passthrough { reason: .UnsupportedFormat }
     }
     btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())

@@ -56,16 +56,20 @@ fixture_detached_repo() {
 fixture_conflict_repo() {
     local dir="$1"
     fixture_init_repo "$dir"
-    printf 'base line\n' >"$dir/conflict.txt"
-    git -C "$dir" add conflict.txt
+    printf 'base line\n' >"$dir/shared.txt"
+    git -C "$dir" add shared.txt
     git -C "$dir" commit -q -m "Base commit"
     git -C "$dir" checkout -q -b side
-    printf 'side branch change\n' >"$dir/conflict.txt"
+    printf 'side branch change\n' >"$dir/shared.txt"
     git -C "$dir" commit -q -am "Side branch edit"
     git -C "$dir" checkout -q main
-    printf 'main branch change\n' >"$dir/conflict.txt"
+    printf 'main branch change\n' >"$dir/shared.txt"
     git -C "$dir" commit -q -am "Main branch edit"
     git -C "$dir" merge side >/dev/null 2>&1 || true
+    if [[ -z "$(git -C "$dir" ls-files -u)" ]]; then
+        echo "FIXTURE ERROR: expected unmerged index entries in $dir" >&2
+        return 1
+    fi
 }
 
 fixture_diff_modified_repo() {

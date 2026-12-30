@@ -10,7 +10,7 @@ explicit visibility and small pure functions:
   wiring CLI dispatch, execution, and registry filtering.
 - `src/cli/args.blood` (`namespace btk.cli`): raw POSIX `argv` parsing
   (`--help`/`-h`, `--version`/`-V`, `bypass`, safe Git global flag scanning for
-  `-C <dir>` / `-C<dir>` / `--no-pager`, and fallback passthrough).
+  `-C <dir>` and `--no-pager`, and fallback passthrough).
 - `src/execution/runner.blood` (`namespace btk.execution`): direct passthrough
   (`run_passthrough`) and single-spawn separate-stream raw capture
   (`run_captured`), plus exit status and spawn error mapping.
@@ -54,10 +54,15 @@ invokes at most one OS process:
    `stdin` attached to `/dev/null`) with separate `stdout` and `stderr` pipes
    monitored by a single `std.sys.Poll` queue (`epoll` on Linux, `kqueue` on
    macOS). Both pipes are drained concurrently into raw `Vec<u8>` buffers
-   (up to Blood's `MAX_CAPTURE_BYTES` = 128 MiB per stream), preventing pipe
-   deadlocks on large interleaved outputs. Verified by unit tests with 256 KiB
-   interleaved `stdout` + 256 KiB interleaved `stderr`, binary NUL/0xFF bytes,
-   and exact-once invocation markers.
+   (up to Blood's `std.sys.MAX_CAPTURE_BYTES` = 128 MiB per stream), preventing
+   pipe deadlocks on large interleaved outputs. If a captured stream exceeds
+   128 MiB, Blood's `run_bytes_batch` stops draining, terminates and reaps the
+   child, and fails with an `IoError` (`EFBIG`); BTK writes the diagnostic to
+   `stderr` and exits `125` without re-executing the command or recovering the
+   partial output (use `btk bypass` for commands expected to exceed 128 MiB on
+   a single stream). Verified by unit tests with 256 KiB interleaved `stdout` +
+   256 KiB interleaved `stderr`, binary NUL/0xFF bytes, and exact-once
+   invocation markers.
 
 ### Exit codes and signal handling
 
@@ -92,15 +97,25 @@ re-executing the child.
   streams verbatim.
 - **Stream separation**: `stderr` is never merged into `stdout`; even when
   `stdout` is filtered, any `stderr` bytes are forwarded unchanged on `stderr`.
-- **Fail-closed decoding**: empty `stdout` returns `.EmptyOutput`; NUL (`0x00`)
-  or ESC (`0x1b`, e.g. forced ANSI color) returns `.BinaryOrControl`; invalid
-  UTF-8 returns `.InvalidUtf8`; unrecognized output formats (e.g. localized
-  `git status`, `--stat` diff, `--oneline` log, `GIT binary patch`, or custom
-  `.gitconfig` formats) return `.UnsupportedFormat` or `.BinaryOrControl`.
+- **Fail-closed decoding and strict grammar validation**: empty `stdout`
+  returns `.EmptyOutput`; NUL (`0x00`) or ESC (`0x1b`, e.g. forced ANSI color)
+  returns `.BinaryOrControl`; invalid UTF-8 returns `.InvalidUtf8`; CR (`\r`)
+  returns `.UnsupportedFormat` so CRLF changes are never lost. Each filter
+  validates the entire output strictly: `git status` consumes only Git's exact
+  fixed padding (12 columns for staged/unstaged, 17 columns for unmerged) to
+  preserve leading filename whitespace and rejects partial/unrecognized
+  layouts; `git diff` validates file headers and unified hunk line counts and
+  prefixes (` `, `+`, `-`, `\ No newline at end of file`), preserves both
+  distinct non-null paths on two-blob diffs, and rejects combined conflict
+  diffs (`diff --cc` / `@@@`), malformed/empty hunks, and `GIT binary patch`;
+  `git log` requires standard medium-format `commit <40|64-hex>`, ordered
+  optional `Merge: `, required `Author: `, required `Date:   `, and a blank
+  header/message separator, rejecting `short` or custom configured formats.
 - **No silent truncation**: all files in `git status`, all files/hunks/changed
-  lines in `git diff`, and all commits in `git log` are preserved. Inner
-  unchanged diff context runs of 4+ lines emit an explicit
-  `... (N unchanged)` marker, and multi-line commit bodies emit an explicit
+  lines in `git diff`, and all commits in `git log` are preserved. Any omitted
+  leading, inner, or trailing diff context lines emit an explicit
+  `... (N unchanged)` marker (and are omitted only when the marker strictly
+  saves bytes), and multi-line commit bodies emit an explicit
   `(+N body line(s))` marker.
 - **Non-expansion guard (Invariant 12)**: `btk.filters.finalize_filtered`
   checks `filtered_bytes.len() < orig_stdout.len()`; equal or larger output
@@ -113,7 +128,9 @@ BTK uses conservative flag allowlists in `src/filters/git/flags.blood` (see
 format-changing, or unrecognized `-*` option before `--` routes straight to
 zero-buffering `run_passthrough` before spawning `git` (and is also re-checked
 inside each filter for decoupled unit testing). Positional pathspecs and
-everything after `--` stay eligible for filtering.
+everything after `--` stay eligible for filtering, except bare `-` in
+`git diff` (which reads `stdin` even after `--` and routes to inherited-stream
+passthrough).
 
 ## 3-way differential conformance harness
 

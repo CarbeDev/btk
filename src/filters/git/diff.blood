@@ -9,9 +9,23 @@ priv struct DiffFileHeader {
     is_renamed: bool,
     is_copied: bool,
     is_binary: bool,
+    saw_minus_header: bool,
+    saw_plus_header: bool,
     old_mode: str,
     new_mode: str,
-    extra: Vec<str>,
+}
+
+@derive(Copy)
+priv struct HunkCounts {
+    old_count: u64,
+    new_count: u64,
+}
+
+@derive(Copy)
+priv enum HeaderLineResult {
+    Consumed,
+    BinaryPatch,
+    Unsupported,
 }
 
 priv fn new_diff_header(raw_header: str) -> DiffFileHeader {
@@ -24,9 +38,10 @@ priv fn new_diff_header(raw_header: str) -> DiffFileHeader {
         is_renamed: false,
         is_copied: false,
         is_binary: false,
+        saw_minus_header: false,
+        saw_plus_header: false,
         old_mode: "",
         new_mode: "",
-        extra: Vec.new(),
     }
 }
 
@@ -55,11 +70,28 @@ priv fn parse_diff_git_paths(raw: str) -> (str, str) {
     (left, pair.after)
 }
 
+priv fn strip_diff_header_tab(s: str) -> str {
+    if s.ends_with("\t") {
+        s[0u64..s.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
 priv fn push_tag(mut tags: str, tag: str) {
     if tags.len() > 0u64 {
         tags.push(", ")
     }
     tags.push(tag)
+}
+
+priv fn has_metadata_change(h: DiffFileHeader) -> bool {
+    h.is_new
+        || h.is_deleted
+        || h.is_renamed
+        || h.is_copied
+        || h.is_binary
+        || (h.old_mode.len() > 0u64 && h.new_mode.len() > 0u64)
 }
 
 priv fn emit_file_header(mut out: std.text.Builder, h: DiffFileHeader) {
@@ -71,7 +103,8 @@ priv fn emit_file_header(mut out: std.text.Builder, h: DiffFileHeader) {
         new_p = parsed.1
     }
     out.push_str("=== ")
-    if (h.is_renamed || h.is_copied) && old_p.len() > 0u64 && new_p.len() > 0u64 && old_p != new_p {
+    // Preserve both distinct non-null paths even without rename/copy headers (e.g. two-blob diffs).
+    if old_p.len() > 0u64 && new_p.len() > 0u64 && old_p != new_p {
         out.push_str(old_p)
         out.push_str(" -> ")
         out.push_str(new_p)
@@ -107,17 +140,108 @@ priv fn emit_file_header(mut out: std.text.Builder, h: DiffFileHeader) {
         out.push_str("]")
     }
     out.push_str("\n")
-    for ex in h.extra {
-        out.push_line(ex)
+}
+
+priv fn parse_u64_prefix(s: str, mut at: u64) -> Option<u64> {
+    let start = at
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < '0' || b > '9' {
+            break
+        }
+        at += 1u64
     }
+    if at == start {
+        return .None
+    }
+    let val = std.text.parse_u64(s[start..at].clone()) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(val)
+}
+
+/// Strictly parses a unified hunk header: `@@ -<start>[,<count>] +<start>[,<count>] @@[ <ctx>]`.
+/// Rejects combined (`@@@`) and malformed headers.
+priv fn parse_hunk_header(line: str) -> Option<HunkCounts> {
+    if !line.starts_with("@@ -") {
+        return .None
+    }
+    let at: u64 = 4u64
+    let _old_start = match parse_u64_prefix(line, mut at) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let old_count: u64 = 1u64
+    if at < line.len() && line.byte(at) == ',' {
+        at += 1u64
+        old_count = match parse_u64_prefix(line, mut at) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    }
+    if at + 2u64 > line.len() || line[at..at + 2u64] != " +" {
+        return .None
+    }
+    at += 2u64
+    let _new_start = match parse_u64_prefix(line, mut at) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let new_count: u64 = 1u64
+    if at < line.len() && line.byte(at) == ',' {
+        at += 1u64
+        new_count = match parse_u64_prefix(line, mut at) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    }
+    if at + 3u64 > line.len() || line[at..at + 3u64] != " @@" {
+        return .None
+    }
+    at += 3u64
+    if at < line.len() && line.byte(at) != ' ' {
+        return .None
+    }
+    if old_count == 0u64 && new_count == 0u64 {
+        return .None
+    }
+    .Some(HunkCounts { old_count, new_count })
 }
 
 priv fn is_hunk_change_line(line: str) -> bool {
     line.starts_with("+") || line.starts_with("-") || line.starts_with("\\")
 }
 
-/// Emits a hunk body while trimming outer padding context beyond 1 line adjacent to changes
-/// and collapsing long inner unchanged context runs explicitly.
+priv fn slice_lines_bytes(body: [str], from: u64, to: u64) -> u64 {
+    let total: u64 = 0u64
+    for k in from..to {
+        total += body[k].len() + 1u64
+    }
+    total
+}
+
+/// Emits a contiguous run of context lines (`body[from..to]`), replacing omitted lines with an
+/// explicit `  ... (N unchanged)` marker only when the marker strictly saves bytes.
+priv fn emit_omittable_context(mut out: std.text.Builder, body: [str], from: u64, to: u64) {
+    if from >= to {
+        return
+    }
+    let count = to - from
+    if count >= 2u64 {
+        let marker = "  ... ($count unchanged)"
+        if marker.len() + 1u64 < slice_lines_bytes(body, from, to) {
+            out.push_line(marker)
+            return
+        }
+    }
+    for k in from..to {
+        out.push_line(body[k])
+    }
+}
+
+/// Emits a validated hunk body while keeping 1 context line adjacent to changes and explicitly
+/// marking any omitted leading, inner, or trailing context (zero silent truncation).
 priv fn emit_hunk_body(mut out: std.text.Builder, body: [str]) {
     let n = body.len
     if n == 0u64 {
@@ -142,6 +266,10 @@ priv fn emit_hunk_body(mut out: std.text.Builder, body: [str]) {
             return
         },
     }
+    // Leading context before the 1 adjacent anchor line.
+    if fc > 1u64 {
+        emit_omittable_context(mut out, body, 0u64, fc - 1u64)
+    }
     let start = if fc > 0u64 { fc - 1u64 } else { 0u64 }
     let end = if last_change + 1u64 < n { last_change + 2u64 } else { n }
     let i = start
@@ -158,8 +286,7 @@ priv fn emit_hunk_body(mut out: std.text.Builder, body: [str]) {
         let run_len = i - run_start
         if run_len >= 4u64 {
             out.push_line(body[run_start])
-            let omitted = run_len - 2u64
-            out.push_line("  ... ($omitted unchanged)")
+            emit_omittable_context(mut out, body, run_start + 1u64, i - 1u64)
             out.push_line(body[i - 1u64])
         } else {
             for k in run_start..i {
@@ -167,86 +294,150 @@ priv fn emit_hunk_body(mut out: std.text.Builder, body: [str]) {
             }
         }
     }
+    // Trailing context after the 1 adjacent anchor line.
+    if end < n {
+        emit_omittable_context(mut out, body, end, n)
+    }
 }
 
-priv fn process_header_line(mut h: DiffFileHeader, line: str) -> bool {
+priv fn process_header_line(mut h: DiffFileHeader, line: str) -> HeaderLineResult {
     if line == "GIT binary patch" {
-        return false
+        return .BinaryPatch
     }
     if line.starts_with("index ") {
-        return true
+        // Reject combined-diff index headers such as `index a,b..c`.
+        if line.contains(",") {
+            return .Unsupported
+        }
+        return .Consumed
     }
     if line.starts_with("new file mode ") {
         h.is_new = true
         h.new_mode = line[14u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("deleted file mode ") {
         h.is_deleted = true
         h.old_mode = line[18u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("old mode ") {
         h.old_mode = line[9u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("new mode ") {
         h.new_mode = line[9u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("similarity index ") || line.starts_with("dissimilarity index ") {
-        return true
+        return .Consumed
     }
     if line.starts_with("rename from ") {
         h.is_renamed = true
         h.old_path = line[12u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("rename to ") {
         h.is_renamed = true
         h.new_path = line[10u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("copy from ") {
         h.is_copied = true
         h.old_path = line[10u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("copy to ") {
         h.is_copied = true
         h.new_path = line[8u64..line.len()].clone()
-        return true
+        return .Consumed
     }
     if line.starts_with("--- ") {
-        let p = line[4u64..line.len()].clone()
+        h.saw_minus_header = true
+        let p = strip_diff_header_tab(line[4u64..line.len()].clone())
         if p != "/dev/null" && h.old_path.len() == 0u64 {
             h.old_path = p.strip_prefix("a/") catch { std.NotFound {} => p }
         }
-        return true
+        return .Consumed
     }
     if line.starts_with("+++ ") {
-        let p = line[4u64..line.len()].clone()
+        h.saw_plus_header = true
+        let p = strip_diff_header_tab(line[4u64..line.len()].clone())
         if p != "/dev/null" && h.new_path.len() == 0u64 {
             h.new_path = p.strip_prefix("b/") catch { std.NotFound {} => p }
         }
-        return true
+        return .Consumed
     }
     if line.starts_with("Binary files ") && line.ends_with(" differ") {
         h.is_binary = true
-        return true
+        return .Consumed
     }
-    h.extra.push(line.clone())
-    true
+    .Unsupported
+}
+
+/// Strictly consumes a single unified diff hunk using its declared old/new line counts.
+priv fn read_validated_hunk(lines: [str], mut i: u64, counts: HunkCounts) -> Option<Vec<str>> {
+    let old_rem = counts.old_count
+    let new_rem = counts.new_count
+    let body: Vec<str> = Vec.with_capacity(old_rem + new_rem)
+    let saw_content = false
+
+    while old_rem > 0u64 || new_rem > 0u64 {
+        if i >= lines.len {
+            return .None
+        }
+        let line = lines[i]
+        if line.starts_with(" ") {
+            if old_rem == 0u64 || new_rem == 0u64 {
+                return .None
+            }
+            old_rem -= 1u64
+            new_rem -= 1u64
+            saw_content = true
+            body.push(line.clone())
+        } else if line.starts_with("-") {
+            if old_rem == 0u64 {
+                return .None
+            }
+            old_rem -= 1u64
+            saw_content = true
+            body.push(line.clone())
+        } else if line.starts_with("+") {
+            if new_rem == 0u64 {
+                return .None
+            }
+            new_rem -= 1u64
+            saw_content = true
+            body.push(line.clone())
+        } else if line == "\\ No newline at end of file" {
+            if !saw_content {
+                return .None
+            }
+            body.push(line.clone())
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if saw_content && i < lines.len && lines[i] == "\\ No newline at end of file" {
+        body.push(lines[i].clone())
+        i += 1u64
+    }
+    .Some(body)
 }
 
 /// Compresses standard unified `git diff` output while preserving file paths, mode/new/deleted/
-/// renamed/copied/binary markers, hunk headers, and every changed line.
+/// renamed/copied/binary markers, hunk headers, and every changed line. Fails closed on CRLF,
+/// combined/conflict diffs (`diff --cc` / `@@@`), malformed hunks, and unrecognized formats.
 pub fn filter_diff(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     if !btk.filters.is_zero_exit(input.exit) {
         return .Passthrough { reason: .NonZeroExit }
     }
     if !flags_supported(.Diff, input.args.view_of()) {
         return .Passthrough { reason: .UnsupportedFlags }
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
     }
     let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
         .Ok(s) => s,
@@ -269,26 +460,42 @@ pub fn filter_diff(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
         let header = new_diff_header(lines[i][11u64..lines[i].len()].clone())
         i += 1u64
         while i < n && !lines[i].starts_with("diff --git ") && !lines[i].starts_with("@@ ") {
-            if !process_header_line(mut header, lines[i]) {
-                return .Passthrough { reason: .BinaryOrControl }
+            match process_header_line(mut header, lines[i]) {
+                .Consumed => i += 1u64,
+                .BinaryPatch => return .Passthrough { reason: .BinaryOrControl },
+                .Unsupported => return .Passthrough { reason: .UnsupportedFormat },
             }
+        }
+        let hunk_count: u64 = 0u64
+        let file_hunks = std.text.Builder.new()
+        while i < n && lines[i].starts_with("@@ ") {
+            let counts = match parse_hunk_header(lines[i]) {
+                .Some(c) => c,
+                .None => return .Passthrough { reason: .UnsupportedFormat },
+            }
+            file_hunks.push_line(lines[i])
             i += 1u64
+            let body = match read_validated_hunk(lines.view_of(), mut i, counts) {
+                .Some(b) => b,
+                .None => return .Passthrough { reason: .UnsupportedFormat },
+            }
+            emit_hunk_body(mut file_hunks, body.view_of())
+            hunk_count += 1u64
+        }
+        if header.saw_minus_header != header.saw_plus_header {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        if hunk_count > 0u64 && !header.saw_minus_header {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        if hunk_count == 0u64 && (header.saw_minus_header || !has_metadata_change(header)) {
+            return .Passthrough { reason: .UnsupportedFormat }
         }
         emit_file_header(mut out, header)
-        file_count += 1u64
-        while i < n && !lines[i].starts_with("diff --git ") {
-            if !lines[i].starts_with("@@ ") {
-                return .Passthrough { reason: .UnsupportedFormat }
-            }
-            out.push_line(lines[i])
-            i += 1u64
-            let body: Vec<str> = Vec.new()
-            while i < n && !lines[i].starts_with("diff --git ") && !lines[i].starts_with("@@ ") {
-                body.push(lines[i].clone())
-                i += 1u64
-            }
-            emit_hunk_body(mut out, body.view_of())
+        if hunk_count > 0u64 {
+            out.push_str(file_hunks.finish())
         }
+        file_count += 1u64
     }
 
     if file_count == 0u64 {

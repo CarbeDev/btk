@@ -47,6 +47,16 @@ pub fn has_nul_or_esc(bytes: [u8]) -> bool {
     false
 }
 
+/// Returns true when bytes contain carriage return (`\r`), so filters do not drop CRLF distinctions.
+pub fn has_cr(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
 /// Decodes raw stdout bytes as strict plain UTF-8 text without NUL or ANSI escapes.
 pub fn decode_plain_utf8(bytes: [u8]) -> std.Result<str, PassthroughReason> {
     if bytes.len == 0u64 {

@@ -166,8 +166,9 @@ check_status_conflict() {
     local impl="$1" _repo="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     grep -q "main" "$out" || return 1
-    grep -qiE "unmerged|conflict|UU" "$out" || return 1
-    grep -q "conflict.txt" "$out" || return 1
+    # Assert conflict state independently of the neutral filename `shared.txt`.
+    grep -qiE "unmerged|unresolved conflict|merge in progress|both modified|[[:space:]]*UU[[:space:]]" "$out" || return 1
+    grep -q "shared.txt" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     fi
@@ -233,6 +234,9 @@ check_diff_empty() {
     if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
         [[ ! -s "$out" ]] || return 1
         cmp -s "$raw_out" "$out" || return 1
+    else
+        # Verify reference implementation also emits no diff content (empty or whitespace-only).
+        [[ -z "$(tr -d '[:space:]' <"$out")" ]] || return 1
     fi
 }
 
@@ -401,7 +405,13 @@ echo ""
 echo "SUMMARY: raw(PASS=$RAW_PASS FAIL=$RAW_FAIL) rtk-oss(PASS=$RTK_PASS FAIL=$RTK_FAIL UNSUPPORTED=$RTK_UNSUP BLOCKED=$RTK_BLOCKED) btk(PASS=$BTK_PASS FAIL=$BTK_FAIL)"
 
 if [[ "$RAW_FAIL" -ne 0 || "$BTK_FAIL" -ne 0 ]]; then
-    echo "CONFORMANCE FAILED (raw_fail=$RAW_FAIL btk_fail=$BTK_FAIL)" >&2
+    echo "FAIL BTK conformance (raw_fail=$RAW_FAIL btk_fail=$BTK_FAIL)" >&2
     exit 1
 fi
-echo "PASS 3-way differential conformance suite"
+if [[ "$RTK_BLOCKED" -ne 0 ]]; then
+    echo "PASS BTK conformance (btk=PASS, raw=PASS; rtk-oss reference BLOCKED=$RTK_BLOCKED FAIL=$RTK_FAIL UNSUPPORTED=$RTK_UNSUP)"
+elif [[ "$RTK_FAIL" -ne 0 ]]; then
+    echo "PASS BTK conformance (btk=PASS, raw=PASS; rtk-oss reference discrepancies: FAIL=$RTK_FAIL UNSUPPORTED=$RTK_UNSUP)"
+else
+    echo "PASS 3-way differential conformance (raw=PASS, rtk-oss=PASS, btk=PASS; rtk-oss UNSUPPORTED=$RTK_UNSUP)"
+fi

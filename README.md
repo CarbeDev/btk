@@ -67,20 +67,19 @@ non-UTF-8/binary output, ANSI escapes, unrecognized formats, and outputs that
 would not shrink fall back to the original output without re-executing `git`.
 
 - **Git global flags before subcommand**:
-  - Supported for filtering: `-C <dir>`, `-C<dir>`, `--no-pager`.
+  - Supported for filtering: `-C <dir>`, `--no-pager`.
   - Passthrough: `-c <k=v>`, `-p`/`--paginate`, `--git-dir`, `--work-tree`,
-    and any other leading `-*` flag.
+    and any other leading `-*` flag (including attached `-C<dir>`).
 - **`git status`**:
   - Supported: default long format, pathspecs (including after `--`), `--long`,
     `-u`, `-uno`, `-unormal`, `--untracked-files[=no|normal]`,
-    `--[no-]renames`, `--[no-]ahead-behind`, `--color=never`, `--no-color`.
+    `--[no-]renames`, `--[no-]ahead-behind`.
   - Passthrough: `--porcelain*`, `-z`, `-s`/`--short`, `-b`/`--branch`,
     `--show-stash`, `--ignored*`, `-uall`, `--untracked-files=all`,
-    `-v`/`--verbose`, `--color[=always|auto]`, `-h`/`--help`, and any other
-    unrecognized flag.
+    `-v`/`--verbose`, `-h`/`--help`, and any other unrecognized flag.
 - **`git diff`**:
   - Supported: default unified diff, refs/ranges/pathspecs (including after
-    `--`), `--cached`/`--staged`, `-w`/`--ignore-all-space`,
+    `--`, except bare `-`), `--cached`/`--staged`, `-w`/`--ignore-all-space`,
     `-b`/`--ignore-space-change`, `--ignore-space-at-eol`,
     `--ignore-blank-lines`, `--ignore-cr-at-eol`, `--patience`, `--minimal`,
     `--histogram`, `--diff-algorithm=*`, `-M*`/`--find-renames*`,
@@ -90,8 +89,8 @@ would not shrink fall back to the original output without re-executing `git`.
     `--name-status`, `--stat*`, `--dirstat*`, `--summary`, `--compact-summary`,
     `--check`, `--binary`, `-z`, `--exit-code`, `-q`/`--quiet`,
     `--word-diff*`, `--color-words*`, `--no-patch`/`-s`, `--no-index`,
-    `--color[=always|auto]`, bare `-`, `-h`/`--help`, and any other
-    unrecognized flag.
+    `--color[=always|auto]`, bare `-` (before or after `--`), `-h`/`--help`,
+    and any other unrecognized flag.
 - **`git log`**:
   - Supported: default medium format, refs/ranges/pathspecs (including after
     `--`), `-<N>`, `-n <N>`/`-n<N>`, `--max-count[= ]<N>`, `--skip[= ]<N>`,

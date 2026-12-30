@@ -82,7 +82,7 @@ test "cli dispatches supported git subcommands and safe global flags" {
         _ => assert false,
     }
 
-    match btk.cli.parse(make_argv(["git", "--no-pager", "-C/tmp/repo", "log", "-n", "5"])) {
+    match btk.cli.parse(make_argv(["git", "--no-pager", "-C", "/tmp/repo", "log", "-n", "5"])) {
         .Filtered { filter, subcommand, subcommand_args, .. } => {
             assert filter == .GitLog
             assert subcommand == "log"
@@ -91,19 +91,20 @@ test "cli dispatches supported git subcommands and safe global flags" {
         _ => assert false,
     }
 
-    // Flag-like pathspec after `--` stays eligible for filtering.
+    // Flag-like pathspec after `--` stays eligible for filtering (except bare `-`).
     assert btk.cli.parse(make_argv(["git", "diff", "--", "--name-only"])) is .Filtered { filter: .GitDiff, .. }
 }
 
 test "cli passes through unrecognized global flags, unsupported git flags, and non-git commands" {
-    // Unrecognized or format-changing global git flags.
+    // Unrecognized or format-changing global git flags (including invalid attached -C<dir>).
     assert btk.cli.parse(make_argv(["git", "-c", "color.ui=always", "status"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "-p", "log"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "--git-dir=/tmp/x", "status"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "-C/tmp/repo", "status"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "-C"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git"])) is .Passthrough { .. }
 
-    // Machine-readable / unsupported subcommand flags.
+    // Machine-readable / unsupported subcommand flags (and flags invalid in Git 2.54).
     assert btk.cli.parse(make_argv(["git", "status", "--porcelain"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "status", "--porcelain=v2"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "status", "-s"])) is .Passthrough { .. }
@@ -111,6 +112,13 @@ test "cli passes through unrecognized global flags, unsupported git flags, and n
     assert btk.cli.parse(make_argv(["git", "status", "--ignored"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "status", "--untracked-files=all"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "status", "-uall"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "status", "--no-color"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "status", "--color=never"])) is .Passthrough { .. }
+
+    // Stdin-consuming bare `-` operand in diff MUST pass through even after `--`.
+    assert btk.cli.parse(make_argv(["git", "diff", "-", "README.md"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "diff", "--", "-", "README.md"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "-C", "/", "diff", "--", "-", "README.md"])) is .Passthrough { .. }
 
     assert btk.cli.parse(make_argv(["git", "diff", "--raw"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "diff", "--numstat"])) is .Passthrough { .. }

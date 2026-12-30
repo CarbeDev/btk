@@ -26,19 +26,45 @@ test "git log compresses multi-commit history preserving hashes, refs, dates, au
     }
 }
 
-test "git log preserves merge parent metadata and handles single commit cleanly" {
-    let raw = "commit 99887766554433221100aabbccddeeff00112233\nMerge: 1122334 5566778\nAuthor: Kevin Carbeti <kevin@example.com>\nDate:   Mon Feb 14 12:00:00 2026 +0000\n\n    Merge branch 'feat/x'\n"
+test "git log handles merge parents and indented body lines starting with commit or diff headers" {
+    let raw = "commit 99887766554433221100aabbccddeeff00112233\nMerge: 1122334 5566778\nAuthor: Kevin Carbeti <kevin@example.com>\nDate:   Mon Feb 14 12:00:00 2026 +0000\n\n    Merge branch 'feat/x'\n\n    commit 0123456789abcdef0123456789abcdef01234567\n    diff --git a/foo.txt b/foo.txt\n"
     match btk.filters.git.filter_log(log_input(raw, [], .Code { code: 0u8 })) {
         .Filtered { stdout, .. } => {
             let s = std.text.from_utf8_slice(stdout.view_of())?
             assert s.len() < raw.len()
-            assert s == "9988776 [merge 1122334 5566778] 2026-02-14 Kevin Carbeti: Merge branch 'feat/x'\n"
+            assert s == "9988776 [merge 1122334 5566778] 2026-02-14 Kevin Carbeti: Merge branch 'feat/x' (+2 body lines)\n"
         },
         .Passthrough { .. } => assert false,
     }
 }
 
-test "git log falls back on empty output, unsupported flags, and non-medium formats" {
+test "git log fails closed on configured short, custom, duplicate-header, and non-medium formats" {
+    // Configured `format.pretty=short` (no Date: header).
+    let short_fmt = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c (HEAD -> main)\nAuthor: Test User <test@example.com>\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(short_fmt, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Custom format omitting Date: and embedding custom indented metadata (`ticket: XYZ-1`).
+    let custom_fmt = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\n\n    Second commit\n    ticket: XYZ-1\n"
+    assert btk.filters.git.filter_log(log_input(custom_fmt, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Custom format using abbreviated commit hash (`%h`).
+    let abbrev_fmt = "commit d165f42\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(abbrev_fmt, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Duplicate Author header or missing blank separator line.
+    let dup_author = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: A <a@e.com>\nAuthor: B <b@e.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Subject\n"
+    assert btk.filters.git.filter_log(log_input(dup_author, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let no_blank = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: A <a@e.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n"
+    assert btk.filters.git.filter_log(log_input(no_blank, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+}
+
+test "git log falls back on empty output, unsupported flags, patches, non-zero exit, and invalid UTF-8" {
     assert btk.filters.git.filter_log(log_input("", [], .Code { code: 0u8 }))
         == .Passthrough { reason: .EmptyOutput }
 

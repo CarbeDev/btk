@@ -68,8 +68,6 @@ priv fn is_status_allowed_flag(flag: str) -> bool {
         || flag == "--no-renames"
         || flag == "--ahead-behind"
         || flag == "--no-ahead-behind"
-        || flag == "--color=never"
-        || flag == "--no-color"
 }
 
 priv fn status_flags_supported(args: [str]) -> bool {
@@ -137,13 +135,21 @@ priv fn is_diff_allowed_attached(flag: str) -> bool {
 
 priv fn diff_flags_supported(args: [str]) -> bool {
     let i: u64 = 0u64
+    let after_sep = false
     while i < args.len {
         let a = args[i]
-        if a == "--" {
-            return true
-        }
+        // Bare `-` reads stdin in `git diff` even after `--`; route to inherited passthrough.
         if a == "-" {
             return false
+        }
+        if after_sep {
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_sep = true
+            i += 1u64
+            continue
         }
         if !a.starts_with("-") {
             i += 1u64
