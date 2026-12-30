@@ -115,6 +115,34 @@ test "git diff fails closed on combined conflicts, mixed formats, malformed or e
     let crlf_diff = "diff --git a/win.txt b/win.txt\nindex 1111111..2222222 100644\n--- a/win.txt\n+++ b/win.txt\n@@ -1 +1 @@\n-line\r\n+line\n"
     assert btk.filters.git.filter_diff(diff_input(crlf_diff, [], .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFormat }
+
+    // Oversized hunk counts must fail closed without OOM allocation or overflow.
+    let huge_hunk = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,20000000 +1,20000000 @@\n-old\n+new\n"
+    assert btk.filters.git.filter_diff(diff_input(huge_hunk, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Incomplete rename/copy headers must fail closed.
+    let incomplete_rename = "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\n"
+    assert btk.filters.git.filter_diff(diff_input(incomplete_rename, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let incomplete_copy = "diff --git a/src.txt b/dst.txt\nsimilarity index 100%\ncopy from src.txt\n"
+    assert btk.filters.git.filter_diff(diff_input(incomplete_copy, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Duplicate `---`/`+++` headers must fail closed rather than overwriting paths.
+    let dup_headers = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n--- a/other.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    assert btk.filters.git.filter_diff(diff_input(dup_headers, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let dup_plus = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    assert btk.filters.git.filter_diff(diff_input(dup_plus, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Context-only hunk (zero `+` and zero `-` lines) must fail closed.
+    let ctx_only = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n same line 1\n same line 2\n"
+    assert btk.filters.git.filter_diff(diff_input(ctx_only, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
 }
 
 test "git diff falls back on binary patch, empty diff, unsupported flags, non-zero exit, and invalid UTF-8" {
