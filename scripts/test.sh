@@ -7,6 +7,10 @@ scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
 
 HOST_OS="$(uname -s)"
+if [[ "$HOST_OS" == "Darwin" && "${BTK_MACOS_DIAG:-1}" == "1" ]]; then
+    bash scripts/diag_macos.sh
+    exit 1
+fi
 
 byte_size() {
     wc -c <"$1" | tr -d '[:space:]'
