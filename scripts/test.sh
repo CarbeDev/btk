@@ -235,7 +235,7 @@ btk_bin="$PWD/build/btk"
 (cd "$tmp/m2_forged_find" && "$btk_bin" find . -type f) >"$tmp/btk_forged_find"
 cmp -s "$tmp/raw_forged_find" "$tmp/btk_forged_find"
 
-# Newline-forged paths where BOTH split fragments exist on disk (`$'./sub/.\n.'` and existing-dir fragments).
+# Newline-forged `$'.\n.'` under `src/filters/` fails closed via `.` child basename check.
 mkdir -p "$tmp/m2_forged_dot/src/filters"
 printf 'x\n' >"$tmp/m2_forged_dot/src/filters/."$'\n'"."
 printf 'a\n' >"$tmp/m2_forged_dot/src/filters/a.txt"
@@ -245,28 +245,30 @@ printf 'c\n' >"$tmp/m2_forged_dot/src/filters/c.txt"
 (cd "$tmp/m2_forged_dot" && "$btk_bin" find . -type f) >"$tmp/btk_forged_dot"
 cmp -s "$tmp/raw_forged_dot" "$tmp/btk_forged_dot"
 
-mkdir -p "$tmp/m2_forged_both/sub/exist_dir" "$tmp/m2_forged_both/exist_file" "$tmp/m2_forged_both/sub/exist_dir"$'\n'"."
-printf 'x\n' >"$tmp/m2_forged_both/sub/exist_dir"$'\n'"./exist_file"
-printf 'a\n' >"$tmp/m2_forged_both/sub/r1.txt"
-printf 'b\n' >"$tmp/m2_forged_both/sub/r2.txt"
-printf 'c\n' >"$tmp/m2_forged_both/sub/r3.txt"
-(cd "$tmp/m2_forged_both" && find . -type f) >"$tmp/raw_forged_both"
-(cd "$tmp/m2_forged_both" && "$btk_bin" find . -type f) >"$tmp/btk_forged_both"
-cmp -s "$tmp/raw_forged_both" "$tmp/btk_forged_both"
-
-# 3-fragment embedded-newline path (`$'./folder/a\n./folder/b\n./folder/c'`) alongside existing folder/{a,b,c}.
+# Newline-safe traversal (`find -print0`) passes through byte-exact even on a 3-fragment newline path
+# whose split fragments all resolve to existing paths.
 mkdir -p \
     "$tmp/m2_forged_tri/folder/a" \
     "$tmp/m2_forged_tri/folder/b" \
     "$tmp/m2_forged_tri/folder/c" \
     "$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder"
 printf 'x\n' >"$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder/c"
-printf '1\n' >"$tmp/m2_forged_tri/folder/r1.txt"
-printf '2\n' >"$tmp/m2_forged_tri/folder/r2.txt"
-printf '3\n' >"$tmp/m2_forged_tri/folder/r3.txt"
-(cd "$tmp/m2_forged_tri" && find . -type f) >"$tmp/raw_forged_tri"
-(cd "$tmp/m2_forged_tri" && "$btk_bin" find . -type f) >"$tmp/btk_forged_tri"
-cmp -s "$tmp/raw_forged_tri" "$tmp/btk_forged_tri"
+(cd "$tmp/m2_forged_tri" && find . -type f -print0) >"$tmp/raw_forged_tri_p0"
+(cd "$tmp/m2_forged_tri" && "$btk_bin" find . -type f -print0) >"$tmp/btk_forged_tri_p0"
+cmp -s "$tmp/raw_forged_tri_p0" "$tmp/btk_forged_tri_p0"
+
+# Regression: small `find` output under a massive parent directory (e.g. `/nix/store`) must NOT
+# scan the parent directory or OOM under `ulimit -v 8192`.
+if [[ -d /nix/store ]]; then
+    nix_p1="$(dirname "$(dirname "$(command -v find)")")"
+    nix_p2="$(dirname "$(dirname "$(command -v rg)")")"
+    (ulimit -v 8192; find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/raw_nix_find" 2>"$tmp/raw_nix_find.err")
+    (ulimit -v 8192; build/btk find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/btk_nix_find" 2>"$tmp/btk_nix_find.err")
+    [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]]
+    grep -qF "$(basename "$nix_p1")" "$tmp/btk_nix_find"
+    grep -qF "$(basename "$nix_p2")" "$tmp/btk_nix_find"
+    [[ "$(wc -c <"$tmp/btk_nix_find")" -lt "$(wc -c <"$tmp/raw_nix_find")" ]]
+fi
 
 mkdir -p "$tmp/m2_forged_ls"
 printf 'ok\n' >"$tmp/m2_forged_ls/alpha.txt"

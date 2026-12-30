@@ -152,8 +152,11 @@ re-executing the child.
     strictly shrinks output. Before committing a rewrite, host-boundary
     post-validation (`verify_ls_on_host`) verifies every emitted entry exists
     with matching file kind via `lstat`, falling back to original captured
-    bytes on forged newline rows. Callers requiring newline-safe path handling
-    should still use `ls --zero`, which BTK passes through untouched.
+    bytes on non-existent forged rows. Known residual limitation: raw
+    line-based `ls` output cannot distinguish a deliberately crafted filename
+    containing embedded newlines when every split fragment also resolves to a
+    distinct existing path of matching kind; callers requiring newline-safe
+    output should use `ls --zero`, which BTK passes through untouched.
   - `find`: validates that every output line is non-empty, unique (failing
     closed on duplicate paths or repeated parent prefixes from embedded-newline
     replays), does not start with space or end with `/:`, does not have a `.`
@@ -162,14 +165,16 @@ re-executing the child.
     by parent directory (`dir/:\n  name`) per directory only when grouping
     strictly saves bytes. Before committing a rewrite, host-boundary
     post-validation (`verify_find_on_host`) verifies every reconstructed path
-    via `lstat` and scans every unique parent directory (and every emitted
-    directory itself) with `std.sys.Fs.list_lossless` under the
-    `MAX_FILTER_LINES` total entry budget; if any entry contains `\n` or `\r`,
-    or if listing fails or exceeds the budget, BTK falls back to original
-    captured bytes (catching arbitrary `k`-fragment embedded-newline paths even
-    when every split fragment exists on disk). Callers requiring newline-safe
-    traversal should still use `find ... -print0`, which BTK passes through
-    untouched.
+    via `lstat` (strictly O(emitted paths) with no parent-directory scan, so
+    small outputs under large directories like `/nix/store` stay bounded in
+    memory) and falls back to original captured bytes if any path fails
+    `lstat`. Known residual limitation: raw line-based `find` output cannot
+    distinguish a deliberately crafted filename containing embedded newlines
+    when every fragment of that name also resolves to a distinct existing path
+    on disk. BTK rejects the cheap, non-canonical cases (non-existent
+    fragments, duplicate paths, mismatched operand prefixes, `.`/`..` child
+    basenames), but callers requiring newline-safe traversal should use
+    `find ... -print0`, which BTK passes through untouched.
   - `grep` and `rg`: filter only line-numbered (`-n`/`--line-number`) searches
     whose filename prefixes are guaranteed (`-H`/`--with-filename`, 2+ path
     operands, or a single host-verified directory via `lstat`), never splitting

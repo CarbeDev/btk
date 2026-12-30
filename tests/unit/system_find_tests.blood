@@ -142,7 +142,7 @@ test "find handles large 250-path tree with bounded allocation and large shrinka
     }
 }
 
-test "find host verification accepts real grouped paths and rejects 2- and 3-fragment newline entries" {
+test "find host verification accepts real grouped paths and rejects non-existent forged splits" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("btk-find-host")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
@@ -159,15 +159,13 @@ test "find host verification accepts real grouped paths and rejects 2- and 3-fra
         let forged_grouped = "$sub/:\n  a.txt\n  bucket\n$root/ghost\n"
         assert !btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(forged_grouped).view_of())
 
-        // 3-fragment newline directory inside `$sub` (`a\n./folder/b\n./folder/c`) with real `a`, `b`, `c`
-        // existing alongside must fail directory-scan host verification.
+        // Documented residual limitation: when every emitted fragment resolves to an existing
+        // path on disk, per-path `lstat` verification accepts without scanning parent directories.
         let folder = "$root/folder"
         std.sys.Fs.make_dir_all("$folder/a")?
         std.sys.Fs.make_dir_all("$folder/b")?
         std.sys.Fs.make_dir_all("$folder/c")?
-        std.sys.Fs.make_dir_all("$folder/a\n./folder/b\n./folder")?
-        std.sys.write_text("$folder/a\n./folder/b\n./folder/c", "x\n")?
-        let three_frag_grouped = "$folder/:\n  a\n  b\n  c\n"
-        assert !btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(three_frag_grouped).view_of())
+        let all_exist_grouped = "$folder/:\n  a\n  b\n  c\n"
+        assert btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(all_exist_grouped).view_of())
     }
 }

@@ -133,9 +133,11 @@ re-executing the child.
     `-m`, `-x`, `-C`, `-d`/`--directory`, `--full-time`, `--time-style=*`,
     `-g`, `-o`, `-n`, bare `-` (before `--`), `--help`, BSD `@` attributes /
     day-before-month dates, char/block devices, outputs exceeding the 8 MiB /
-    50,000-line processing budget, and any other unrecognized flag. Callers
-    requiring newline-safe path handling should use `--zero`, which passes
-    through untouched.
+    50,000-line processing budget, and any other unrecognized flag. Known
+    residual limitation: raw line-based `ls` output cannot distinguish a
+    crafted embedded-newline filename when every split fragment also resolves
+    to a distinct existing path; callers requiring newline-safe paths should
+    use `ls --zero`, which passes through untouched.
 - **`find`**:
   - Supported: pure read-only listing options and predicates only — leading
     `-H`/`-L`/`-P`, starting paths, `-maxdepth <N>`, `-mindepth <N>`,
@@ -146,12 +148,15 @@ re-executing the child.
   - Passthrough: ALL side-effect or custom/binary output actions (`-exec`,
     `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf`,
     `-fls`, `-ls`, `-printf`, `-print0`, `-quit`, etc.), unbalanced
-    parentheses, unsupported predicates/types, duplicate paths, outputs
-    exceeding the 8 MiB / 50,000-line processing budget, and any other
-    unrecognized flag. Line-delimited `find` output cannot distinguish
-    adversarial embedded-newline filenames that forge valid path lines; callers
-    requiring newline-safe traversal should use `-print0`, which passes through
-    untouched.
+    parentheses, unsupported predicates/types, duplicate paths, `.`/`..` child
+    basenames, outputs exceeding the 8 MiB / 50,000-line processing budget,
+    and any other unrecognized flag. Known residual limitation: raw line-based
+    `find` output cannot distinguish a deliberately crafted filename
+    containing embedded newlines when every fragment of that name also
+    resolves to a distinct existing path on disk. BTK rejects the cheap,
+    non-canonical cases (non-existent fragments via `lstat`, duplicates,
+    `.`/`..` child basenames), and callers requiring newline-safe paths should
+    use `find -print0`, which BTK passes through untouched.
 - **`grep`**:
   - Supported: line-numbered (`-n`/`--line-number`) searches with explicit
     non-stdin/fd path operand(s) where filename prefixes are guaranteed

@@ -218,45 +218,12 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
     btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
 }
 
-priv fn parent_dir_of(path: str) -> str {
-    match find_last_slash_in_path(path) {
-        .Some(slash) => {
-            if slash == 0u64 {
-                "/"
-            } else {
-                path[0u64..slash].clone()
-            }
-        },
-        .None => ".",
-    }
-}
-
-priv fn bytes_have_nl_or_cr(bs: [u8]) -> bool {
-    for b in bs {
-        if b == 10u8 || b == 13u8 {
-            return true
-        }
-    }
-    false
-}
-
-priv fn str_has_nl_or_cr(s: str) -> bool {
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == 10u8 || b == 13u8 {
-            return true
-        }
-    }
-    false
-}
-
-/// Host-boundary post-validation for rewritten `find` output:
-/// 1. Reconstructs every emitted path from `filtered_stdout` and verifies it exists via `lstat`.
-/// 2. Scans every unique parent directory (and every emitted directory itself) with
-///    `std.sys.Fs.list_lossless` under a conservative `MAX_FILTER_LINES` total entry budget;
-///    if any entry name contains `\n` or `\r`, or if listing fails or exceeds the budget,
-///    falls back immediately to original captured stdout bytes (catching embedded-newline paths
-///    across ANY number of split fragments `k >= 1`, even when all fragments exist on disk).
+/// Host-boundary post-validation for rewritten `find` output: reconstructs every emitted path
+/// and verifies it exists via `lstat`. Performs strictly O(emitted paths) `lstat` calls with no
+/// parent-directory scans so tiny `find` outputs under huge directories (such as `/nix/store`)
+/// remain bounded in time and memory. Residual embedded-newline paths whose every split fragment
+/// resolves to a distinct existing path cannot be distinguished from line-delimited output;
+/// callers requiring newline-safe traversal should use `find ... -print0` (always passthrough).
 pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
     let text = std.text.from_utf8_slice(filtered_stdout) catch {
         std.Malformed { .. } => return false,
@@ -265,7 +232,6 @@ pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
     if lines.is_empty() {
         return false
     }
-    let dirs_to_scan: std.Map<str, bool> = std.Map.new()
     let prefix = ""
     let verified: u64 = 0u64
 
@@ -275,17 +241,8 @@ pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
                 return false
             }
             let full = "$prefix${line[2u64..line.len()]}"
-            let st = std.sys.Fs.lstat(full) catch {
+            let _st = std.sys.Fs.lstat(full) catch {
                 std.sys.IoError { .. } => return false,
-            }
-            let parent = parent_dir_of(full)
-            if !dirs_to_scan.contains_str(parent) {
-                dirs_to_scan.insert(parent, true)
-            }
-            if st.kind is .Dir {
-                if !dirs_to_scan.contains_str(full) {
-                    dirs_to_scan.insert(full, true)
-                }
             }
             verified += 1u64
             continue
@@ -295,45 +252,10 @@ pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
             continue
         }
         prefix = ""
-        let st = std.sys.Fs.lstat(line) catch {
+        let _st = std.sys.Fs.lstat(line) catch {
             std.sys.IoError { .. } => return false,
-        }
-        let parent = parent_dir_of(line)
-        if !dirs_to_scan.contains_str(parent) {
-            dirs_to_scan.insert(parent, true)
-        }
-        if st.kind is .Dir {
-            if !dirs_to_scan.contains_str(line) {
-                dirs_to_scan.insert(line.clone(), true)
-            }
         }
         verified += 1u64
     }
-
-    if verified == 0u64 {
-        return false
-    }
-
-    let scanned: u64 = 0u64
-    for dir in dirs_to_scan.keys_view() {
-        let listing = std.sys.Fs.list_lossless(dir) catch {
-            std.sys.IoError { .. } => return false,
-        }
-        let count = listing.entries.len() + listing.invalid.len()
-        if count > btk.filters.MAX_FILTER_LINES || scanned > btk.filters.MAX_FILTER_LINES - count {
-            return false
-        }
-        scanned += count
-        for entry in listing.entries.view_of() {
-            if str_has_nl_or_cr(entry.name) {
-                return false
-            }
-        }
-        for raw_entry in listing.invalid.view_of() {
-            if bytes_have_nl_or_cr(raw_entry.view_of()) {
-                return false
-            }
-        }
-    }
-    true
+    verified > 0u64
 }
