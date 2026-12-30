@@ -320,5 +320,10 @@ test "cli host guards pass through on RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_ST
         provide { std.sys.Env.Fixed(move ls_time_env) } {
             assert btk.cli.parse_with_host(make_argv(["ls", "-l", root.clone()])) is .Passthrough { .. }
         }
+
+        let ls_color_env = std.sys.EnvMap.from([("CLICOLOR_FORCE", "1")])?
+        provide { std.sys.Env.Fixed(move ls_color_env) } {
+            assert btk.cli.parse_with_host(make_argv(["ls", "-l", root.clone()])) is .Passthrough { .. }
+        }
     }
 }

@@ -1,4 +1,4 @@
-# BTK architecture, decisions, and evidence (M0–M2)
+# BTK architecture, decisions, and evidence (M0–M3)
 
 ## Package and module layout
 
@@ -138,21 +138,22 @@ re-executing the child.
   - `git log`: requires standard medium-format `commit <40|64-hex>`, ordered
     optional `Merge: `, required `Author: `, required strictly validated
     `Date:   `, and a blank header/message separator.
-  - `ls`: strictly validates GNU/POSIX `ls -l` mode strings (10 chars or Linux
-    `+`/`.` ACL/SELinux suffix; rejects BSD `@`, char/block device rows, and
-    duplicate entry names within a block), link count, owner, group, size
-    (allowing human suffixes only with `-h`/`--human-readable`), POSIX
-    (`Mon DD HH:MM|YYYY`) or ISO (`YYYY-MM-DD HH:MM`) timestamps, and
-    **exactly one** ASCII space before the filename so leading spaces
-    (` lead.txt`), dashes (`-dash.txt`), Unicode, and symlink targets
-    (`name -> target`) are preserved verbatim. Rejects conflicting `-l` + `-1`
-    selectors (`-l1`, `-1l`) and routes to passthrough whenever `TIME_STYLE` or
-    `QUOTING_STYLE` is set and non-empty. Single-column listings group by
-    parent directory only when every line contains `/`, has no duplicates, and
-    strictly shrinks output. Before committing a rewrite, host-boundary
-    post-validation (`verify_ls_on_host`) verifies every emitted entry exists
-    with matching file kind via `lstat`, falling back to original captured
-    bytes on non-existent forged rows. Known residual limitation: raw
+  - `ls`: strictly validates GNU/POSIX and standard macOS BSD `ls -l` mode
+    strings (10 chars or `+`/`.` ACL/SELinux suffix; rejects BSD `@` extended
+    attributes, char/block device rows, and duplicate entry names within a
+    block), link count, owner, group, size (allowing human suffixes including
+    BSD `B` only with `-h`/`--human-readable`), POSIX (`Mon DD HH:MM|YYYY`) or
+    ISO (`YYYY-MM-DD HH:MM`) timestamps, and **exactly one** ASCII space before
+    the filename so leading spaces (` lead.txt`), dashes (`-dash.txt`),
+    Unicode, and symlink targets (`name -> target`, plus BSD `-lF`
+    `name@ -> target`) are preserved verbatim. Rejects conflicting `-l` + `-1`
+    selectors (`-l1`, `-1l`) and routes to passthrough whenever `TIME_STYLE`,
+    `QUOTING_STYLE`, or `CLICOLOR_FORCE` is set and non-empty. Single-column
+    listings group by parent directory only when every line contains `/`, has
+    no duplicates, and strictly shrinks output. Before committing a rewrite,
+    host-boundary post-validation (`verify_ls_on_host`) verifies every emitted
+    entry exists with matching file kind via `lstat`, falling back to original
+    captured bytes on non-existent forged rows. Known residual limitation: raw
     line-based `ls` output cannot distinguish a deliberately crafted filename
     containing embedded newlines when every split fragment also resolves to a
     distinct existing path of matching kind; callers requiring newline-safe
@@ -211,8 +212,8 @@ stdin/fd paths, or `-f`/`--file*` — routes directly to zero-buffering
 `run_passthrough` because symlink dereferencing inside directories can read a
 symlink pointing to stdin. Host environment guards also route `rg` to passthrough when
 `RIPGREP_CONFIG_PATH` is set and non-empty, `grep` when `GREP_OPTIONS` is set
-and non-empty, and `ls` when `TIME_STYLE` or `QUOTING_STYLE` is set and
-non-empty. Similarly, ANY `find` action with side effects (`-exec`, `-execdir`,
+and non-empty, and `ls` when `TIME_STYLE`, `QUOTING_STYLE`, or `CLICOLOR_FORCE`
+is set and non-empty. Similarly, ANY `find` action with side effects (`-exec`, `-execdir`,
 `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`) or custom/binary output (`-ls`,
 `-printf`, `-print0`, `-quit`) routes directly to `run_passthrough`.
 
@@ -259,21 +260,38 @@ at commit `53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56` (stable release tag
 
 - **Apache-2.0 `rtk-oss` edition**: built via `cargo build --no-default-features`
   and distributed as `rtk-oss-*` release assets containing zero BUSL-1.1 code
-  (covering the root `rtk` crate and `rtk-text`). For Linux x86_64 differential
-  testing only, `scripts/bootstrap_rtk_oss.sh` fetches
-  `rtk-oss-x86_64-unknown-linux-musl.tar.gz` (verified SHA-256
-  `73a40ba6c7a1c4d2dc92f59976dfb043203e52d714d20efc906297a254a7a838`,
-  reporting `rtk 1.4.0`) into gitignored `.toolchain/rtk-oss/` and verifies its
-  bundled Apache-2.0 `LICENSE`. The test harness never runs `rtk init` and
-  never touches user/global configuration.
+  (covering the root `rtk` crate and `rtk-text`). For differential testing and
+  benchmarking only, `scripts/bootstrap_rtk_oss.sh` pins verified SHA-256
+  digests from official `v1.4.0` `checksums.txt` for `Linux-x86_64`
+  (`rtk-oss-x86_64-unknown-linux-musl.tar.gz`,
+  `73a40ba6c7a1c4d2dc92f59976dfb043203e52d714d20efc906297a254a7a838`),
+  `Linux-aarch64` (`rtk-oss-aarch64-unknown-linux-musl.tar.gz`,
+  `0e36be83aaffe3e7d035547b5c7bd496c27c9b1d0956353ed47fcae39f9f3f08`), and
+  `Darwin-arm64` (`rtk-oss-aarch64-apple-darwin.tar.gz`,
+  `a8914701b8b7406924b48f2427e819c79fc6e0a56c7f4ef871301cf4fe1b56cc`), extracts
+  into a temporary staging directory inside gitignored `.toolchain/rtk-oss/`,
+  and verifies the bundled Apache-2.0 `LICENSE` before moving `rtk` into place.
+  Neither tests nor benchmarks ever run `rtk init` or touch user/global
+  configuration.
 - **Excluded BUSL-1.1 material**: the default `rtk` release binary links the
   BUSL-1.1 `rtk-engine` crate. Neither the default `rtk` binary nor
   `rtk-engine`, `rtk-plugin`, or `rtk-proxy` is downloaded, reused, or ported.
 - **Zero runtime dependency**: `build/btk` is a standalone Blood binary with
   no RTK code, library, or runtime dependency.
 
-## Planned future organization (M3+)
+## Benchmarking & local validation (M3)
 
-Future milestones will add a benchmark harness (M3) and later optional
-`src/metrics/` and `src/history/` behind explicit opt-in boundaries. No
-benchmark harness or raw history persistence exists in M2.
+- `scripts/bench.sh` + `scripts/bench.py`: self-contained benchmark harness
+  measuring bytes, estimated tokens (`ceil(chars/4)`), harness-only reference
+  tokens (`tiktoken o200k_base`), median/p95 wall latency (with `raw`,
+  `btk bypass`, `btk`, and `rtk-oss` overhead separation), uncontaminated peak
+  RSS via external `time`, binary size, and automated data-integrity/truncation
+  audits. See [benchmarks](docs/BENCHMARKS.md) for Foundry results.
+- `scripts/validate_local.sh`: single-command local validation script running
+  build, full tests, live host filter-compression probes, and a short benchmark
+  pass into one consolidated Markdown report (`build/local-validation-report.md`).
+
+## Planned future organization (M4+)
+
+Future milestones will evaluate optional `src/metrics/` and `src/history/`
+behind explicit opt-in boundaries. No raw history persistence exists in M3.

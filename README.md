@@ -6,12 +6,15 @@ BTK is Kevin Carbeti’s independent, Apache-2.0 command-line project written in
 M1 delivers core CLI dispatch, single-execution passthrough and separate-stream
 raw capture, explicit `bypass`, and pure Blood output filters for `git status`,
 `git diff`, and `git log`. M2 adds pure Blood system and search filters for
-`ls`, `find`, `grep`, and `rg`. All other commands, stdin-reading searches,
-side-effect actions, and machine-readable or unrecognized flags pass through
-directly unchanged. There is no raw history persistence and zero RTK runtime
-dependency.
+`ls`, `find`, `grep`, and `rg`. M3 adds a reproducible benchmark harness
+(`scripts/bench.sh` + `scripts/bench.py`), a single-command local validation
+runner (`scripts/validate_local.sh`), cross-platform macOS/BSD portability
+fixes, and documented results in [benchmarks](docs/BENCHMARKS.md). All other
+commands, stdin-reading searches, side-effect actions, and machine-readable or
+unrecognized flags pass through directly unchanged. There is no raw history
+persistence and zero RTK runtime dependency.
 
-## Build and test
+## Build, test, benchmark, and local validation
 
 On NixOS with Bash, curl, tar, coreutils and a configured `<nixpkgs>`, run
 from the repository root:
@@ -19,25 +22,37 @@ from the repository root:
 ```sh
 nix-shell --run scripts/build.sh
 nix-shell --run scripts/test.sh
+nix-shell --run scripts/bench.sh
+nix-shell --run scripts/validate_local.sh
 ```
 
-`shell.nix` provides Clang, LLD, `patchelf`, and `ripgrep` (`rg`). On other
-glibc Linux hosts or Apple Silicon macOS, install Bash, curl, tar, SHA-256
-tools (`sha256sum` or `shasum`), `cmp`, `rg` (ripgrep), Clang 16+, and the
-native linker and development headers. Use Xcode command line tools on macOS.
+`shell.nix` provides Clang, LLD, `patchelf`, `ripgrep` (`rg`), GNU `time`, and
+harness-only `python3` with `tiktoken` (used strictly by `scripts/bench.py`,
+never linked into or required by `build/btk`). On other glibc Linux hosts or
+Apple Silicon macOS, install Bash (macOS stock Bash 3.2 is supported), `curl`,
+`tar`, SHA-256 tools (`sha256sum` or `shasum`), `cmp`, `rg` (ripgrep), Python 3
+(for benchmarks), and Clang 16+ with the native linker and development headers
+(Xcode Command Line Tools on macOS).
 
 ```sh
 scripts/build.sh
 scripts/test.sh
+scripts/bench.sh
+scripts/validate_local.sh
 ```
 
 The test command rebuilds first, runs `blood check`, `blood lint`, native
 `BLOOD_NO_VERDICT_CACHE=1 blood test`, black-box CLI checks, and the 3-way
 differential conformance suite (`tests/differential/run_conformance.sh`). The
-initial build downloads pinned Blood v0.0.28 into gitignored `.toolchain/`,
-and the conformance suite downloads the test-only Apache-2.0 `rtk-oss` v1.4.0
-binary into gitignored `.toolchain/rtk-oss/` with SHA-256 verification. Blood
-maintains its own user cache outside the checkout.
+local validation script (`scripts/validate_local.sh [report_path]`) runs build,
+full tests, a live host filter-compression probe, and a short benchmark pass,
+writing a consolidated Markdown report to `build/local-validation-report.md`
+(or the requested path). The initial build downloads pinned Blood v0.0.28 into
+gitignored `.toolchain/`, and the conformance/benchmark suites download the
+test-only Apache-2.0 `rtk-oss` v1.4.0 binary (`Linux-x86_64`, `Linux-aarch64`,
+and `Darwin-arm64` digests pinned) into gitignored `.toolchain/rtk-oss/` with
+SHA-256 and Apache-2.0 `LICENSE` verification before use. Blood maintains its
+own user cache outside the checkout.
 
 ## Usage
 
@@ -119,26 +134,28 @@ re-executing the child.
 - **`ls`**:
   - Supported: default, `-1`, `-l`, `-a`/`--all`, `-A`/`--almost-all`,
     `-h`/`--human-readable`, `-F`/`--classify`, `-r`/`--reverse`,
-    `--color=never`, `--color=none`, `--`, and path operands (when `TIME_STYLE`
-    and `QUOTING_STYLE` are unset/empty, and `-l` is not combined with `-1`).
-    Compresses strictly validated GNU/POSIX long listings (`-l`, `-la`, `-lh`,
-    `-lah`, multi-directory headers, POSIX and ISO dates) into
-    `<type> <size> <name>` preserving exact filenames (spaces, leading spaces,
-    leading dashes, Unicode, symlinks), and groups multi-path single-column
-    listings by directory prefix when strictly smaller.
+    `--color=never`, `--color=none`, `--`, and path operands (when `TIME_STYLE`,
+    `QUOTING_STYLE`, and `CLICOLOR_FORCE` are unset/empty, and `-l` is not
+    combined with `-1`). Compresses strictly validated GNU/POSIX and standard
+    macOS BSD long listings (`-l`, `-la`, `-lh` including BSD `B` byte
+    suffixes, `-lF` including BSD `link@ -> target`, `-lah`, multi-directory
+    headers, POSIX and ISO dates) into `<type> <size> <name>` preserving exact
+    filenames (spaces, leading spaces, leading dashes, Unicode, symlinks), and
+    groups multi-path single-column listings by directory prefix when strictly
+    smaller.
   - Passthrough: conflicting `-l` + `-1` selectors (`-l1`, `-1l`), explicit
     sort options (`-S`, `-t`, `-c`, `-u`, `-v`, `-X`, `--sort=*`, and combined
-    forms), non-empty `TIME_STYLE` or `QUOTING_STYLE` env vars, `-Z`, `--zero`,
-    `--dired`, `-b`/`--escape`, `-Q`/`--quote-name`, `--quoting-style=*`,
-    `--color[=always|auto]`, `-i`/`--inode`, `-s`/`--size`, `-R`/`--recursive`,
-    `-m`, `-x`, `-C`, `-d`/`--directory`, `--full-time`, `--time-style=*`,
-    `-g`, `-o`, `-n`, bare `-` (before `--`), `--help`, BSD `@` attributes /
-    day-before-month dates, char/block devices, outputs exceeding the 8 MiB /
-    50,000-line processing budget, and any other unrecognized flag. Known
-    residual limitation: raw line-based `ls` output cannot distinguish a
-    crafted embedded-newline filename when every split fragment also resolves
-    to a distinct existing path; callers requiring newline-safe paths should
-    use `ls --zero`, which passes through untouched.
+    forms), non-empty `TIME_STYLE`, `QUOTING_STYLE`, or `CLICOLOR_FORCE` env
+    vars, `-Z`, `--zero`, `--dired`, `-b`/`--escape`, `-Q`/`--quote-name`,
+    `--quoting-style=*`, `--color[=always|auto]`, `-i`/`--inode`, `-s`/`--size`,
+    `-R`/`--recursive`, `-m`, `-x`, `-C`, `-d`/`--directory`, `--full-time`,
+    `--time-style=*`, `-g`, `-o`, `-n`, bare `-` (before `--`), `--help`,
+    macOS BSD `@` extended attributes / day-before-month dates, char/block
+    devices, outputs exceeding the 8 MiB / 50,000-line processing budget, and
+    any other unrecognized flag. Known residual limitation: raw line-based `ls`
+    output cannot distinguish a crafted embedded-newline filename when every
+    split fragment also resolves to a distinct existing path; callers requiring
+    newline-safe paths should use `ls --zero`, which passes through untouched.
 - **`find`**:
   - Supported: pure read-only listing options and predicates only — leading
     `-H`/`-L`/`-P`, starting paths, `-maxdepth <N>`, `-mindepth <N>`,
@@ -202,6 +219,16 @@ re-executing the child.
     50,000-line budget, non-zero exits (`1` / `2`), and any other unrecognized
     flag.
 
-Verified locally on NixOS x86_64. Linux arm64 and macOS arm64 are untested
-here. See [architecture](docs/ARCHITECTURE.md) for evidence, conformance
-details, and limits.
+## Benchmarks & cross-platform validation
+
+See [benchmarks](docs/BENCHMARKS.md) for the full M3 Foundry (`Linux x86_64`)
+benchmark results across all 7 commands (bytes, `ceil(chars/4)` estimated
+tokens, `tiktoken o200k_base` tokens, latency median/p95, wrapper vs. filter
+overhead breakdown, peak RSS, binary sizes, and `rtk-oss` truncation/behavior
+audit), along with the macOS BSD filter compression vs. passthrough matrix.
+
+Verified locally on Foundry (`NixOS 26.05 x86_64`). **macOS (Apple Silicon
+`Darwin-arm64`) validation has NOT yet been run** and will be executed locally
+on Kevin's MacBook via `scripts/validate_local.sh`. Linux `aarch64` is also
+untested here. See [architecture](docs/ARCHITECTURE.md) for implementation
+details, conformance evidence, and limits.
