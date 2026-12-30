@@ -60,12 +60,15 @@ Run these checks on the release commit before requesting publication:
    git push origin v0.1.0
    ```
    On a public repository, pushing `v*` triggers `.github/workflows/release.yml`
-   to build release tarballs, compute `SHA256SUMS`, and create the GitHub
-   Release.
-4. **Review and publish the GitHub Release**: Verify the uploaded
-   `btk-<version>-<os>-<arch>.tar.gz` archives and `SHA256SUMS`, verify
-   checksums against downloaded assets, and verify the release notes accurately
-   state which platforms were validated vs. unvalidated.
+   to build release tarballs, compute and verify `SHA256SUMS`, and create a
+   **draft** GitHub Release (`gh release create --draft --verify-tag`). The
+   workflow never publishes the release automatically.
+4. **Review and manually publish the draft GitHub Release**: Inspect the draft
+   release in GitHub: verify the uploaded `btk-<version>-<os>-<arch>.tar.gz`
+   archives (including `LICENSE`, `NOTICE`, and `licenses/BLOOD-LICENSE.txt`),
+   verify `SHA256SUMS` against downloaded assets, verify the release notes
+   accurately state which platforms were validated vs. unvalidated, and publish
+   the draft release manually only after Kevin's explicit approval.
 5. **Create and populate the Homebrew tap repository**:
    - Create `CarbeDev/homebrew-tap` (public, Apache-2.0 or standard tap
      layout).

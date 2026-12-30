@@ -92,7 +92,7 @@ jobs:
             ruby -c dist/btk.rb
           fi
 
-      - name: Create GitHub Release
+      - name: Create draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -101,5 +101,7 @@ jobs:
           gh release create "$RELEASE_TAG" \
             dist/btk-*.tar.gz \
             dist/SHA256SUMS \
+            --draft \
+            --verify-tag \
             --title "BTK $RELEASE_TAG" \
             --generate-notes

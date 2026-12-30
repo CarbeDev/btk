@@ -12,8 +12,9 @@ usage() {
 usage: scripts/package_release.sh [version] [--out-dir <dir>]
 
 Builds a release binary for the current host, checks Linux ELF portability,
-packages btk-<version>-<os>-<arch>.tar.gz (binary, LICENSE, README.md, NOTICE),
-and writes + verifies SHA256SUMS in the output directory (default: build/release).
+packages btk-<version>-<os>-<arch>.tar.gz (binary, LICENSE, README.md, NOTICE,
+licenses/BLOOD-LICENSE.txt), and writes + verifies SHA256SUMS in the output
+directory (default: build/release).
 EOF
 }
 
@@ -97,7 +98,7 @@ case "${OS_NAME}-${ARCH_NAME}" in
         ;;
 esac
 
-for req in LICENSE README.md NOTICE; do
+for req in LICENSE README.md NOTICE licenses/BLOOD-LICENSE.txt; do
     if [[ ! -f "$ROOT/$req" ]]; then
         echo "Error: required release file missing: $req" >&2
         exit 1
@@ -105,6 +106,10 @@ for req in LICENSE README.md NOTICE; do
 done
 
 scripts/bootstrap.sh
+if [[ ! -f "$ROOT/.toolchain/LICENSE" ]] || ! cmp -s "$ROOT/licenses/BLOOD-LICENSE.txt" "$ROOT/.toolchain/LICENSE"; then
+    echo "Error: licenses/BLOOD-LICENSE.txt does not match pinned Blood .toolchain/LICENSE" >&2
+    exit 1
+fi
 .toolchain/blood check
 .toolchain/blood lint
 
@@ -182,12 +187,14 @@ if [[ "$OS_NAME" == "Linux" ]]; then
     fi
 fi
 
+mkdir -p "$STAGE_DIR/licenses"
 cp "$STAGED_BIN" "$STAGE_DIR/btk"
 cp "$ROOT/LICENSE" "$STAGE_DIR/LICENSE"
 cp "$ROOT/README.md" "$STAGE_DIR/README.md"
 cp "$ROOT/NOTICE" "$STAGE_DIR/NOTICE"
+cp "$ROOT/licenses/BLOOD-LICENSE.txt" "$STAGE_DIR/licenses/BLOOD-LICENSE.txt"
 chmod 0755 "$STAGE_DIR/btk"
-chmod 0644 "$STAGE_DIR/LICENSE" "$STAGE_DIR/README.md" "$STAGE_DIR/NOTICE"
+chmod 0644 "$STAGE_DIR/LICENSE" "$STAGE_DIR/README.md" "$STAGE_DIR/NOTICE" "$STAGE_DIR/licenses/BLOOD-LICENSE.txt"
 
 ARCHIVE_NAME="${PKG_NAME}.tar.gz"
 ARCHIVE_PATH="$OUT_DIR/$ARCHIVE_NAME"

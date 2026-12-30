@@ -35,7 +35,7 @@ class Btk < Formula
 
   def install
     bin.install "btk"
-    doc.install "README.md", "LICENSE", "NOTICE"
+    doc.install "README.md", "LICENSE", "NOTICE", "licenses"
   end
 
   def caveats
