@@ -189,12 +189,12 @@ def measure_rss_kib_once(
     out_file: Path,
     err_file: Path,
     rss_file: Path,
-) -> float | None:
-    """Measure uncontaminated child peak RSS (KiB) via external `time` binary."""
+) -> tuple[float | None, int]:
+    """Measure uncontaminated child peak RSS (KiB) and exit code via external `time` binary."""
     if time_flavor == "gnu":
         cmd = [time_bin, "-o", str(rss_file), "-f", "%M", *argv]
         with open(out_file, "wb") as fout, open(err_file, "wb") as ferr:
-            subprocess.run(
+            proc = subprocess.run(
                 cmd,
                 cwd=str(cwd),
                 env=env,
@@ -205,14 +205,14 @@ def measure_rss_kib_once(
             )
         try:
             raw_txt = rss_file.read_text(encoding="utf-8").strip().splitlines()[-1].strip()
-            return float(int(raw_txt))
+            return float(int(raw_txt)), proc.returncode
         except (OSError, IndexError, ValueError):
-            return None
+            return None, proc.returncode
 
     if time_flavor == "bsd":
         cmd = [time_bin, "-l", *argv]
         with open(out_file, "wb") as fout, open(err_file, "wb") as ferr:
-            subprocess.run(
+            proc = subprocess.run(
                 cmd,
                 cwd=str(cwd),
                 env=env,
@@ -226,10 +226,11 @@ def measure_rss_kib_once(
             m = re.search(r"^\s*(\d+)\s+maximum resident set size\b", err_txt, re.MULTILINE)
             if m:
                 # macOS/BSD reports maximum resident set size in bytes -> normalize to KiB.
-                return float(int(m.group(1))) / 1024.0
+                return float(int(m.group(1))) / 1024.0, proc.returncode
         except (OSError, ValueError):
-            return None
-    return None
+            return None, proc.returncode
+        return None, proc.returncode
+    return None, 0
 
 
 @dataclass
@@ -375,11 +376,18 @@ def build_git_status_fixture(root: Path, env: dict[str, str]) -> dict[str, Any]:
         (repo / rel).write_text(f"untracked content for {rel}\n", encoding="utf-8")
 
     expected_paths = staged_mod + staged_add + staged_del + unstaged_mod + untracked
+    expected_staged = {("M", p) for p in staged_mod} | {("A", p) for p in staged_add} | {("D", p) for p in staged_del}
+    expected_unstaged = {("M", p) for p in unstaged_mod}
+    expected_untracked = set(untracked)
     return {
         "cwd": repo,
         "argv": ["git", "status"],
         "description": "Multi-dir repo: 6 staged (3M/2A/1D), 8 unstaged modified, 8 untracked (22 changed paths)",
         "expected_paths": expected_paths,
+        "expected_branch": "main",
+        "expected_staged": expected_staged,
+        "expected_unstaged": expected_unstaged,
+        "expected_untracked": expected_untracked,
     }
 
 
@@ -475,20 +483,23 @@ def build_git_log_fixture(root: Path, env: dict[str, str]) -> dict[str, Any]:
     src_file = repo / "src/history.blood"
     src_file.parent.mkdir(parents=True, exist_ok=True)
 
-    commits_meta: list[dict[str, str]] = []
+    commits_meta: list[dict[str, Any]] = []
     for i in range(1, 41):
         author_name, author_email = authors[(i - 1) % len(authors)]
         area = areas[(i - 1) % len(areas)]
         day = 1 + ((i - 1) // 2)
         hour = 9 + ((i - 1) % 2) * 5
-        ts = f"2026-11-{day:02d}T{hour:02d}:15:00+00:00"
+        iso_date = f"2026-11-{day:02d}"
+        ts = f"{iso_date}T{hour:02d}:15:00+00:00"
         subject = f"feat({area}): deterministic milestone update #{i:02d}"
+        body_lines_list: list[str] = []
         msg = subject
         if i % 3 == 0:
-            msg += (
-                f"\n\nPreserve exact parser invariants for case #{i:02d}.\n"
-                f"Verified against unit and differential regression tests."
-            )
+            body_lines_list = [
+                f"Preserve exact parser invariants for case #{i:02d}.",
+                "Verified against unit and differential regression tests.",
+            ]
+            msg += "\n\n" + "\n".join(body_lines_list)
         src_file.write_text(f"// revision {i}\nconst REV: u64 = {i}u64\n", encoding="utf-8")
         git_run(repo, env, "add", "src/history.blood")
         git_run(
@@ -508,7 +519,16 @@ def build_git_log_fixture(root: Path, env: dict[str, str]) -> dict[str, Any]:
             },
         )
         short_sha = git_run(repo, env, "rev-parse", "--short=7", "HEAD").strip()
-        commits_meta.append({"sha": short_sha, "subject": subject})
+        commits_meta.append(
+            {
+                "sha": short_sha,
+                "author": author_name,
+                "date": iso_date,
+                "subject": subject,
+                "body_lines": len(body_lines_list),
+                "body_texts": body_lines_list,
+            }
+        )
         if i == 20:
             git_run(repo, env, "tag", "v0.1.0")
         elif i == 35:
@@ -543,17 +563,20 @@ def build_ls_fixture(root: Path) -> dict[str, Any]:
         (ls_dir / name).write_text(payload, encoding="utf-8")
         expected_entries.append(name)
 
+    expected_symlinks: list[str] = []
     for i in range(1, 5):
         link_name = f"alias_{i:02d}.blood"
         target_name = f"component_{i:02d}.blood"
         os.symlink(target_name, ls_dir / link_name)
         expected_entries.append(link_name)
+        expected_symlinks.append(f"{link_name} -> {target_name}")
 
     return {
         "cwd": ls_dir,
         "argv": ["ls", "-la"],
         "description": "60 workspace entries (48 files, 8 subdirs, 4 symlinks) plus `.` and `..` (`ls -la`)",
         "expected_entries": expected_entries,
+        "expected_symlinks": expected_symlinks,
     }
 
 
@@ -640,44 +663,303 @@ def build_search_fixture(root: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def reconstruct_btk_find(text: str) -> set[str] | None:
-    paths: set[str] = set()
+def parse_btk_git_status(text: str) -> tuple[str | None, set[tuple[str, str]], set[tuple[str, str]], set[str]] | None:
+    """Strictly parse BTK compressed `git status` output."""
+    branch: str | None = None
+    section: str | None = None
+    staged: set[tuple[str, str]] = set()
+    unstaged: set[tuple[str, str]] = set()
+    untracked: set[str] = set()
+    for line in text.splitlines():
+        if line.startswith("branch: "):
+            if branch is not None:
+                return None
+            branch = line[len("branch: ") :]
+            section = None
+        elif line == "staged:":
+            section = "staged"
+        elif line == "unstaged:":
+            section = "unstaged"
+        elif line == "untracked:":
+            section = "untracked"
+        elif line.startswith("  "):
+            body = line[2:]
+            if section in ("staged", "unstaged"):
+                parts = body.split(" ", 1)
+                if len(parts) != 2 or parts[0] not in ("M", "A", "D", "R", "C", "T") or not parts[1]:
+                    return None
+                target = staged if section == "staged" else unstaged
+                target.add((parts[0], parts[1]))
+            elif section == "untracked":
+                if not body:
+                    return None
+                untracked.add(body)
+            else:
+                return None
+        else:
+            return None
+    return branch, staged, unstaged, untracked
+
+
+def parse_rtk_git_status(text: str) -> tuple[str | None, set[tuple[str, str]], set[tuple[str, str]], set[str]] | None:
+    """Parse `rtk-oss` compact `git status` output (`* branch` + porcelain XY rows)."""
+    branch: str | None = None
+    staged: set[tuple[str, str]] = set()
+    unstaged: set[tuple[str, str]] = set()
+    untracked: set[str] = set()
+    for line in text.splitlines():
+        if not line:
+            continue
+        if line.startswith("* "):
+            branch = line[2:].strip().split()[0]
+        elif line.startswith("?? "):
+            untracked.add(line[3:])
+        elif len(line) >= 4 and line[2] == " ":
+            x, y, path = line[0], line[1], line[3:]
+            if x != " ":
+                staged.add((x, path))
+            if y != " ":
+                unstaged.add((y, path))
+        else:
+            return None
+    return branch, staged, unstaged, untracked
+
+
+def parse_raw_unified_diff(text: str) -> list[dict[str, Any]] | None:
+    """Parse raw unified `git diff` into per-file hunks with exact +/- lines and context counts."""
+    files: list[dict[str, Any]] = []
+    cur_file: dict[str, Any] | None = None
+    cur_hunk: dict[str, Any] | None = None
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+            if not m:
+                return None
+            cur_file = {"path": m.group(2), "hunks": []}
+            files.append(cur_file)
+            cur_hunk = None
+        elif line.startswith("@@ "):
+            if cur_file is None:
+                return None
+            cur_hunk = {"header": line, "changes": [], "context_count": 0}
+            cur_file["hunks"].append(cur_hunk)
+        elif cur_hunk is not None:
+            if line.startswith(("+", "-")) and not line.startswith(("+++ ", "--- ")):
+                cur_hunk["changes"].append(line)
+            elif line.startswith(" "):
+                cur_hunk["context_count"] += 1
+            elif line == r"\ No newline at end of file":
+                cur_hunk["changes"].append(line)
+            else:
+                return None
+    return files if files else None
+
+
+def parse_btk_diff(text: str) -> list[dict[str, Any]] | None:
+    """Strictly parse BTK compressed `git diff` output, verifying all +/- lines and context counts."""
+    files: list[dict[str, Any]] = []
+    cur_file: dict[str, Any] | None = None
+    cur_hunk: dict[str, Any] | None = None
+    omit_re = re.compile(r"^  \.\.\. \((\d+) unchanged\)$")
+    for line in text.splitlines():
+        if line.startswith("=== "):
+            path = line[4:]
+            if not path:
+                return None
+            cur_file = {"path": path, "hunks": []}
+            files.append(cur_file)
+            cur_hunk = None
+        elif line.startswith("@@ "):
+            if cur_file is None:
+                return None
+            cur_hunk = {"header": line, "changes": [], "context_count": 0}
+            cur_file["hunks"].append(cur_hunk)
+        elif cur_hunk is not None:
+            m_omit = omit_re.match(line)
+            if m_omit:
+                n = int(m_omit.group(1))
+                if n < 2:
+                    return None
+                cur_hunk["context_count"] += n
+            elif line.startswith(("+", "-")):
+                cur_hunk["changes"].append(line)
+            elif line.startswith(" "):
+                cur_hunk["context_count"] += 1
+            elif line == r"\ No newline at end of file":
+                cur_hunk["changes"].append(line)
+            else:
+                return None
+        else:
+            return None
+    return files if files else None
+
+
+def parse_rtk_diff(text: str, expected_files: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Extract files, hunk headers, and all +/- change lines from `rtk-oss git diff` output."""
+    lines = text.splitlines()
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        if line.strip() == "Changes:":
+            start_idx = idx + 1
+            break
+    seen_files: list[str] = []
+    hunk_headers: list[str] = []
+    changes: list[str] = []
+    expected_set = set(expected_files)
+    in_hunk = False
+    for line in lines[start_idx:]:
+        stripped = line.strip()
+        if stripped in expected_set:
+            seen_files.append(stripped)
+            in_hunk = False
+        elif line.startswith("@@ "):
+            hunk_headers.append(line)
+            in_hunk = True
+        elif in_hunk:
+            if line.startswith(("+", "-")) and not re.match(r"^\s*\+\d+\s+-\d+$", line):
+                changes.append(line)
+            elif line == r"\ No newline at end of file":
+                changes.append(line)
+            elif re.match(r"^\s*\+\d+\s+-\d+$", line):
+                in_hunk = False
+    return seen_files, hunk_headers, changes
+
+
+_BTK_LOG_RE = re.compile(
+    r"^([0-9a-f]{7})(?: \(([^)]+)\))? (\d{4}-\d{2}-\d{2}) ([^:]+): (.+?)(?: \(\+(\d+) body lines?\))?$"
+)
+
+
+def parse_btk_git_log(text: str) -> list[dict[str, Any]] | None:
+    """Strictly parse BTK `git log` lines including SHA, ISO date, author, subject, and body count."""
+    rows: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        m = _BTK_LOG_RE.match(line)
+        if not m:
+            return None
+        body_n = int(m.group(6)) if m.group(6) is not None else 0
+        # Enforce singular/plural suffix consistency if present
+        if m.group(6) is not None:
+            expected_suffix = " (+1 body line)" if body_n == 1 else f" (+{body_n} body lines)"
+            if not line.endswith(expected_suffix):
+                return None
+        rows.append(
+            {
+                "sha": m.group(1),
+                "refs": m.group(2) or "",
+                "date": m.group(3),
+                "author": m.group(4),
+                "subject": m.group(5),
+                "body_lines": body_n,
+            }
+        )
+    return rows if rows else None
+
+
+_RAW_LS_ROW_RE = re.compile(
+    r"^([-dlps])[-rwxstST+.]+\s+\d+\s+\S+\s+\S+\s+(\S+)\s+"
+    r"(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}) (.+)$"
+)
+
+
+def parse_raw_ls_long(text: str) -> list[tuple[str, str, str]] | None:
+    """Parse GNU/BSD `ls -la` rows into `(kind, size, exact_name)` tuples."""
+    rows: list[tuple[str, str, str]] = []
+    for line in text.splitlines():
+        if line.startswith("total "):
+            continue
+        m = _RAW_LS_ROW_RE.match(line)
+        if not m:
+            return None
+        rows.append((m.group(1), m.group(2), m.group(3)))
+    return rows if rows else None
+
+
+def parse_btk_ls_long(text: str) -> list[tuple[str, str, str]] | None:
+    """Strictly parse BTK compressed `ls -la` rows into `(kind, size, exact_name)` tuples."""
+    rows: list[tuple[str, str, str]] = []
+    seen_names: set[str] = set()
+    for line in text.splitlines():
+        if len(line) < 5 or line[0] not in "-dlps" or line[1] != " ":
+            return None
+        rest = line[2:]
+        sp = rest.find(" ")
+        if sp <= 0 or sp + 1 >= len(rest):
+            return None
+        size = rest[:sp]
+        name = rest[sp + 1 :]
+        if name in seen_names:
+            return None
+        seen_names.add(name)
+        rows.append((line[0], size, name))
+    return rows if rows else None
+
+
+def reconstruct_btk_find(text: str) -> list[str] | None:
+    """Strictly reconstruct BTK grouped `find` output; rejects dangling headers and malformed lines."""
+    paths: list[str] = []
     prefix = ""
+    prefix_children = 0
     for line in text.splitlines():
         if line.startswith("  "):
             if not prefix:
                 return None
-            paths.add(prefix + line[2:])
+            paths.append(prefix + line[2:])
+            prefix_children += 1
         elif line.endswith("/:"):
+            if prefix and prefix_children == 0:
+                return None
             prefix = line[:-1]
+            prefix_children = 0
         else:
+            if prefix and prefix_children == 0:
+                return None
+            if not line:
+                return None
             prefix = ""
-            paths.add(line)
-    return paths
+            prefix_children = 0
+            paths.append(line)
+    if prefix and prefix_children == 0:
+        return None
+    return paths if paths else None
 
 
-def reconstruct_btk_search(text: str) -> set[tuple[str, str, str]] | None:
-    records: set[tuple[str, str, str]] = set()
+def reconstruct_btk_search(text: str) -> list[tuple[str, str, str]] | None:
+    """Strictly reconstruct BTK grouped search output; rejects dangling headers and malformed lines."""
+    records: list[tuple[str, str, str]] = []
     header = ""
+    matches = 0
     for line in text.splitlines():
         if line.startswith("  "):
             if not header or ":" not in line[2:]:
                 return None
             lno, body = line[2:].split(":", 1)
-            records.add((header, lno, body))
+            if not lno.isdigit() or int(lno) <= 0:
+                return None
+            records.append((header, lno, body))
+            matches += 1
         elif line.endswith(":"):
+            if header and matches == 0:
+                return None
             header = line[:-1]
+            if not header:
+                return None
+            matches = 0
         else:
             return None
+    if not header or matches == 0:
+        return None
     return records
 
 
-def parse_raw_search(text: str) -> set[tuple[str, str, str]]:
-    records: set[tuple[str, str, str]] = set()
+def parse_raw_search(text: str) -> list[tuple[str, str, str]] | None:
+    records: list[tuple[str, str, str]] = []
     for line in text.splitlines():
-        p, lno, body = line.split(":", 2)
-        records.add((p, lno, body))
-    return records
+        parts = line.split(":", 2)
+        if len(parts) != 3 or not parts[0] or not parts[1].isdigit() or int(parts[1]) <= 0:
+            return None
+        records.append((parts[0], parts[1], parts[2]))
+    return records if records else None
 
 
 def audit_output(
@@ -687,8 +969,10 @@ def audit_output(
     raw_res: RunMeasurement,
     res: RunMeasurement,
 ) -> dict[str, Any]:
-    """Audit exit code, stderr, data loss, and truncation for `btk` or `rtk-oss`."""
+    """Strictly audit exit code, stderr, schema fidelity, data loss, and truncation."""
     flags: list[str] = []
+    fidelity = "verified"
+
     if res.exit_code != raw_res.exit_code:
         flags.append(f"exit_code_diff (raw={raw_res.exit_code}, {impl}={res.exit_code})")
     if bool(res.stderr) != bool(raw_res.stderr):
@@ -701,58 +985,167 @@ def audit_output(
         flags.append(f"expanded ({len(raw_res.stdout)}B -> {len(res.stdout)}B)")
 
     if cmd_id == "git status":
-        missing = [p for p in fixture["expected_paths"] if p not in out_text]
-        if missing:
-            flags.append(f"dropped {len(missing)}/{len(fixture['expected_paths'])} changed paths")
-        if "main" not in out_text:
-            flags.append("missing branch name 'main'")
+        fidelity = "preserves branch + all staged/unstaged/untracked statuses & paths (strips hint text)"
+        exp_branch = fixture["expected_branch"]
+        exp_staged = fixture["expected_staged"]
+        exp_unstaged = fixture["expected_unstaged"]
+        exp_untracked = fixture["expected_untracked"]
+        if impl == "btk":
+            parsed = parse_btk_git_status(out_text)
+            if parsed is None:
+                flags.append("malformed BTK git status output")
+            else:
+                branch, staged, unstaged, untracked = parsed
+                if branch != exp_branch:
+                    flags.append(f"branch mismatch (got {branch!r}, expected {exp_branch!r})")
+                if staged != exp_staged:
+                    flags.append(f"staged set mismatch (missing={len(exp_staged - staged)}, extra={len(staged - exp_staged)})")
+                if unstaged != exp_unstaged:
+                    flags.append(f"unstaged set mismatch (missing={len(exp_unstaged - unstaged)}, extra={len(unstaged - exp_unstaged)})")
+                if untracked != exp_untracked:
+                    flags.append(f"untracked set mismatch (missing={len(exp_untracked - untracked)}, extra={len(untracked - exp_untracked)})")
+        else:
+            parsed = parse_rtk_git_status(out_text)
+            if parsed is None:
+                missing = [p for p in fixture["expected_paths"] if p not in out_text]
+                if missing:
+                    flags.append(f"dropped {len(missing)}/{len(fixture['expected_paths'])} changed paths")
+                else:
+                    flags.append("unrecognized rtk git status format")
+            else:
+                branch, staged, unstaged, untracked = parsed
+                if branch != exp_branch:
+                    flags.append(f"branch mismatch (got {branch!r}, expected {exp_branch!r})")
+                if staged != exp_staged or unstaged != exp_unstaged or untracked != exp_untracked:
+                    flags.append("status/path set mismatch vs raw")
 
     elif cmd_id == "git diff":
-        missing_files = [f for f in fixture["expected_files"] if f not in out_text]
-        missing_markers = [m for m in fixture["expected_markers"] if m not in out_text]
-        if missing_files:
-            flags.append(f"dropped {len(missing_files)}/{len(fixture['expected_files'])} diff files")
-        if missing_markers:
-            flags.append(f"dropped {len(missing_markers)}/{len(fixture['expected_markers'])} changed hunks/markers")
+        fidelity = "preserves all files, hunk headers, and +/- lines (unchanged context signalled via `... (N unchanged)`)"
+        raw_files = parse_raw_unified_diff(raw_text)
+        if raw_files is None:
+            flags.append("failed to parse raw unified diff")
+        elif impl == "btk":
+            btk_files = parse_btk_diff(out_text)
+            if btk_files is None:
+                flags.append("malformed BTK diff output")
+            elif [f["path"] for f in btk_files] != [f["path"] for f in raw_files]:
+                flags.append("diff file list mismatch vs raw")
+            else:
+                for rf, bf in zip(raw_files, btk_files):
+                    if len(bf["hunks"]) != len(rf["hunks"]):
+                        flags.append(f"hunk count mismatch in {rf['path']} ({len(bf['hunks'])} != {len(rf['hunks'])})")
+                        break
+                    for rh, bh in zip(rf["hunks"], bf["hunks"]):
+                        if bh["header"] != rh["header"]:
+                            flags.append(f"hunk header mismatch in {rf['path']}")
+                            break
+                        if bh["changes"] != rh["changes"]:
+                            flags.append(f"changed +/- lines mismatch in {rf['path']}")
+                            break
+                        if bh["context_count"] != rh["context_count"]:
+                            flags.append(
+                                f"context line count mismatch in {rf['path']} "
+                                f"({bh['context_count']} != {rh['context_count']})"
+                            )
+                            break
+        else:
+            raw_paths = [f["path"] for f in raw_files]
+            raw_headers = [h["header"] for f in raw_files for h in f["hunks"]]
+            raw_changes = [ln for f in raw_files for h in f["hunks"] for ln in h["changes"]]
+            rtk_paths, rtk_headers, rtk_changes = parse_rtk_diff(out_text, fixture["expected_files"])
+            if set(rtk_paths) != set(raw_paths):
+                flags.append(f"dropped {len(set(raw_paths) - set(rtk_paths))}/{len(raw_paths)} diff files")
+            if len(rtk_headers) != len(raw_headers):
+                flags.append(f"hunk count mismatch ({len(rtk_headers)}/{len(raw_headers)})")
+            if rtk_changes != raw_changes:
+                flags.append(f"changed +/- lines mismatch ({len(rtk_changes)} vs {len(raw_changes)})")
 
     elif cmd_id == "git log":
+        fidelity = "preserves all commits, SHAs, ISO dates, authors, subjects; bodies summarized via `(+N body lines)`"
         commits = fixture["expected_commits"]
-        missing_shas = [c["sha"] for c in commits if c["sha"] not in out_text]
-        missing_subjs = [c["subject"] for c in commits if c["subject"] not in out_text]
-        if missing_shas:
-            flags.append(f"dropped {len(missing_shas)}/{len(commits)} commits (SHAs missing)")
-        elif missing_subjs:
-            flags.append(f"altered/truncated {len(missing_subjs)}/{len(commits)} commit subjects")
-        # Check whether commit refs/tags present in raw output were stripped
-        for marker in ("v0.2.0", "v0.1.0"):
-            if marker in raw_text and marker not in out_text:
-                flags.append(f"drops ref/tag '{marker}'")
-                break
-        if impl != "btk" and re.search(r"\(\d+\s+(seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\)", out_text):
-            flags.append("replaces absolute dates with relative timestamps")
+        if impl == "btk":
+            parsed = parse_btk_git_log(out_text)
+            if parsed is None:
+                flags.append("malformed BTK git log output")
+            elif len(parsed) != len(commits):
+                flags.append(f"commit count mismatch ({len(parsed)} != {len(commits)})")
+            else:
+                for exp, got in zip(commits, parsed):
+                    if got["sha"] != exp["sha"]:
+                        flags.append(f"SHA mismatch (got {got['sha']}, expected {exp['sha']})")
+                        break
+                    if got["date"] != exp["date"]:
+                        flags.append(f"ISO date mismatch on {exp['sha']} (got {got['date']}, expected {exp['date']})")
+                        break
+                    if got["author"] != exp["author"]:
+                        flags.append(f"author mismatch on {exp['sha']} (got {got['author']!r}, expected {exp['author']!r})")
+                        break
+                    if got["subject"] != exp["subject"]:
+                        flags.append(f"subject mismatch on {exp['sha']}")
+                        break
+                    if got["body_lines"] != exp["body_lines"]:
+                        flags.append(
+                            f"body-line count mismatch on {exp['sha']} "
+                            f"(got {got['body_lines']}, expected {exp['body_lines']})"
+                        )
+                        break
+        else:
+            missing_shas = [c["sha"] for c in commits if c["sha"] not in out_text]
+            missing_subjs = [c["subject"] for c in commits if c["subject"] not in out_text]
+            missing_authors = [c["author"] for c in commits if c["author"] not in out_text]
+            if missing_shas:
+                flags.append(f"dropped {len(missing_shas)}/{len(commits)} commits (SHAs missing)")
+            elif missing_subjs:
+                flags.append(f"altered/truncated {len(missing_subjs)}/{len(commits)} commit subjects")
+            if missing_authors:
+                flags.append(f"missing authors on {len(missing_authors)} commits")
+            for marker in ("v0.2.0", "v0.1.0"):
+                if marker in raw_text and marker not in out_text:
+                    flags.append(f"drops ref/tag '{marker}'")
+                    break
+            if re.search(r"\(\d+\s+(seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\)", out_text):
+                flags.append("replaces absolute dates with relative timestamps")
 
     elif cmd_id == "ls":
-        entries = fixture["expected_entries"]
-        missing = [e for e in entries if e not in out_text]
-        if missing:
-            flags.append(f"dropped {len(missing)}/{len(entries)} entries")
-        # Check whether `.` and `..` from `ls -la` were dropped
-        has_dot = any(re.search(r"(^|\s)\.$", ln) for ln in out_text.splitlines())
-        has_dotdot = any(re.search(r"(^|\s)\.\.$", ln) for ln in out_text.splitlines())
-        if not (has_dot and has_dotdot):
-            flags.append("omits '.' and/or '..' entries from `ls -la`")
-        if not any(" -> " in ln for ln in out_text.splitlines()):
-            flags.append("drops symlink targets (' -> ')")
+        fidelity = "preserves all entries (incl. `.`/`..`), kinds, exact sizes, and symlink targets (drops perms/owner/mtime)"
+        raw_rows = parse_raw_ls_long(raw_text)
+        if raw_rows is None:
+            flags.append("failed to parse raw ls -la output")
+        elif impl == "btk":
+            btk_rows = parse_btk_ls_long(out_text)
+            if btk_rows is None:
+                flags.append("malformed BTK ls -la output")
+            elif sorted(btk_rows) != sorted(raw_rows):
+                missing_n = len(set(raw_rows) - set(btk_rows))
+                extra_n = len(set(btk_rows) - set(raw_rows))
+                flags.append(f"ls entry/size/symlink mismatch vs raw (missing={missing_n}, altered/extra={extra_n})")
+        else:
+            entries = fixture["expected_entries"]
+            missing = [e for e in entries if e not in out_text]
+            if missing:
+                flags.append(f"dropped {len(missing)}/{len(entries)} entries")
+            has_dot = any(re.search(r"(^|\s)\.$", ln) for ln in out_text.splitlines())
+            has_dotdot = any(re.search(r"(^|\s)\.\.$", ln) for ln in out_text.splitlines())
+            if not (has_dot and has_dotdot):
+                flags.append("omits '.' and/or '..' entries from `ls -la`")
+            missing_links = [lk for lk in fixture["expected_symlinks"] if lk not in out_text]
+            if missing_links:
+                flags.append(f"missing/altered {len(missing_links)}/{len(fixture['expected_symlinks'])} symlink targets")
 
     elif cmd_id == "find":
+        fidelity = "lossless 1:1 path reconstruction (all paths preserved verbatim)"
         expected = set(fixture["expected_paths"])
         if impl == "btk":
             rec = reconstruct_btk_find(out_text)
-            if rec != expected:
-                missing_n = len(expected - (rec or set()))
-                flags.append(f"lossy find reconstruction (missing {missing_n}/{len(expected)})")
+            if rec is None:
+                flags.append("malformed BTK find output")
+            elif len(rec) != len(set(rec)):
+                flags.append("duplicate paths in BTK find output")
+            elif set(rec) != expected:
+                missing_n = len(expected - set(rec))
+                extra_n = len(set(rec) - expected)
+                flags.append(f"find path mismatch (missing={missing_n}, extra={extra_n})")
         else:
-            # rtk-oss uses compact directory grouping without `./` prefix; check each filename & subdir
             found_count = 0
             for full_p in expected:
                 rel = full_p[2:] if full_p.startswith("./") else full_p
@@ -764,19 +1157,24 @@ def audit_output(
                 flags.append(f"truncated/dropped {len(expected) - found_count}/{len(expected)} files")
 
     elif cmd_id in ("grep", "rg"):
-        expected_ids = fixture["expected_match_ids"]
-        if impl == "btk":
-            raw_rec = parse_raw_search(raw_text)
+        fidelity = "lossless 1:1 `(path, line, text)` reconstruction (all matches preserved verbatim)"
+        raw_rec = parse_raw_search(raw_text)
+        if raw_rec is None:
+            flags.append("failed to parse raw search output")
+        elif impl == "btk":
             btk_rec = reconstruct_btk_search(out_text)
-            if btk_rec != raw_rec:
-                flags.append("lossy search reconstruction vs raw")
+            if btk_rec is None:
+                flags.append("malformed BTK search output")
+            elif sorted(btk_rec) != sorted(raw_rec):
+                flags.append(f"search match mismatch vs raw (got {len(btk_rec)}, expected {len(raw_rec)})")
         else:
-            missing_ids = [mid for mid in expected_ids if mid not in out_text]
-            if missing_ids:
-                flags.append(f"truncated/dropped {len(missing_ids)}/{len(expected_ids)} match lines")
-            missing_files = [f for f in fixture["expected_files"] if f not in out_text]
-            if missing_files:
-                flags.append(f"dropped {len(missing_files)}/{len(fixture['expected_files'])} matching files")
+            rtk_rec = parse_raw_search(out_text)
+            if rtk_rec is None or sorted(rtk_rec) != sorted(raw_rec):
+                missing_ids = [mid for mid in fixture["expected_match_ids"] if mid not in out_text]
+                if missing_ids:
+                    flags.append(f"truncated/dropped {len(missing_ids)}/{len(fixture['expected_match_ids'])} match lines")
+                else:
+                    flags.append("altered search records vs raw")
 
     # Detect explicit truncation ellipses or raw-history recall hooks emitted by compressors
     if impl != "btk" and re.search(r"(\.\.\.\s*\+?\d+|\btruncated\b|\bmore (files|lines|matches|entries|commits)\b)", out_text, re.I):
@@ -788,7 +1186,8 @@ def audit_output(
         flags.append("unfiltered passthrough (0.0% saved) for standard `-rn`/`-n` flags")
 
     return {
-        "lossless": len(flags) == 0,
+        "ok": len(flags) == 0,
+        "fidelity": fidelity,
         "flags": flags,
     }
 
@@ -994,35 +1393,45 @@ def run_benchmark_suite(
 
             # Capture representative output once per tool for byte/token/integrity inspection
             captured: dict[str, RunMeasurement] = {}
+            exec_errors: dict[str, list[str]] = {t: [] for t in tools}
             for tool in tools:
-                captured[tool] = measure_once(
+                m = measure_once(
                     tool_argvs[tool], case.cwd, env, out_file, err_file, capture_bytes=True
                 )
+                captured[tool] = m
+                if m.exit_code != 0:
+                    exec_errors[tool].append(f"capture run exited {m.exit_code} (expected 0)")
 
             # Warm-up runs (randomized interleaved order)
-            for _ in range(warmup):
+            for w_idx in range(warmup):
                 order = list(tools)
                 rng.shuffle(order)
                 for tool in order:
-                    measure_once(tool_argvs[tool], case.cwd, env, out_file, err_file, capture_bytes=False)
+                    m = measure_once(tool_argvs[tool], case.cwd, env, out_file, err_file, capture_bytes=False)
+                    if m.exit_code != 0:
+                        exec_errors[tool].append(f"warmup #{w_idx + 1} exited {m.exit_code} (expected 0)")
 
             # Measured latency samples (randomized interleaved order per iteration; zero wrapper overhead)
             latencies: dict[str, list[float]] = {t: [] for t in tools}
-            for _ in range(samples):
+            for s_idx in range(samples):
                 order = list(tools)
                 rng.shuffle(order)
                 for tool in order:
                     m = measure_once(tool_argvs[tool], case.cwd, env, out_file, err_file, capture_bytes=False)
                     latencies[tool].append(m.elapsed_ms)
+                    if m.exit_code != 0:
+                        exec_errors[tool].append(f"sample #{s_idx + 1} exited {m.exit_code} (expected 0)")
 
             # Dedicated peak-RSS pass via external `time` (uncontaminated by Python/tiktoken RSS)
             rss_kib: dict[str, list[float]] = {t: [] for t in tools}
             if time_bin and time_flavor:
-                for _ in range(rss_samples_count):
+                for r_idx in range(rss_samples_count):
                     for tool in tools:
-                        val = measure_rss_kib_once(
+                        val, rss_rc = measure_rss_kib_once(
                             time_bin, time_flavor, tool_argvs[tool], case.cwd, env, out_file, err_file, rss_file
                         )
+                        if rss_rc != 0:
+                            exec_errors[tool].append(f"rss run #{r_idx + 1} exited {rss_rc} (expected 0)")
                         if val is not None:
                             rss_kib[tool].append(val)
 
@@ -1045,13 +1454,17 @@ def run_benchmark_suite(
                 med_rss_kib = statistics.median(rss_kib[tool]) if rss_kib[tool] else None
                 max_rss_kib = max(rss_kib[tool]) if rss_kib[tool] else None
 
-                audit = (
-                    {"lossless": True, "flags": []}
-                    if tool in ("raw", "btk_bypass")
-                    else audit_output(case.cmd_id, tool, case.fixture, raw_cap, cap)
-                )
-                if tool == "btk_bypass":
-                    bypass_flags: list[str] = []
+                if tool == "raw":
+                    raw_flags: list[str] = list(exec_errors[tool])
+                    if cap.stderr:
+                        raw_flags.append(f"unexpected stderr ({len(cap.stderr)}B)")
+                    audit = {
+                        "ok": len(raw_flags) == 0,
+                        "fidelity": "baseline raw command",
+                        "flags": raw_flags,
+                    }
+                elif tool == "btk_bypass":
+                    bypass_flags: list[str] = list(exec_errors[tool])
                     if cap.exit_code != raw_cap.exit_code:
                         bypass_flags.append(f"exit_code_diff ({cap.exit_code} != {raw_cap.exit_code})")
                     if cap.stdout != raw_cap.stdout and case.cmd_id != "rg":
@@ -1060,10 +1473,20 @@ def run_benchmark_suite(
                         bypass_flags.append("stdout_diff")
                     if cap.stderr != raw_cap.stderr:
                         bypass_flags.append("stderr_diff")
-                    audit = {"lossless": len(bypass_flags) == 0, "flags": bypass_flags}
+                    audit = {
+                        "ok": len(bypass_flags) == 0,
+                        "fidelity": "exact raw passthrough",
+                        "flags": bypass_flags,
+                    }
+                else:
+                    audit = audit_output(case.cmd_id, tool, case.fixture, raw_cap, cap)
+                    if exec_errors[tool]:
+                        audit["flags"].extend(exec_errors[tool])
+                        audit["ok"] = False
 
                 tool_summaries[tool] = {
                     "exit_code": cap.exit_code,
+                    "execution_errors": exec_errors[tool],
                     "bytes": out_bytes,
                     "byte_reduction_pct": savings_pct_or_none(raw_bytes, out_bytes),
                     "byte_reduction_display": format_savings(raw_bytes, out_bytes),
@@ -1096,10 +1519,34 @@ def run_benchmark_suite(
                 }
             )
 
-    return {
+    report: dict[str, Any] = {
         "metadata": meta,
         "results": results,
     }
+    failures = collect_benchmark_failures(report)
+    report["status"] = "PASS" if not failures else "FAIL"
+    report["failures"] = failures
+    return report
+
+
+def collect_benchmark_failures(report: dict[str, Any]) -> list[str]:
+    """Return every fatal execution error or raw/bypass/btk integrity failure in a benchmark report."""
+    failures: list[str] = []
+    for row in report.get("results", []):
+        cmd = row["command"]
+        tools = row["tools"]
+        for tool_name, summary in tools.items():
+            errs = summary.get("execution_errors", [])
+            if errs:
+                failures.append(f"{cmd} [{tool_name}]: execution error ({'; '.join(errs)})")
+            elif summary.get("exit_code", 0) != 0:
+                failures.append(f"{cmd} [{tool_name}]: unexpected exit code {summary['exit_code']}")
+            if tool_name in ("raw", "btk_bypass", "btk"):
+                audit = summary.get("audit", {})
+                if not audit.get("ok", False):
+                    flags = audit.get("flags", [])
+                    failures.append(f"{cmd} [{tool_name}]: audit failed ({'; '.join(flags) or 'unknown'})")
+    return failures
 
 
 # ---------------------------------------------------------------------------
@@ -1220,20 +1667,30 @@ def render_markdown(report: dict[str, Any]) -> str:
     # Table 3: Data-Integrity & Truncation Audit
     lines.append("### Data-Integrity, Truncation & Exit-Code Audit")
     lines.append("")
-    lines.append("| Command | Fixture | BTK Status | `rtk-oss` Status & Observed Differences |")
-    lines.append("| --- | --- | --- | --- |")
+    lines.append("| Command | Fixture | `btk bypass` | BTK Status & Fidelity | `rtk-oss` Status & Observed Differences |")
+    lines.append("| --- | --- | --- | --- | --- |")
     for r in rows:
         t = r["tools"]
+        byp_a = t["btk_bypass"]["audit"]
+        byp_note = "PASS" if byp_a["ok"] else "**FAIL**: " + "; ".join(byp_a["flags"])
         btk_a = t["btk"]["audit"]
-        btk_note = "PASS (lossless)" if btk_a["lossless"] else "FLAG: " + "; ".join(btk_a["flags"])
+        btk_note = f"PASS ({btk_a['fidelity']})" if btk_a["ok"] else "**FAIL**: " + "; ".join(btk_a["flags"])
         rtk = t.get("rtk_oss")
         if not rtk:
             rtk_note = "BLOCKED"
         else:
             rtk_a = rtk["audit"]
-            rtk_note = "PASS (no drop detected)" if rtk_a["lossless"] else "**FLAG**: " + "; ".join(rtk_a["flags"])
-        lines.append(f"| `{r['command']}` | {r['fixture']} | {btk_note} | {rtk_note} |")
+            rtk_note = "PASS (no drop detected)" if rtk_a["ok"] else "**FLAG**: " + "; ".join(rtk_a["flags"])
+        lines.append(f"| `{r['command']}` | {r['fixture']} | {byp_note} | {btk_note} | {rtk_note} |")
     lines.append("")
+
+    failures = collect_benchmark_failures(report)
+    if failures:
+        lines.append("### Benchmark Failures")
+        lines.append("")
+        for item in failures:
+            lines.append(f"- **FAIL**: {item}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1242,7 +1699,8 @@ def print_terminal_summary(report: dict[str, Any]) -> None:
     host = meta["host"]
     h = meta["harness"]
     sizes = meta["binary_sizes_bytes"]
-    print("=== BTK M3 Benchmark Summary ===")
+    status = report.get("status", "PASS" if not collect_benchmark_failures(report) else "FAIL")
+    print(f"=== BTK M3 Benchmark Summary ({status}) ===")
     print(f"Host: {host['os_pretty']} ({host['arch']}, {host['cpu']}, {host['cores']} cores, {host['ram_gib']} GiB)")
     print(f"Blood: {meta['blood_version']} | BTK: {meta['btk_version']} ({fmt_mib(sizes['btk'])})")
     print(f"RTK-OSS: {meta['rtk_version']} ({fmt_mib(sizes['rtk_oss'])}) | Tokenizer: {h['reference_tokenizer']}")
@@ -1256,6 +1714,7 @@ def print_terminal_summary(report: dict[str, Any]) -> None:
     for r in report["results"]:
         t = r["tools"]
         raw = t["raw"]
+        byp = t["btk_bypass"]
         btk = t["btk"]
         rtk = t.get("rtk_oss")
         btk_b = f"{btk['bytes']} ({btk['byte_reduction_display']})"
@@ -1267,9 +1726,13 @@ def print_terminal_summary(report: dict[str, Any]) -> None:
         )
         rtk_ms = f"{rtk['latency_median_ms']:.2f}" if rtk else "n/a"
         notes: list[str] = []
-        if not btk["audit"]["lossless"]:
-            notes.append("BTK:" + ",".join(btk["audit"]["flags"]))
-        if rtk and not rtk["audit"]["lossless"]:
+        if not raw["audit"]["ok"]:
+            notes.append("RAW:" + "; ".join(raw["audit"]["flags"]))
+        if not byp["audit"]["ok"]:
+            notes.append("BYPASS:" + "; ".join(byp["audit"]["flags"]))
+        if not btk["audit"]["ok"]:
+            notes.append("BTK:" + "; ".join(btk["audit"]["flags"]))
+        if rtk and not rtk["audit"]["ok"]:
             notes.append("RTK:" + "; ".join(rtk["audit"]["flags"]))
         note_str = " | ".join(notes) if notes else "OK"
         print(
@@ -1278,17 +1741,242 @@ def print_terminal_summary(report: dict[str, Any]) -> None:
         )
 
 
+def run_self_tests() -> int:
+    """Self-tests proving benchmark audits catch data corruption and execution/bypass failures fail cleanly."""
+    def _m(text: str, rc: int = 0, err: str = "") -> RunMeasurement:
+        return RunMeasurement(rc, 1.0, text.encode("utf-8"), err.encode("utf-8"))
+
+    # 1. git diff: removing deleted `-` lines or corrupting omitted-context count must FAIL audit.
+    raw_diff = (
+        "diff --git a/src/a.blood b/src/a.blood\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/a.blood\n"
+        "+++ b/src/a.blood\n"
+        "@@ -1,6 +1,6 @@ fn f()\n"
+        " ctx1\n"
+        " ctx2\n"
+        " ctx3\n"
+        "-old_line\n"
+        "+new_line\n"
+        " ctx4\n"
+    )
+    good_diff = (
+        "=== src/a.blood\n"
+        "@@ -1,6 +1,6 @@ fn f()\n"
+        "  ... (2 unchanged)\n"
+        " ctx3\n"
+        "-old_line\n"
+        "+new_line\n"
+        " ctx4\n"
+    )
+    diff_fx = {"expected_files": ["src/a.blood"], "expected_markers": []}
+    assert audit_output("git diff", "btk", diff_fx, _m(raw_diff), _m(good_diff))["ok"]
+    no_del_diff = good_diff.replace("-old_line\n", "")
+    assert not audit_output("git diff", "btk", diff_fx, _m(raw_diff), _m(no_del_diff))["ok"], (
+        "git diff audit must fail when deleted lines are removed"
+    )
+    bad_ctx_diff = good_diff.replace("... (2 unchanged)", "... (9 unchanged)")
+    assert not audit_output("git diff", "btk", diff_fx, _m(raw_diff), _m(bad_ctx_diff))["ok"], (
+        "git diff audit must fail when omitted context count is wrong"
+    )
+
+    # 2. ls -la: corrupting a file size or symlink target must FAIL audit.
+    raw_ls = (
+        "total 16\n"
+        "drwxr-xr-x 2 dev users 4096 Dec 30 12:00 .\n"
+        "drwxr-xr-x 3 dev users 4096 Dec 30 12:00 ..\n"
+        "-rw-r--r-- 1 dev users  297 Dec 30 12:00 component_01.blood\n"
+        "lrwxrwxrwx 1 dev users   18 Dec 30 12:00 alias_01.blood -> component_01.blood\n"
+    )
+    good_ls = (
+        "d 4096 .\n"
+        "d 4096 ..\n"
+        "- 297 component_01.blood\n"
+        "l 18 alias_01.blood -> component_01.blood\n"
+    )
+    ls_fx = {
+        "expected_entries": ["component_01.blood", "alias_01.blood"],
+        "expected_symlinks": ["alias_01.blood -> component_01.blood"],
+    }
+    assert audit_output("ls", "btk", ls_fx, _m(raw_ls), _m(good_ls))["ok"]
+    bad_size_ls = good_ls.replace("- 297 component_01.blood", "- 0 component_01.blood")
+    assert not audit_output("ls", "btk", ls_fx, _m(raw_ls), _m(bad_size_ls))["ok"], (
+        "ls audit must fail when a file size is corrupted"
+    )
+    bad_link_ls = good_ls.replace("-> component_01.blood", "-> wrong_target.blood")
+    assert not audit_output("ls", "btk", ls_fx, _m(raw_ls), _m(bad_link_ls))["ok"], (
+        "ls audit must fail when a symlink target is corrupted"
+    )
+
+    # 3. git log: removing or altering `(+N body lines)` count must FAIL audit.
+    raw_log = (
+        "commit 1234567890abcdef1234567890abcdef12345678\n"
+        "Author: Alice Chen <alice@example.com>\n"
+        "Date:   Fri Nov 20 14:15:00 2026 +0000\n\n"
+        "    feat(cli): update #01\n\n"
+        "    Body line 1.\n"
+        "    Body line 2.\n"
+    )
+    good_log = "1234567 2026-11-20 Alice Chen: feat(cli): update #01 (+2 body lines)\n"
+    log_fx = {
+        "expected_commits": [
+            {
+                "sha": "1234567",
+                "author": "Alice Chen",
+                "date": "2026-11-20",
+                "subject": "feat(cli): update #01",
+                "body_lines": 2,
+                "body_texts": ["Body line 1.", "Body line 2."],
+            }
+        ]
+    }
+    assert audit_output("git log", "btk", log_fx, _m(raw_log), _m(good_log))["ok"]
+    no_body_count = "1234567 2026-11-20 Alice Chen: feat(cli): update #01\n"
+    assert not audit_output("git log", "btk", log_fx, _m(raw_log), _m(no_body_count))["ok"], (
+        "git log audit must fail when body-line count marker is omitted"
+    )
+    wrong_body_count = "1234567 2026-11-20 Alice Chen: feat(cli): update #01 (+1 body line)\n"
+    assert not audit_output("git log", "btk", log_fx, _m(raw_log), _m(wrong_body_count))["ok"], (
+        "git log audit must fail when body-line count is wrong"
+    )
+
+    # 4. git status: altering a status code (M -> A) must FAIL audit.
+    raw_status = (
+        "On branch main\nChanges to be committed:\n\tmodified:   src/a.blood\n"
+        "Changes not staged for commit:\n\tmodified:   src/b.blood\n"
+        "Untracked files:\n\tnew.txt\n"
+    )
+    good_status = "branch: main\nstaged:\n  M src/a.blood\nunstaged:\n  M src/b.blood\nuntracked:\n  new.txt\n"
+    st_fx = {
+        "expected_paths": ["src/a.blood", "src/b.blood", "new.txt"],
+        "expected_branch": "main",
+        "expected_staged": {("M", "src/a.blood")},
+        "expected_unstaged": {("M", "src/b.blood")},
+        "expected_untracked": {"new.txt"},
+    }
+    assert audit_output("git status", "btk", st_fx, _m(raw_status), _m(good_status))["ok"]
+    bad_status = good_status.replace("  M src/a.blood", "  A src/a.blood")
+    assert not audit_output("git status", "btk", st_fx, _m(raw_status), _m(bad_status))["ok"], (
+        "git status audit must fail when status code is altered"
+    )
+
+    # 5. find & grep/rg: dangling header or altered line number must FAIL audit.
+    raw_find = "./src/a.blood\n./src/b.blood\n"
+    find_fx = {"expected_paths": ["./src/a.blood", "./src/b.blood"]}
+    assert audit_output("find", "btk", find_fx, _m(raw_find), _m("./src/:\n  a.blood\n  b.blood\n"))["ok"]
+    assert not audit_output("find", "btk", find_fx, _m(raw_find), _m("./src/:\n  a.blood\n  b.blood\n./empty/:\n"))["ok"]
+
+    raw_srch = "src/a.blood:8:hit one\nsrc/a.blood:19:hit two\n"
+    srch_fx = {"expected_files": ["src/a.blood"], "expected_match_ids": ["hit one", "hit two"]}
+    assert audit_output("grep", "btk", srch_fx, _m(raw_srch), _m("src/a.blood:\n  8:hit one\n  19:hit two\n"))["ok"]
+    assert not audit_output("grep", "btk", srch_fx, _m(raw_srch), _m("src/a.blood:\n  8:hit one\n  20:hit two\n"))["ok"]
+
+    # 6. Non-zero measured run exit & btk_bypass audit failure must produce report failures & non-zero exit.
+    synth_report = {
+        "metadata": {
+            "host": {"os": "Linux", "os_pretty": "Test", "kernel": "0", "arch": "x86_64", "cpu": "Test", "cores": 1, "ram_gib": 1.0},
+            "blood_version": "0.0.28",
+            "btk_version": "0.1.0",
+            "rtk_available": False,
+            "rtk_version": "BLOCKED",
+            "rtk_pinned_commit": RTK_PINNED_COMMIT,
+            "commands": {"git": "x", "rg": "x", "grep": "x", "ls": "x", "find": "x"},
+            "binary_sizes_bytes": {"btk": 100, "rtk_oss": None},
+            "harness": {
+                "python_version": "3",
+                "estimated_token_formula": EST_TOKEN_FORMULA,
+                "reference_tokenizer": "n/a",
+                "warmup_runs": 0,
+                "sample_runs": 1,
+                "order_seed": 42,
+                "rss_unit_note": "n/a",
+            },
+        },
+        "results": [
+            {
+                "command": "ls",
+                "argv": ["ls", "-la"],
+                "fixture": "test",
+                "tools": {
+                    "raw": {
+                        "exit_code": 0, "execution_errors": [], "bytes": 10, "byte_reduction_display": "0.0%",
+                        "est_tokens": 3, "est_token_reduction_display": "0.0%", "ref_tokens": None,
+                        "ref_token_reduction_display": "n/a", "latency_median_ms": 1.0, "latency_p95_ms": 1.0,
+                        "latency_delta_vs_raw_ms": 0.0, "rss_median_mib": None,
+                        "audit": {"ok": True, "fidelity": "baseline", "flags": []},
+                    },
+                    "btk_bypass": {
+                        "exit_code": 0, "execution_errors": [], "bytes": 10, "byte_reduction_display": "0.0%",
+                        "est_tokens": 3, "est_token_reduction_display": "0.0%", "ref_tokens": None,
+                        "ref_token_reduction_display": "n/a", "latency_median_ms": 1.0, "latency_p95_ms": 1.0,
+                        "latency_delta_vs_raw_ms": 0.0, "rss_median_mib": None,
+                        "audit": {"ok": False, "fidelity": "exact raw passthrough", "flags": ["stdout_diff"]},
+                    },
+                    "btk": {
+                        "exit_code": 0, "execution_errors": ["sample #1 exited 2 (expected 0)"], "bytes": 5,
+                        "byte_reduction_display": "50.0%", "est_tokens": 2, "est_token_reduction_display": "33.3%",
+                        "ref_tokens": None, "ref_token_reduction_display": "n/a", "latency_median_ms": 1.0,
+                        "latency_p95_ms": 1.0, "latency_delta_vs_raw_ms": 0.0, "latency_delta_vs_bypass_ms": 0.0,
+                        "rss_median_mib": None,
+                        "audit": {"ok": False, "fidelity": "test", "flags": ["sample #1 exited 2 (expected 0)"]},
+                    },
+                },
+            }
+        ],
+    }
+    fails = collect_benchmark_failures(synth_report)
+    assert any("btk_bypass" in f and "stdout_diff" in f for f in fails), f"missing bypass failure: {fails}"
+    assert any("sample #1 exited 2" in f for f in fails), f"missing sample exit failure: {fails}"
+    md = render_markdown(synth_report)
+    assert "### Benchmark Failures" in md and "**FAIL**" in md
+
+    # 7. Live end-to-end check: broken `--btk` binary returning exit 2 must cause bench.py to exit non-zero.
+    with tempfile.TemporaryDirectory(prefix="btk-bench-selftest-") as td:
+        bad_btk = Path(td) / "bad_btk.sh"
+        bad_btk.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        bad_btk.chmod(0o755)
+        md_path = Path(td) / "fail.md"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--warmup",
+                "0",
+                "--samples",
+                "1",
+                "--btk",
+                str(bad_btk),
+                "--rtk",
+                str(Path(td) / "no_rtk"),
+                "--markdown",
+                str(md_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, "bench.py must exit non-zero when btk fails"
+        assert md_path.is_file() and "### Benchmark Failures" in md_path.read_text(encoding="utf-8")
+
+    print("PASS bench.py self-tests (corrupted diff/ls/log/status/find/search audits + failed execution & bypass exit checks)")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="BTK reproducible M3 benchmark harness.")
     parser.add_argument("--warmup", type=int, default=3, help="Warm-up runs per tool/command (default: 3)")
     parser.add_argument("--samples", type=int, default=20, help="Measured samples per tool/command (default: 20)")
     parser.add_argument("--seed", type=int, default=42, help="PRNG seed for interleaved tool order (default: 42)")
     parser.add_argument("--quick", action="store_true", help="Short pass (warmup=1, samples=5) for local validation")
+    parser.add_argument("--self-test", action="store_true", help="Run negative audit & failure-exit self-tests and exit")
     parser.add_argument("--btk", default="build/btk", help="Path to btk binary")
     parser.add_argument("--rtk", default=".toolchain/rtk-oss/rtk", help="Path to pinned Apache-2.0 rtk-oss binary")
     parser.add_argument("--json", dest="json_out", help="Optional path to write full JSON report")
     parser.add_argument("--markdown", dest="md_out", help="Optional path to write Markdown report tables")
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_tests()
 
     warmup = 1 if args.quick else args.warmup
     samples = 5 if args.quick else args.samples
@@ -1319,10 +2007,11 @@ def main() -> int:
         out_p.write_text(render_markdown(report), encoding="utf-8")
         print(f"Wrote Markdown report: {out_p}")
 
-    # Fail if BTK itself failed lossless audit on any command
-    btk_failures = [r["command"] for r in report["results"] if not r["tools"]["btk"]["audit"]["lossless"]]
-    if btk_failures:
-        print(f"ERROR: BTK integrity audit flagged: {', '.join(btk_failures)}", file=sys.stderr)
+    failures = collect_benchmark_failures(report)
+    if failures:
+        print("ERROR: benchmark failed:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
         return 1
     return 0
 

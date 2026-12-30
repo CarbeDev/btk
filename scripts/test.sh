@@ -7,14 +7,6 @@ scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
 
 HOST_OS="$(uname -s)"
-IS_GNU_LS=0
-if ls --version >/dev/null 2>&1; then
-    IS_GNU_LS=1
-fi
-IS_GNU_GREP=0
-if grep --version 2>/dev/null | grep -qi GNU; then
-    IS_GNU_GREP=1
-fi
 
 byte_size() {
     wc -c <"$1" | tr -d '[:space:]'
@@ -32,6 +24,19 @@ run_with_mem_limit() {
 
 tmp=$(mktemp -d)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+
+# Probe actual tool flag capabilities rather than grepping version banners
+# (macOS BSD grep prints "BSD grep, GNU compatible" yet lacks --dereference-recursive).
+LS_HAS_LONG_SORT=0
+if ls --sort=size "$tmp" >/dev/null 2>&1; then
+    LS_HAS_LONG_SORT=1
+fi
+GREP_HAS_DEREF_REC=0
+printf 'probe\n' >"$tmp/grep_cap.txt"
+if grep --dereference-recursive -q probe "$tmp/grep_cap.txt" >/dev/null 2>&1; then
+    GREP_HAS_DEREF_REC=1
+fi
+rm -f "$tmp/grep_cap.txt"
 expect_status() {
     local expected=$1 actual=0
     shift
@@ -195,7 +200,7 @@ done
 mkdir -p "$tmp/m2_grep_R"
 ln -s /dev/stdin "$tmp/m2_grep_R/in"
 grep_r_flags=(-Rn)
-if [[ "$IS_GNU_GREP" -eq 1 ]]; then
+if [[ "$GREP_HAS_DEREF_REC" -eq 1 ]]; then
     grep_r_flags+=(--dereference-recursive)
 fi
 for rflag in "${grep_r_flags[@]}"; do
@@ -264,7 +269,7 @@ touch -t 202601010000 "$tmp/m2_sort/dir_alpha/small.txt"
 touch -t 202601020000 "$tmp/m2_sort/dir_beta/medium.txt"
 touch -t 202601030000 "$tmp/m2_sort/dir_alpha/big.txt"
 sort_flags=(-S -t -lS -lt)
-if [[ "$IS_GNU_LS" -eq 1 ]]; then
+if [[ "$LS_HAS_LONG_SORT" -eq 1 ]]; then
     sort_flags+=(--sort=size --sort=time)
 fi
 for sort_flag in "${sort_flags[@]}"; do
@@ -333,16 +338,23 @@ printf 'x\n' >"$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder/c"
 cmp -s "$tmp/raw_forged_tri_p0" "$tmp/btk_forged_tri_p0"
 
 # Regression: small `find` output under a massive parent directory (e.g. `/nix/store`) must NOT
-# scan the parent directory or OOM under `ulimit -v 8192`.
+# scan the parent directory or OOM under `ulimit -v 8192` on Linux.
 if [[ -d /nix/store ]]; then
     nix_p1="$(dirname "$(dirname "$(command -v find)")")"
     nix_p2="$(dirname "$(dirname "$(command -v rg)")")"
-    (ulimit -v 8192; find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/raw_nix_find" 2>"$tmp/raw_nix_find.err")
-    (ulimit -v 8192; build/btk find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/btk_nix_find" 2>"$tmp/btk_nix_find.err")
-    [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]]
-    grep -qF "$(basename "$nix_p1")" "$tmp/btk_nix_find"
-    grep -qF "$(basename "$nix_p2")" "$tmp/btk_nix_find"
-    [[ "$(byte_size "$tmp/btk_nix_find")" -lt "$(byte_size "$tmp/raw_nix_find")" ]]
+    if [[ "$nix_p1" == /nix/store/* && "$nix_p2" == /nix/store/* ]]; then
+        if [[ "$HOST_OS" == "Linux" ]]; then
+            (ulimit -v 8192; find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/raw_nix_find" 2>"$tmp/raw_nix_find.err")
+            (ulimit -v 8192; build/btk find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/btk_nix_find" 2>"$tmp/btk_nix_find.err")
+        else
+            find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/raw_nix_find" 2>"$tmp/raw_nix_find.err"
+            build/btk find "$nix_p1" "$nix_p2" -maxdepth 0 >"$tmp/btk_nix_find" 2>"$tmp/btk_nix_find.err"
+        fi
+        [[ ! -s "$tmp/raw_nix_find.err" && ! -s "$tmp/btk_nix_find.err" ]]
+        grep -qF "$(basename "$nix_p1")" "$tmp/btk_nix_find"
+        grep -qF "$(basename "$nix_p2")" "$tmp/btk_nix_find"
+        [[ "$(byte_size "$tmp/btk_nix_find")" -lt "$(byte_size "$tmp/raw_nix_find")" ]]
+    fi
 fi
 
 mkdir -p "$tmp/m2_forged_ls"
@@ -469,3 +481,7 @@ grep -qF 'needle row 150 b' "$tmp/out"
 echo 'PASS M2 unusual filenames, embedded-newline fail-closed, and large-output compression'
 
 tests/differential/run_conformance.sh
+
+if command -v python3 >/dev/null 2>&1; then
+    PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench.py --self-test
+fi
