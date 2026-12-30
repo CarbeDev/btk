@@ -13,10 +13,11 @@ BTK across M0–M4.
   and exits `125` without re-executing the command or returning partial output.
   Use `btk bypass <cmd> ...` for commands expected to emit more than 128 MiB on
   a single stream.
-- **8 MiB / 50,000-line M2 filter budget**: To prevent memory amplification,
-  `ls`, `find`, `grep`, and `rg` enforce a zero-allocation pre-split limit of
-  `8 MiB` and `50,000` newlines. Outputs above this threshold (but under
-  128 MiB) pass through verbatim with exit status preserved.
+- **8 MiB / 50,000-line filter budget**: To prevent memory amplification,
+  `ls`, `find`, `grep`, `rg`, `git show`, `git grep`, and `btk test` enforce a
+  zero-allocation pre-split limit of `8 MiB` and `50,000` newlines. Outputs
+  above this threshold (but under 128 MiB) pass through verbatim with exit
+  status preserved.
 
 ## 2. Filenames, Locales, and Input Formats
 
@@ -44,14 +45,20 @@ BTK across M0–M4.
   (e.g. `7:1/read_ahead_kb`, `report:7`), or non-empty `GREP_OPTIONS` /
   `RIPGREP_CONFIG_PATH` pass through unchanged.
 - **Binary, ANSI, CRLF, non-UTF-8, and non-zero outputs**: Any output
-  containing NUL (`0x00`), ESC (`0x1b`), CR (`\r`), or invalid UTF-8, or any
-  command exiting non-zero, falls back to exact original bytes.
+  containing NUL (`0x00`), ESC (`0x1b`), CR (`\r`), or invalid UTF-8 falls back
+  to exact original bytes. For colored test runners under `btk test`, set
+  `NO_COLOR=1` or disable color flags so plain output compresses cleanly (ANSI
+  escape output passes through verbatim). All read-only filters fall back on
+  non-zero exits; `btk test` intentionally filters plain `stdout` on both `0`
+  and non-zero normal exit codes (while falling back on signaled exits) so
+  failing test runs still drop passing-test noise while preserving 100% of
+  failure details, `stderr`, and the exact non-zero exit code.
 
 ## 3. Intentional Field Omissions (Signalled / Schema-Preserving Compression)
 
-BTK never drops files, entries, paths, commits, hunks, `+`/`-` diff lines, or
-search matches, but four filters intentionally omit verbose columns or
-boilerplate:
+BTK never drops files, entries, paths, commits, hunks, `+`/`-` diff lines,
+search matches, or test failures, but six filters intentionally omit verbose
+columns, passing-test lines, or boilerplate:
 
 - **`ls -l`**: Drops permission bits (retaining type character `-`/`d`/`l`/`p`/`s`),
   link count, owner, group, and modification timestamps (`total N` header
@@ -64,7 +71,14 @@ boilerplate:
   `... (N unchanged)` markers and drops `index <sha>..<sha>` lines. Compressed
   diffs are for human/agent reading, not direct `git apply`/`patch` input (use
   `btk bypass git diff`).
+- **`git show`**: Combines `git log` commit header/body summarization with
+  `git diff` context collapse. Use `btk bypass git show` when full commit
+  bodies, full hashes, or raw unified patches are needed.
 - **`git status`**: Strips Git instructional hint lines (`(use "git ...")`).
+- **`btk test`**: Omits strictly recognized passing-test lines (Cargo, Go `-v`,
+  TAP/Node, pytest `-v`, Jest/Vitest) behind an explicit
+  `[btk test: omitted N passing test lines]` summary while retaining all
+  failures, warnings, summaries, and `stderr`.
 
 ## 4. Signals and Exit Codes
 
@@ -105,6 +119,6 @@ boilerplate:
   caveats in [BENCHMARKS.md](BENCHMARKS.md).
 - **No persistence or configuration file**: BTK stores no raw command or output
   history and exposes no configuration file in M0–M4.
-- **Narrow command scope**: Only `git status`, `git diff`, `git log`, `ls`,
-  `find`, `grep`, and `rg` have filters; all other commands pass through
-  directly.
+- **Narrow command scope**: Only `git status`, `git diff`, `git log`,
+  `git show`, `git grep`, `ls`, `find`, `grep`, `rg`, and explicit
+  `btk test <cmd...>` have filters; all other commands pass through directly.

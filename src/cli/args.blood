@@ -2,11 +2,13 @@ namespace btk.cli
 
 pub const VERSION_LINE: str = "btk 0.1.0\n"
 
-pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass] <command> [args...]\n"
+pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass | test] <command> [args...]\n"
 
 pub const BYPASS_USAGE: str = "btk: bypass requires a command\nusage: btk bypass <command> [args...]\n"
 
-pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
+pub const TEST_USAGE: str = "btk: test requires a command\nusage: btk test <command> [args...]\n"
+
+pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk test <command> [args...]    Run test command (omit recognized passing-test lines)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  git show     (standard commit header + unified diff)\n  git grep     (line-numbered -n repository search)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n  test <cmd>   (fail-closed Cargo / Go / TAP / Node / pytest / Jest / Vitest passing-line filter)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
 
 /// Execution decision produced by CLI argument parsing.
 pub enum Dispatch {
@@ -151,6 +153,18 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
         }
         let rest = slice_tail(argv.view_of(), 1u64)
         return .Passthrough { argv: rest }
+    }
+    if first == "test" {
+        if argv.len() < 2u64 {
+            return .UsageError { message: TEST_USAGE }
+        }
+        let rest = slice_tail(argv.view_of(), 1u64)
+        return .Filtered {
+            filter: .TestRunner,
+            subcommand: "test",
+            subcommand_args: Vec.new(),
+            argv: rest,
+        }
     }
     if is_program_name(first, "git") {
         if classify_git(argv.view_of()) is .Some(m) {

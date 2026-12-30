@@ -76,9 +76,13 @@ expect_status 2
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 bypass
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 test
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 127 "$tmp/missing"
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
-echo 'PASS SIGTERM, usage, bare bypass, and missing executable'
+expect_status 127 test "$tmp/missing"
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+echo 'PASS SIGTERM, usage, bare bypass/test, and missing executable'
 
 expect_status 0 --help
 grep -q "BTK" "$tmp/out"
@@ -504,6 +508,153 @@ expect_status 0 rg -n needle "$tmp/m2_large"
 grep -qF 'needle row 1 a' "$tmp/out"
 grep -qF 'needle row 150 b' "$tmp/out"
 echo 'PASS M2 unusual filenames, embedded-newline fail-closed, and large-output compression'
+
+# --- Next command batch black-box CLI suites: git show, git grep, expanded rg/grep, btk test ---
+mkdir -p "$tmp/batch_repo/src" "$tmp/batch_exp/.git" "$tmp/batch_exp/sub"
+git -C "$tmp/batch_repo" init -q -b main
+git -C "$tmp/batch_repo" config user.name "Batch Tester"
+git -C "$tmp/batch_repo" config user.email "batch@example.com"
+printf 'context line 01 with enough text\ncontext line 02 with enough text\ncontext line 03 adjacent\nline 4\ncontext line 05 adjacent\ncontext line 06 with enough text\ncontext line 07 with enough text\n' >"$tmp/batch_repo/src/a.txt"
+printf 'needle alpha\nother\nneedle beta\n' >"$tmp/batch_repo/src/search.txt"
+printf 'needle gamma\nneedle delta\n' >"$tmp/batch_repo/src/other.txt"
+git -C "$tmp/batch_repo" add src/a.txt src/search.txt src/other.txt
+git -C "$tmp/batch_repo" commit -q -m "Base commit"
+printf 'context line 01 with enough text\ncontext line 02 with enough text\ncontext line 03 adjacent\nline 4 modified\ncontext line 05 adjacent\ncontext line 06 with enough text\ncontext line 07 with enough text\n' >"$tmp/batch_repo/src/a.txt"
+git -C "$tmp/batch_repo" commit -q -am $'Update alpha line 4\n\nExtra context body line 1\nExtra context body line 2'
+
+# 1. git show: commit compression, blob/flag passthrough, merge diff --cc passthrough, error exit 128.
+git -C "$tmp/batch_repo" show HEAD >"$tmp/raw_show"
+expect_status 0 git -C "$tmp/batch_repo" show HEAD
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_show")" ]] || fail_line "$LINENO"
+grep -qF 'Update alpha line 4 (+2 body lines)' "$tmp/out" || fail_line "$LINENO"
+grep -qF '=== src/a.txt' "$tmp/out" || fail_line "$LINENO"
+grep -qF -- '-line 4' "$tmp/out" || fail_line "$LINENO"
+grep -qF '+line 4 modified' "$tmp/out" || fail_line "$LINENO"
+grep -qF '  ... (2 unchanged)' "$tmp/out" || fail_line "$LINENO"
+
+git -C "$tmp/batch_repo" show HEAD:src/a.txt >"$tmp/raw_show_blob"
+expect_status 0 git -C "$tmp/batch_repo" show HEAD:src/a.txt
+cmp -s "$tmp/raw_show_blob" "$tmp/out" || fail_line "$LINENO"
+
+# Regression: a committed blob containing valid commit+diff text MUST pass through verbatim via `HEAD:<file>`.
+cp "$tmp/raw_show" "$tmp/batch_repo/src/saved_commit.txt"
+git -C "$tmp/batch_repo" add src/saved_commit.txt
+git -C "$tmp/batch_repo" commit -q -m "Add commit-shaped blob fixture"
+git -C "$tmp/batch_repo" show HEAD:src/saved_commit.txt >"$tmp/raw_show_commit_blob"
+expect_status 0 git -C "$tmp/batch_repo" show HEAD:src/saved_commit.txt
+cmp -s "$tmp/raw_show_commit_blob" "$tmp/out" || fail_line "$LINENO"
+
+for sflag in --stat --name-only --format=%H; do
+    git -C "$tmp/batch_repo" show "$sflag" HEAD >"$tmp/raw_show_flag"
+    expect_status 0 git -C "$tmp/batch_repo" show "$sflag" HEAD
+    cmp -s "$tmp/raw_show_flag" "$tmp/out" || fail_line "$LINENO"
+done
+
+# Create a resolved conflict merge commit whose `git show` emits `diff --cc`.
+git -C "$tmp/batch_repo" checkout -q -b side HEAD~2
+printf 'line 1\nline 2\nline 3\nline 4 side\nline 5\nline 6\nline 7\n' >"$tmp/batch_repo/src/a.txt"
+git -C "$tmp/batch_repo" commit -q -am "Side edit"
+git -C "$tmp/batch_repo" checkout -q main
+git -C "$tmp/batch_repo" merge side >/dev/null 2>&1 || true
+printf 'line 1\nline 2\nline 3\nline 4 merged\nline 5\nline 6\nline 7\n' >"$tmp/batch_repo/src/a.txt"
+git -C "$tmp/batch_repo" add src/a.txt
+git -C "$tmp/batch_repo" commit -q -m "Merge side"
+git -C "$tmp/batch_repo" show HEAD >"$tmp/raw_show_merge"
+grep -q '^diff --cc ' "$tmp/raw_show_merge" || fail_line "$LINENO"
+expect_status 0 git -C "$tmp/batch_repo" show HEAD
+cmp -s "$tmp/raw_show_merge" "$tmp/out" || fail_line "$LINENO"
+
+expect_status 128 git -C "$tmp/batch_repo" show nonexistent-ref
+[[ ! -s "$tmp/out" && -s "$tmp/err" ]] || fail_line "$LINENO"
+echo 'PASS git show compression, blob/stat/merge-cc passthrough, and exit 128'
+
+# 2. git grep: multi-file, single-file prefix preservation, rev-prefix passthrough, exit 1.
+git -C "$tmp/batch_repo" grep -n needle >"$tmp/raw_gg_multi"
+expect_status 0 git -C "$tmp/batch_repo" grep -n needle
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_gg_multi")" ]] || fail_line "$LINENO"
+grep -qxF 'src/search.txt:' "$tmp/out" || fail_line "$LINENO"
+grep -qxF '  1:needle alpha' "$tmp/out" || fail_line "$LINENO"
+grep -qxF '  3:needle beta' "$tmp/out" || fail_line "$LINENO"
+
+git -C "$tmp/batch_repo" grep -n needle src/search.txt >"$tmp/raw_gg_single"
+grep -q '^src/search.txt:1:needle alpha$' "$tmp/raw_gg_single" || fail_line "$LINENO"
+expect_status 0 git -C "$tmp/batch_repo" grep -n needle src/search.txt
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_gg_single")" ]] || fail_line "$LINENO"
+grep -qxF 'src/search.txt:' "$tmp/out" || fail_line "$LINENO"
+
+git -C "$tmp/batch_repo" grep -n needle HEAD >"$tmp/raw_gg_rev"
+expect_status 0 git -C "$tmp/batch_repo" grep -n needle HEAD
+cmp -s "$tmp/raw_gg_rev" "$tmp/out" || fail_line "$LINENO"
+
+for ggflag in -nh -nc; do
+    git -C "$tmp/batch_repo" grep "$ggflag" needle >"$tmp/raw_gg_flag"
+    expect_status 0 git -C "$tmp/batch_repo" grep "$ggflag" needle
+    cmp -s "$tmp/raw_gg_flag" "$tmp/out" || fail_line "$LINENO"
+done
+
+expect_status 1 git -C "$tmp/batch_repo" grep -n NO_SUCH_TOKEN_XYZ
+[[ ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+echo 'PASS git grep multi/single-file compression, rev/flag passthrough, and exit 1'
+
+# 3. Expanded rg and grep allowlists (--hidden/-g/--max-depth/-T and --exclude-dir/--include/-I).
+printf 'needle hidden 1\nneedle hidden 2\n' >"$tmp/batch_exp/.hidden.txt"
+printf 'needle git 1\nneedle git 2\n' >"$tmp/batch_exp/.git/ignored.txt"
+printf 'needle sub 1\nneedle sub 2\n' >"$tmp/batch_exp/sub/keep.txt"
+printf 'needle md 1\nneedle md 2\n' >"$tmp/batch_exp/sub/skip.md"
+
+rg -n --hidden -g '*.txt' --max-depth=2 needle "$tmp/batch_exp" | sort >"$tmp/raw_rg_exp"
+expect_status 0 rg -n --hidden -g '*.txt' --max-depth=2 needle "$tmp/batch_exp"
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_rg_exp")" ]] || fail_line "$LINENO"
+grep -qF '.hidden.txt:' "$tmp/out" || fail_line "$LINENO"
+! grep -qF 'skip.md' "$tmp/out" || fail_line "$LINENO"
+
+grep -rn --exclude-dir=.git --include='*.txt' -I needle "$tmp/batch_exp" >"$tmp/raw_grep_exp"
+expect_status 0 grep -rn --exclude-dir=.git --include='*.txt' -I needle "$tmp/batch_exp"
+[[ "$(byte_size "$tmp/out")" -lt "$(byte_size "$tmp/raw_grep_exp")" ]] || fail_line "$LINENO"
+! grep -qF '.git/ignored.txt' "$tmp/out" || fail_line "$LINENO"
+! grep -qF 'skip.md' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'keep.txt:' "$tmp/out" || fail_line "$LINENO"
+echo 'PASS expanded rg (--hidden/-g/--max-depth) and grep (--exclude-dir/--include/-I) allowlists'
+
+# 4. btk test <cmd...>: passing/failing compression, stderr + exit code preservation, fallback, exactly-once.
+expect_status 0 test sh -c '
+    echo once >>"$1"
+    printf "running 4 tests\n"
+    printf "test a::one ... ok\n"
+    printf "test a::two ... ok\n"
+    printf "test a::three ... ok\n"
+    printf "test a::four ... ok\n"
+    printf "test result: ok. 4 passed; 0 failed\n"
+' fixture "$tmp/test_once_cnt"
+echo once | cmp - "$tmp/test_once_cnt" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+! grep -qF 'test a::one ... ok' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'test result: ok. 4 passed; 0 failed' "$tmp/out" || fail_line "$LINENO"
+grep -qxF '[btk test: omitted 4 passing test lines]' "$tmp/out" || fail_line "$LINENO"
+
+expect_status 101 test sh -c '
+    printf "running 4 tests\n"
+    printf "test a::one ... ok\n"
+    printf "test a::two ... ok\n"
+    printf "test a::three ... ok\n"
+    printf "test a::broken ... FAILED\n"
+    printf "assertion failed: left == right\n"
+    printf "error: test failed\n" >&2
+    exit 101
+'
+! grep -qF 'test a::one ... ok' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'test a::broken ... FAILED' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'assertion failed: left == right' "$tmp/out" || fail_line "$LINENO"
+grep -qxF '[btk test: omitted 3 passing test lines]' "$tmp/out" || fail_line "$LINENO"
+printf 'error: test failed\n' | cmp - "$tmp/err" || fail_line "$LINENO"
+
+# Unrecognized output and ANSI colored output fall back verbatim.
+expect_status 0 test printf 'custom line 1\ncustom line 2\n'
+printf 'custom line 1\ncustom line 2\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+expect_status 0 test printf '\033[32mtest a::one ... ok\033[0m\n\033[32mtest a::two ... ok\033[0m\n'
+printf '\033[32mtest a::one ... ok\033[0m\n\033[32mtest a::two ... ok\033[0m\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+echo 'PASS btk test compression (exit 0 & 101), stderr/exit preservation, fallbacks, and exactly-once'
 
 tests/differential/run_conformance.sh
 

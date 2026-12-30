@@ -1,0 +1,15 @@
+namespace btk.filters.git
+
+/// Compresses line-numbered `git grep -n` output by grouping repeated repo file prefixes under
+/// `<path>:\n  <line>:<text>` via BTK's shared strict search grouper. Fails closed on rev-prefixed
+/// output (`<rev>:<path>:<line>:<text>`), colon-containing paths, unsupported flags, non-zero exit
+/// (`1` / `2` / `128`), CRLF, NUL/ANSI escapes, invalid UTF-8, over-budget output, or expansion.
+pub fn filter_grep(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    if !flags_supported(.Grep, input.args.view_of()) {
+        return .Passthrough { reason: .UnsupportedFlags }
+    }
+    btk.filters.search.filter_search_repo(input)
+}

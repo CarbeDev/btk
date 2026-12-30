@@ -637,6 +637,59 @@ priv fn read_validated_hunk(lines: [str], mut i: u64, counts: HunkCounts) -> Opt
     .Some(body)
 }
 
+/// Parses and emits a single validated `diff --git ` file section starting at `lines[i]`,
+/// advancing `i`. When `stop_on_blank_or_commit` is true (used by `git show`), header scanning
+/// also stops cleanly at a blank line or next `commit <hex>` boundary for metadata-only files.
+priv fn parse_and_emit_diff_file(
+    lines: [str],
+    mut i: u64,
+    mut out: std.text.Builder,
+    stop_on_blank_or_commit: bool,
+) -> std.Result<(), btk.filters.PassthroughReason> {
+    let n = lines.len
+    if i >= n || !lines[i].starts_with("diff --git ") {
+        return .Err(.UnsupportedFormat)
+    }
+    let header = new_diff_header(lines[i][11u64..lines[i].len()].clone())
+    i += 1u64
+    while i < n && !lines[i].starts_with("diff --git ") && !lines[i].starts_with("@@ ") {
+        if stop_on_blank_or_commit
+            && (lines[i].len() == 0u64 || parse_commit_line(lines[i]) is .Some { .. })
+        {
+            break
+        }
+        match process_header_line(mut header, lines[i]) {
+            .Consumed => i += 1u64,
+            .BinaryPatch => return .Err(.BinaryOrControl),
+            .Unsupported => return .Err(.UnsupportedFormat),
+        }
+    }
+    let hunk_count: u64 = 0u64
+    let file_hunks = std.text.Builder.new()
+    while i < n && lines[i].starts_with("@@ ") {
+        let counts = match parse_hunk_header(lines[i]) {
+            .Some(c) => c,
+            .None => return .Err(.UnsupportedFormat),
+        }
+        file_hunks.push_line(lines[i])
+        i += 1u64
+        let body = match read_validated_hunk(lines, mut i, counts) {
+            .Some(b) => b,
+            .None => return .Err(.UnsupportedFormat),
+        }
+        emit_hunk_body(mut file_hunks, body.view_of())
+        hunk_count += 1u64
+    }
+    if !reconcile_and_validate_header(mut header, hunk_count) {
+        return .Err(.UnsupportedFormat)
+    }
+    emit_file_header(mut out, header)
+    if hunk_count > 0u64 {
+        out.push_str(file_hunks.finish())
+    }
+    .Ok(())
+}
+
 /// Compresses standard unified `git diff` output while preserving file paths, mode/new/deleted/
 /// renamed/copied/binary markers, hunk headers, and every changed line. Fails closed on CRLF,
 /// combined/conflict diffs (`diff --cc` / `@@@`), malformed/oversized/context-only hunks,
@@ -666,42 +719,10 @@ pub fn filter_diff(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
     let file_count: u64 = 0u64
 
     while i < n {
-        if !lines[i].starts_with("diff --git ") {
-            return .Passthrough { reason: .UnsupportedFormat }
+        match parse_and_emit_diff_file(lines.view_of(), mut i, mut out, false) {
+            .Ok(_) => file_count += 1u64,
+            .Err(reason) => return .Passthrough { reason },
         }
-        let header = new_diff_header(lines[i][11u64..lines[i].len()].clone())
-        i += 1u64
-        while i < n && !lines[i].starts_with("diff --git ") && !lines[i].starts_with("@@ ") {
-            match process_header_line(mut header, lines[i]) {
-                .Consumed => i += 1u64,
-                .BinaryPatch => return .Passthrough { reason: .BinaryOrControl },
-                .Unsupported => return .Passthrough { reason: .UnsupportedFormat },
-            }
-        }
-        let hunk_count: u64 = 0u64
-        let file_hunks = std.text.Builder.new()
-        while i < n && lines[i].starts_with("@@ ") {
-            let counts = match parse_hunk_header(lines[i]) {
-                .Some(c) => c,
-                .None => return .Passthrough { reason: .UnsupportedFormat },
-            }
-            file_hunks.push_line(lines[i])
-            i += 1u64
-            let body = match read_validated_hunk(lines.view_of(), mut i, counts) {
-                .Some(b) => b,
-                .None => return .Passthrough { reason: .UnsupportedFormat },
-            }
-            emit_hunk_body(mut file_hunks, body.view_of())
-            hunk_count += 1u64
-        }
-        if !reconcile_and_validate_header(mut header, hunk_count) {
-            return .Passthrough { reason: .UnsupportedFormat }
-        }
-        emit_file_header(mut out, header)
-        if hunk_count > 0u64 {
-            out.push_str(file_hunks.finish())
-        }
-        file_count += 1u64
     }
 
     if file_count == 0u64 {

@@ -32,26 +32,29 @@ RTK_PASS=0 RTK_FAIL=0 RTK_UNSUP=0 RTK_BLOCKED=0
 BTK_PASS=0 BTK_FAIL=0
 
 # Per-command summary buckets (indexed arrays for Bash 3.2 compatibility on macOS).
-CMD_GROUPS=("git-status" "git-diff" "git-log" "ls" "find" "grep" "rg" "meta")
-GRP_RAW_PASS=(0 0 0 0 0 0 0 0)
-GRP_RAW_FAIL=(0 0 0 0 0 0 0 0)
-GRP_RTK_PASS=(0 0 0 0 0 0 0 0)
-GRP_RTK_FAIL=(0 0 0 0 0 0 0 0)
-GRP_RTK_UNSUP=(0 0 0 0 0 0 0 0)
-GRP_RTK_BLOCKED=(0 0 0 0 0 0 0 0)
-GRP_BTK_PASS=(0 0 0 0 0 0 0 0)
-GRP_BTK_FAIL=(0 0 0 0 0 0 0 0)
+CMD_GROUPS=("git-status" "git-diff" "git-log" "git-show" "git-grep" "ls" "find" "grep" "rg" "test" "meta")
+GRP_RAW_PASS=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_RAW_FAIL=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_RTK_PASS=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_RTK_FAIL=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_RTK_UNSUP=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_RTK_BLOCKED=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_BTK_PASS=(0 0 0 0 0 0 0 0 0 0 0)
+GRP_BTK_FAIL=(0 0 0 0 0 0 0 0 0 0 0)
 
 group_index() {
     case "$1" in
         git-status) echo 0 ;;
         git-diff)   echo 1 ;;
         git-log)    echo 2 ;;
-        ls)         echo 3 ;;
-        find)       echo 4 ;;
-        grep)       echo 5 ;;
-        rg)         echo 6 ;;
-        meta)       echo 7 ;;
+        git-show)   echo 3 ;;
+        git-grep)   echo 4 ;;
+        ls)         echo 5 ;;
+        find)       echo 6 ;;
+        grep)       echo 7 ;;
+        rg)         echo 8 ;;
+        test)       echo 9 ;;
+        meta)       echo 10 ;;
         *)
             echo "Unknown command group: $1" >&2
             exit 1
@@ -116,7 +119,7 @@ run_case() {
     record_status "$grp" raw "$raw_st"
 
     local rtk_st="BLOCKED"
-    if [[ "$rtk_mode" == "UNSUPPORTED" || "$rtk_mode" == "BYPASS" ]]; then
+    if [[ "$rtk_mode" == "UNSUPPORTED" || "$rtk_mode" == "BYPASS" || "$rtk_mode" == "TEST" ]]; then
         rtk_st="UNSUPPORTED"
     elif [[ "$RTK_AVAILABLE" -eq 1 ]]; then
         run_capture "$repo" "$case_dir/rtk.out" "$case_dir/rtk.err" "$case_dir/rtk.rc" "$RTK" "$@"
@@ -133,6 +136,8 @@ run_case() {
     local btk_cmd=("$BTK" "$@")
     if [[ "$rtk_mode" == "BYPASS" ]]; then
         btk_cmd=("$BTK" bypass "$@")
+    elif [[ "$rtk_mode" == "TEST" ]]; then
+        btk_cmd=("$BTK" test "$@")
     fi
     run_capture "$repo" "$case_dir/btk.out" "$case_dir/btk.err" "$case_dir/btk.rc" "${btk_cmd[@]}"
     local btk_rc btk_st="FAIL"
@@ -834,6 +839,121 @@ check_search_denied() {
     fi
 }
 
+# --- Next batch checkers: git show, git grep, expanded rg/grep, btk test ---
+
+check_show_commit() {
+    local impl="$1" repo="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    local sha
+    sha="$(git -C "$repo" rev-parse --short=7 HEAD)"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -q "$sha" "$out" || return 1
+    grep -q "Update alpha line 4" "$out" || return 1
+    grep -q "alpha.txt" "$out" || return 1
+    grep -q -- "-line 4" "$out" || return 1
+    grep -q -- "+line 4 changed" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        grep -qF "(+2 body lines)" "$out" || return 1
+        grep -qF "  ... (2 unchanged)" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_exact_passthrough() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6" raw_err="$7"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    if [[ "$impl" == "btk" ]]; then
+        cmp -s "$raw_out" "$out" || return 1
+        cmp -s "$raw_err" "$err" || return 1
+    fi
+}
+
+check_git_grep_single() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    if [[ "$impl" == "btk" ]]; then
+        compare_search_records "$raw_out" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 2 ]] || return 1
+        grep -q '^src/a.txt:1:alpha needle$' "$out" || return 1
+    fi
+}
+
+check_grep_expanded() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    ! grep -qF "ignored/skip.txt" "$out" || return 1
+    ! grep -qF "note.md" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        compare_search_records "$raw_out" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        grep -qF "keep.txt" "$out" || return 1
+    fi
+}
+
+check_rg_expanded() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF ".hidden.txt" "$out" || return 1
+    ! grep -qF "note.md" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        compare_search_records "$raw_out" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        compare_sorted_lines "$raw_out" "$out" || return 1
+    fi
+}
+
+check_test_cargo_pass() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    grep -qF "test result: ok. 4 passed; 0 failed" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        ! grep -qF "test mod::one ... ok" "$out" || return 1
+        grep -qxF "[btk test: omitted 4 passing test lines]" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_test_pytest_fail() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6" raw_err="$7"
+    [[ "$rc" -eq 1 ]] || return 1
+    grep -qF "tests/test_app.py::test_bad FAILED" "$out" || return 1
+    grep -qF "1 failed, 3 passed" "$out" || return 1
+    grep -qF "pytest stderr notice" "$err" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        ! grep -qF "test_one PASSED" "$out" || return 1
+        grep -qxF "[btk test: omitted 3 passing test lines]" "$out" || return 1
+        cmp -s "$raw_err" "$err" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_test_go_fail() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 1 && ! -s "$err" ]] || return 1
+    grep -qF -- "--- FAIL: TestBad (0.00s)" "$out" || return 1
+    grep -qF "ok  	example.com/other	0.002s" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        ! grep -qF -- "--- PASS: TestOne (0.00s)" "$out" || return 1
+        grep -qxF "[btk test: omitted 3 passing test lines]" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
+check_test_tap_fail() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 1 && ! -s "$err" ]] || return 1
+    grep -qF "not ok 4 - divides by zero" "$out" || return 1
+    grep -qF "# fail 1" "$out" || return 1
+    if [[ "$impl" == "btk" ]]; then
+        ! grep -qF "ok 1 - adds positive integers" "$out" || return 1
+        grep -qxF "[btk test: omitted 3 passing test lines]" "$out" || return 1
+        [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    fi
+}
+
 # Exactly-once execution verification for M1 Git filtered path (status, diff, log).
 run_exactly_once_git_case() {
     local id="git-exactly-once"
@@ -1025,6 +1145,20 @@ run_case git-log    "log-oneline"      fixture_log_repo           check_log_onel
 run_case git-log    "log-format"       fixture_log_repo           check_log_format       RUN    git log --format=%H
 run_case git-log    "log-unborn"       fixture_unborn_repo        check_log_unborn       RUN    git log
 
+# Next batch: git show cases
+run_case git-show   "show-commit"      fixture_show_repo          check_show_commit      RUN    git show HEAD
+run_case git-show   "show-blob"        fixture_show_repo          check_exact_passthrough UNSUPPORTED git show HEAD:alpha.txt
+run_case git-show   "show-stat"        fixture_show_repo          check_exact_passthrough RUN    git show --stat HEAD
+run_case git-show   "show-merge-cc"    fixture_show_merge_cc_repo check_exact_passthrough UNSUPPORTED git show HEAD
+run_case git-show   "show-invalid-ref" fixture_clean_repo         check_diff_invalid_ref RUN    git show nonexistent-ref
+
+# Next batch: git grep cases
+run_case git-grep   "git-grep-multi"   fixture_git_grep_repo      check_search_matches   UNSUPPORTED git grep -n needle
+run_case git-grep   "git-grep-single"  fixture_git_grep_repo      check_git_grep_single  UNSUPPORTED git grep -n needle src/a.txt
+run_case git-grep   "git-grep-rev"     fixture_git_grep_repo      check_exact_passthrough UNSUPPORTED git grep -n needle HEAD
+run_case git-grep   "git-grep-nomatch" fixture_git_grep_repo      check_search_nomatch   UNSUPPORTED git grep -n NO_MATCH_XYZ
+run_case git-grep   "git-grep-count"   fixture_git_grep_repo      check_exact_passthrough UNSUPPORTED git grep -nc needle
+
 # M2: ls cases
 run_case ls         "ls-long"          fixture_m2_tree            check_ls_long          RUN    ls -la src
 run_case ls         "ls-human"         fixture_m2_tree            check_ls_long          RUN    ls -lh src
@@ -1045,6 +1179,7 @@ run_case find       "find-error-denied" fixture_m2_denied_dir     check_find_den
 
 # M2: grep cases
 run_case grep       "grep-recursive"   fixture_m2_tree            check_search_matches   RUN    grep -rn needle .
+run_case grep       "grep-exclude-dir" fixture_m2_expanded_dir    check_grep_expanded    UNSUPPORTED grep -rn --exclude-dir=ignored --include=*.txt -I needle .
 run_case grep       "grep-nomatch"     fixture_m2_tree            check_search_nomatch   RUN    grep -rn NO_MATCH_XYZ .
 run_case grep       "grep-unusual"     fixture_m2_unusual_dir     check_search_unusual   RUN    grep -rn needle .
 run_case grep       "grep-large"       fixture_m2_large_dir       check_search_large     RUN    grep -rn needle src
@@ -1053,6 +1188,7 @@ run_case grep       "grep-error-denied" fixture_m2_denied_dir     check_search_d
 
 # M2: rg cases
 run_case rg         "rg-line-num"      fixture_m2_tree            check_search_matches   RUN    rg -n needle .
+run_case rg         "rg-hidden-glob"   fixture_m2_expanded_dir    check_rg_expanded      UNSUPPORTED rg -n --hidden -g *.txt --max-depth=3 needle .
 run_case rg         "rg-no-line-num"   fixture_m2_tree            check_rg_no_line_num   RUN    rg needle .
 run_case rg         "rg-colon-path"    fixture_m2_colon_dir       check_rg_colon_path    RUN    rg -n -g read_ahead_kb . .
 run_case rg         "rg-nomatch"       fixture_m2_tree            check_search_nomatch   RUN    rg -n NO_MATCH_XYZ .
@@ -1060,6 +1196,13 @@ run_case rg         "rg-unusual"       fixture_m2_unusual_dir     check_search_u
 run_case rg         "rg-large"         fixture_m2_large_dir       check_search_large     RUN    rg -n needle src
 run_case rg         "rg-json"          fixture_m2_tree            check_rg_json          RUN    rg --json needle .
 run_case rg         "rg-error-denied"  fixture_m2_denied_dir      check_search_denied    RUN    rg -n needle .
+
+# Next batch: btk test cases
+run_case test       "test-cargo-pass"  fixture_m2_empty_dir       check_test_cargo_pass  TEST   sh -c 'printf "running 4 tests\ntest mod::one ... ok\ntest mod::two ... ok\ntest mod::three ... ok\ntest mod::four ... ok\ntest result: ok. 4 passed; 0 failed\n"'
+run_case test       "test-pytest-fail" fixture_m2_empty_dir       check_test_pytest_fail TEST   sh -c 'printf "tests/test_app.py::test_one PASSED [ 25%%]\ntests/test_app.py::test_two PASSED [ 50%%]\ntests/test_app.py::test_three PASSED [ 75%%]\ntests/test_app.py::test_bad FAILED [100%%]\n=== 1 failed, 3 passed in 0.1s ===\n"; printf "pytest stderr notice\n" >&2; exit 1'
+run_case test       "test-go-fail"     fixture_m2_empty_dir       check_test_go_fail     TEST   sh -c 'printf "=== RUN   TestOne\n--- PASS: TestOne (0.00s)\n=== RUN   TestTwo\n--- PASS: TestTwo (0.00s)\n=== RUN   TestThree\n--- PASS: TestThree (0.00s)\n=== RUN   TestBad\n--- FAIL: TestBad (0.00s)\nFAIL\tok\nFAIL\texample.com/pkg\t0.010s\nok  \texample.com/other\t0.002s\n"; exit 1'
+run_case test       "test-tap-fail"    fixture_m2_empty_dir       check_test_tap_fail    TEST   sh -c 'printf "TAP version 13\nok 1 - adds positive integers\nok 2 - subtracts positive integers\nok 3 - multiplies positive integers\nnot ok 4 - divides by zero\n1..4\n# tests 4\n# pass 3\n# fail 1\n"; exit 1'
+run_case test       "test-unrecognized" fixture_m2_empty_dir      check_exact_passthrough TEST  sh -c 'printf "{\"passed\":4}\nplain line\n"'
 
 # bypass & exactly-once cases
 run_case meta       "bypass-git-status" fixture_dirty_repo        check_bypass_status    BYPASS git status

@@ -117,12 +117,16 @@ priv fn any_path_has_colon(paths: [str]) -> bool {
 
 /// Validates and groups line-numbered `path:line:text` search output.
 /// Fails closed if any line does not strictly match `<path>:<positive-digits>:<text>`, if
-/// `<path>` does not match explicit operands or starts with space, if `<text>` looks like a
-/// colon-path continuation, or if line numbers are not strictly increasing within a file.
-priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<str, Vec<str>>> {
+/// `<path>` starts with space (or fails explicit operand matching when `require_operands` is true),
+/// if `<text>` looks like a colon-path continuation, or if line numbers are not strictly increasing
+/// within a file.
+priv fn parse_line_oriented(
+    lines: [str],
+    operands: [str],
+    require_operands: bool,
+) -> Option<std.Map<str, Vec<str>>> {
     let groups: std.Map<str, Vec<str>> = std.Map.new()
     let last_line_no: std.Map<str, u64> = std.Map.new()
-    let operands = cfg.paths.view_of()
 
     for line in lines {
         if line.len() == 0u64 {
@@ -137,7 +141,10 @@ priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<s
         }
         // `line.byte(colon)` is ASCII `':'`, so both `colon` and `colon + 1` are UTF-8 boundaries.
         let path = line[0u64..colon].clone()
-        if path.byte(0u64) == ' ' || !btk.filters.path_matches_operands(path, operands) {
+        if path.byte(0u64) == ' ' {
+            return .None
+        }
+        if require_operands && !btk.filters.path_matches_operands(path, operands) {
             return .None
         }
         let rest = line[colon + 1u64..line.len()].clone()
@@ -222,6 +229,26 @@ priv fn parse_heading_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Ma
     .Some(groups)
 }
 
+priv fn emit_grouped_matches(
+    groups: std.Map<str, Vec<str>>,
+    orig_stdout: [u8],
+    orig_stderr: [u8],
+    capacity: u64,
+) -> btk.filters.FilterOutcome {
+    let out = std.text.Builder.with_capacity(capacity)
+    let keys = groups.keys_view()
+    let vals = groups.values_view()
+    for idx in 0u64..keys.len {
+        out.push_str(keys[idx])
+        out.push_str(":\n")
+        for item in vals[idx].view_of() {
+            out.push_str("  ")
+            out.push_line(item)
+        }
+    }
+    btk.filters.finalize_filtered(out.finish(), orig_stdout, orig_stderr)
+}
+
 /// Shared line-numbered search output compressor grouping matches under `<path>:\n  <line>:<text>`.
 /// Enforces pre-split memory budgets, strict line-number validation, and operand-prefix matching;
 /// fails closed on CRLF, NUL/ANSI escapes, invalid UTF-8, colon-ambiguous paths, or expansion.
@@ -256,25 +283,47 @@ pub fn filter_search(input: btk.filters.FilterInput, cfg: SearchConfig) -> btk.f
     let groups_opt = if cfg.use_heading {
         parse_heading_oriented(lines.view_of(), cfg)
     } else {
-        parse_line_oriented(lines.view_of(), cfg)
+        parse_line_oriented(lines.view_of(), cfg.paths.view_of(), true)
     }
     let groups = match groups_opt {
         .Some(g) => g,
         .None => return .Passthrough { reason: .UnsupportedFormat },
     }
+    emit_grouped_matches(groups, input.stdout.view_of(), input.stderr.view_of(), text.len())
+}
 
-    let out = std.text.Builder.with_capacity(text.len())
-    let keys = groups.keys_view()
-    let vals = groups.values_view()
-    for idx in 0u64..keys.len {
-        out.push_str(keys[idx])
-        out.push_str(":\n")
-        for item in vals[idx].view_of() {
-            out.push_str("  ")
-            out.push_line(item)
-        }
+/// Shared line-numbered repo search compressor (used by `git grep -n`) grouping strictly-validated
+/// `<path>:<line>:<text>` matches under `<path>:\n  <line>:<text>`. Rejects any colon-containing
+/// prefix (such as `<rev>:<path>:<line>:<text>` or colon filenames), CRLF, NUL/ANSI escapes,
+/// invalid UTF-8, over-budget output, or non-shrinking output.
+pub fn filter_search_repo(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
     }
-    btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    if !text.ends_with("\n") {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+
+    let empty_ops: Vec<str> = Vec.new()
+    let groups = match parse_line_oriented(lines.view_of(), empty_ops.view_of(), false) {
+        .Some(g) => g,
+        .None => return .Passthrough { reason: .UnsupportedFormat },
+    }
+    emit_grouped_matches(groups, input.stdout.view_of(), input.stderr.view_of(), text.len())
 }
 
 /// Host-boundary post-validation for rewritten search output: verifies via `lstat` that every

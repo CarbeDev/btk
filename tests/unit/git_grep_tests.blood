@@ -1,0 +1,134 @@
+namespace btk.tests
+
+priv fn git_grep_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "grep",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "git grep groups multi-file and single-file -n output under file headers" {
+    let multi = "src/cli/args.blood:3:pub const VERSION_LINE: str = \"btk 0.1.0\\n\"\nsrc/cli/args.blood:11:pub const HELP_TEXT: str = \"BTK\"\nsrc/filters/git/show.blood:9:pub fn filter_show(input: FilterInput)\nsrc/filters/git/show.blood:42:    commit_count += 1u64\n"
+    match btk.filters.git.filter_grep(git_grep_input(multi, ["-n", "pub"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < multi.len()
+            assert s == "src/cli/args.blood:\n  3:pub const VERSION_LINE: str = \"btk 0.1.0\\n\"\n  11:pub const HELP_TEXT: str = \"BTK\"\nsrc/filters/git/show.blood:\n  9:pub fn filter_show(input: FilterInput)\n  42:    commit_count += 1u64\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Single-file `git grep -E -i -n` still prefixes filename and compresses cleanly on >= 2 matches.
+    let single = "src/registry/registry.blood:5:pub enum FilterId {\nsrc/registry/registry.blood:16:pub fn resolve_git(subcommand: str, args: [str]) -> Option<FilterId> {\nsrc/registry/registry.blood:64:pub fn apply(id: FilterId, input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {\n"
+    match btk.filters.git.filter_grep(git_grep_input(single, ["-E", "-i", "-n", "filterid", "src/registry/registry.blood"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < single.len()
+            assert s.starts_with("src/registry/registry.blood:\n  5:pub enum FilterId {\n  16:")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git grep allowlist accepts safe flags and rejects unsafe or format-altering flags" {
+    assert btk.filters.git.flags_supported(.Grep, ["-n", "foo"])
+    assert btk.filters.git.flags_supported(.Grep, ["--line-number", "-i", "-E", "-w", "-v", "-I", "foo"])
+    assert btk.filters.git.flags_supported(.Grep, ["-nFi", "--cached", "--color=never", "--no-color", "-e", "foo", "--", "src/"])
+    assert btk.filters.git.flags_supported(.Grep, ["-n", "--regexp=foo", "--", "src/main.blood"])
+    assert btk.filters.git.flags_supported(.Grep, ["-n", "--regexp", "foo", "--", "-dash-file.txt"])
+
+    // Missing -n or missing pattern
+    assert !btk.filters.git.flags_supported(.Grep, ["foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--", "src/"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-e"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--regexp"])
+
+    // Format-altering, count/list, context, pager, boolean, and --no-index flags
+    assert !btk.filters.git.flags_supported(.Grep, ["-nh", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-h", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-c", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--count", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-l", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-L", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--files-with-matches", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-o", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-A", "2", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-B", "2", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-C", "2", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-p", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-W", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-z", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-f", "pats.txt"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--break", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--heading", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--column", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--threads", "2", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-O", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--open-files-in-pager", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--no-index", "foo", "a.txt"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-e", "a", "--and", "-e", "b"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--or", "-e", "a"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--not", "-e", "a"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "--color=always", "foo"])
+    assert !btk.filters.git.flags_supported(.Grep, ["-n", "-"])
+}
+
+test "git grep fails closed on rev prefixes, colon paths, non-zero exits, single-match expansion, CRLF, and ANSI" {
+    // Rev-prefixed output (`git grep -n pat HEAD -- path`)
+    let rev_out = "HEAD:src/a.txt:1:foo\nHEAD:src/a.txt:2:foo\n"
+    assert btk.filters.git.filter_grep(git_grep_input(rev_out, ["-n", "foo", "HEAD"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Numeric filename under rev prefix (`HEAD:42:1:foo`)
+    let rev_num = "HEAD:42:1:foo\nHEAD:42:2:foo\n"
+    assert btk.filters.git.filter_grep(git_grep_input(rev_num, ["-n", "foo", "HEAD"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Colon-containing repo paths
+    let colon_path = "report:7:1:foo\nreport:7:2:foo\n"
+    assert btk.filters.git.filter_grep(git_grep_input(colon_path, ["-n", "foo"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let colon_mid = "dir/c:1:d.txt:1:foo\ndir/c:1:d.txt:2:foo\n"
+    assert btk.filters.git.filter_grep(git_grep_input(colon_mid, ["-n", "foo"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Single match would expand (`a.txt:\n  1:foo\n` > `a.txt:1:foo\n`)
+    assert btk.filters.git.filter_grep(git_grep_input("a.txt:1:foo\n", ["-n", "foo"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .OutputExpanded }
+
+    // Non-zero exits (`1` no match, `2` error, `128` not a repo)
+    assert btk.filters.git.filter_grep(git_grep_input("", ["-n", "foo"], .Code { code: 1u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+    assert btk.filters.git.filter_grep(git_grep_input("", ["-n", "foo"], .Code { code: 2u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+    assert btk.filters.git.filter_grep(git_grep_input("", ["-n", "foo"], .Code { code: 128u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+
+    // CRLF and ANSI escape
+    assert btk.filters.git.filter_grep(git_grep_input("a.txt:1:foo\r\na.txt:2:foo\r\n", ["-n", "foo"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let ansi: Vec<u8> = Vec.new()
+    ansi.push(27u8)
+    ansi.push_bytes(b"[35msrc/a.txt:1:foo\nsrc/a.txt:2:foo\n")
+    let args: Vec<str> = Vec.new()
+    args.push("-n")
+    args.push("foo")
+    let ansi_in = btk.filters.FilterInput {
+        subcommand: "grep",
+        args,
+        stdout: ansi,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.git.filter_grep(ansi_in) == .Passthrough { reason: .BinaryOrControl }
+}

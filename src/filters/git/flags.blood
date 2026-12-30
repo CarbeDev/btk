@@ -1,14 +1,16 @@
 namespace btk.filters.git
 
-/// Supported Git subcommands for M1 filtering.
+/// Supported Git subcommands for filtering.
 @derive(std.Eq, std.Show, Copy)
 pub enum GitSubcommand {
     Status,
     Diff,
     Log,
+    Show,
+    Grep,
 }
 
-/// Parses a Git subcommand name supported by M1 filters.
+/// Parses a Git subcommand name supported by BTK filters.
 pub fn parse_subcommand(name: str) -> Option<GitSubcommand> {
     if name == "status" {
         .Some(.Status)
@@ -16,6 +18,10 @@ pub fn parse_subcommand(name: str) -> Option<GitSubcommand> {
         .Some(.Diff)
     } else if name == "log" {
         .Some(.Log)
+    } else if name == "show" {
+        .Some(.Show)
+    } else if name == "grep" {
+        .Some(.Grep)
     } else {
         .None
     }
@@ -28,6 +34,8 @@ pub fn flags_supported(sub: GitSubcommand, args: [str]) -> bool {
         .Status => status_flags_supported(args),
         .Diff => diff_flags_supported(args),
         .Log => log_flags_supported(args),
+        .Show => show_flags_supported(args),
+        .Grep => git_grep_flags_supported(args),
     }
 }
 
@@ -262,4 +270,166 @@ priv fn log_flags_supported(args: [str]) -> bool {
         return false
     }
     true
+}
+
+priv fn is_show_allowed_single(flag: str) -> bool {
+    flag == "-w"
+        || flag == "--ignore-all-space"
+        || flag == "-b"
+        || flag == "--ignore-space-change"
+        || flag == "--ignore-space-at-eol"
+        || flag == "--ignore-blank-lines"
+        || flag == "--ignore-cr-at-eol"
+        || flag == "--patience"
+        || flag == "--minimal"
+        || flag == "--histogram"
+        || flag == "-M"
+        || flag == "--find-renames"
+        || flag == "-C"
+        || flag == "--find-copies"
+        || flag == "--no-renames"
+        || flag == "--color=never"
+        || flag == "--no-color"
+        || flag == "--no-ext-diff"
+        || flag == "--decorate"
+        || flag == "--decorate=short"
+        || flag == "--decorate=full"
+        || flag == "--decorate=auto"
+        || flag == "--decorate=no"
+        || flag == "--no-decorate"
+}
+
+priv fn show_flags_supported(args: [str]) -> bool {
+    let i: u64 = 0u64
+    let after_sep = false
+    while i < args.len {
+        let a = args[i]
+        if a == "-" {
+            return false
+        }
+        if after_sep {
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_sep = true
+            i += 1u64
+            continue
+        }
+        if !a.starts_with("-") {
+            // Colon-bearing object selectors (`HEAD:file`, `:path`, `rev^{tree}:path`) address
+            // blobs or trees whose raw content could resemble commit/diff text; pass through.
+            if a.contains(":") {
+                return false
+            }
+            i += 1u64
+            continue
+        }
+        if a == "-U" {
+            if i + 1u64 >= args.len || !is_ascii_digits(args[i + 1u64]) {
+                return false
+            }
+            i += 2u64
+            continue
+        }
+        if is_show_allowed_single(a) || is_diff_allowed_attached(a) {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn is_allowed_git_grep_short_char(b: u8) -> bool {
+    b == 'n'
+        || b == 'i'
+        || b == 'E'
+        || b == 'F'
+        || b == 'w'
+        || b == 'v'
+        || b == 'I'
+}
+
+priv fn is_git_grep_allowed_single(flag: str) -> bool {
+    flag == "--ignore-case"
+        || flag == "--extended-regexp"
+        || flag == "--fixed-strings"
+        || flag == "--word-regexp"
+        || flag == "--invert-match"
+        || flag == "--color=never"
+        || flag == "--no-color"
+        || flag == "--cached"
+}
+
+priv fn git_grep_flags_supported(args: [str]) -> bool {
+    let has_line_number = false
+    let has_explicit_pattern = false
+    let has_positional_before_sep = false
+    let after_sep = false
+    let i: u64 = 0u64
+
+    while i < args.len {
+        let a = args[i]
+        if after_sep {
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            after_sep = true
+            i += 1u64
+            continue
+        }
+        if a == "-" {
+            return false
+        }
+        if a.starts_with("--") {
+            if a == "--line-number" {
+                has_line_number = true
+                i += 1u64
+            } else if is_git_grep_allowed_single(a) {
+                i += 1u64
+            } else if a == "--regexp" {
+                if i + 1u64 >= args.len {
+                    return false
+                }
+                has_explicit_pattern = true
+                i += 2u64
+            } else if a.starts_with("--regexp=") {
+                has_explicit_pattern = true
+                i += 1u64
+            } else {
+                return false
+            }
+            continue
+        }
+        if a.starts_with("-") {
+            if a == "-e" {
+                if i + 1u64 >= args.len {
+                    return false
+                }
+                has_explicit_pattern = true
+                i += 2u64
+                continue
+            }
+            if a.len() < 2u64 {
+                return false
+            }
+            for k in 1u64..a.len() {
+                let b = a.byte(k)
+                if !is_allowed_git_grep_short_char(b) {
+                    return false
+                }
+                if b == 'n' {
+                    has_line_number = true
+                }
+            }
+            i += 1u64
+            continue
+        }
+        has_positional_before_sep = true
+        i += 1u64
+    }
+
+    has_line_number && (has_explicit_pattern || has_positional_before_sep)
 }

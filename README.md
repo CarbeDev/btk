@@ -96,10 +96,13 @@ own user cache outside the checkout.
 build/btk git status
 build/btk git diff
 build/btk git log -n 5
+build/btk git show HEAD
+build/btk git grep -n pattern
 build/btk ls -la
 build/btk find src -type f
-build/btk grep -rn pattern src
-build/btk rg -n pattern src
+build/btk grep -rn --exclude-dir=.git pattern src
+build/btk rg -n --hidden -g '*.blood' pattern src
+build/btk test cargo test
 build/btk bypass git status
 build/btk --help
 build/btk --version
@@ -109,12 +112,15 @@ build/btk printf '%s\n' 'two words; echo INJECTED'
 `--help`/`-h` and `--version`/`-V` are recognized only as the first argument to
 `btk` and never swallow target command flags (for example, `btk git --help`
 and `btk ls --help` pass through directly). `btk bypass <cmd> [args...]` runs
-`<cmd>` directly via inherited streams without filtering.
+`<cmd>` directly via inherited streams without filtering. `btk test <cmd> [args...]`
+runs `<cmd>` directly once and filters only strictly recognized passing-test
+lines from plain `stdout` while preserving failures, `stderr`, and the exact
+exit code (both `0` and non-zero).
 
-Missing command input or bare `btk bypass` returns `2`, a missing executable
-returns `127`, and other process errors or unknown status return `125`. A
-signaled child yields `128` plus its signal number. BTK does not proxy signals
-sent solely to its PID on passthrough runs.
+Missing command input or bare `btk bypass` / `btk test` returns `2`, a missing
+executable returns `127`, and other process errors or unknown status return
+`125`. A signaled child yields `128` plus its signal number. BTK does not proxy
+signals sent solely to its PID on passthrough runs.
 
 ## Filter support matrix (M1 + M2)
 
@@ -164,6 +170,41 @@ re-executing the child.
     `-z`, `-p`/`--patch`, `-u`, `--graph`, `--stdin`, `--notes*`,
     `--show-signature`, `--date*`, `--abbrev-commit`, `--no-abbrev-commit`,
     `--color[=always|auto]`, `-h`/`--help`, and any other unrecognized flag.
+- **`git show`**:
+  - Supported: standard commit display (`git show`, `git show <rev>`,
+    `git show <rev> -- <paths>`), combining `git log` commit-header/body
+    summarization with `git diff` unified-diff context collapse. Allowlisted
+    flags: `-U <n>`/`-U<n>`/`--unified=<n>`, `-w`/`--ignore-all-space`,
+    `-b`/`--ignore-space-change`, `--ignore-space-at-eol`,
+    `--ignore-blank-lines`, `--ignore-cr-at-eol`, `-M*`/`--find-renames*`,
+    `-C*`/`--find-copies*`, `--no-renames`, `--no-ext-diff`, `--color=never`,
+    `--no-color`, `--patience`, `--minimal`, `--histogram`,
+    `--diff-algorithm=*`, `--decorate[=short|full|auto|no]`, `--no-decorate`.
+  - Passthrough: blob/tree/tag shows (e.g. `git show HEAD:README.md`), merge
+    commits emitting `diff --cc` or `diff --combined`, `--stat*`, `--numstat`,
+    `--shortstat`, `--name-only`, `--name-status`, `--format*`, `--pretty*`,
+    `--oneline`, `--raw`, `-s`/`--no-patch`, `--binary`, `-z`,
+    `--color=always|auto`, `--graph`, `--cc`/`-c`/`-m`, `--word-diff*`,
+    `--date*`, `--quiet`/`-q`, `-h`/`--help`, bare `-` (before or after `--`),
+    outputs exceeding the 8 MiB / 50,000-line budget, non-zero exits, and any
+    other unrecognized flag.
+- **`git grep`**:
+  - Supported: line-numbered (`-n`/`--line-number`) working-tree and `--cached`
+    repository searches with safe flags: `-i`/`--ignore-case`,
+    `-E`/`--extended-regexp`, `-F`/`--fixed-strings`, `-w`/`--word-regexp`,
+    `-v`/`--invert-match`, `-I`, `-e <PAT>`/`--regexp[= ]<PAT>`,
+    `--color=never`, `--no-color`, `--cached`, `--` pathspecs. Groups
+    strictly-validated `<path>:<line>:<text>` matches under
+    `<path>:\n  <line>:<text>` (including single-file repo searches, which
+    `git grep` always prefixes with filenames).
+  - Passthrough: searches without `-n`/`--line-number`, rev-prefixed output
+    (`<rev>:<path>:<line>:<text>`), colon-containing paths, `--no-index`,
+    `-h` (no filename), `-c`/`--count`, `-l`/`--files-with-matches`, `-L`,
+    `-o`, `-A`/`-B`/`-C`, `-p`, `-W`, `-z`, `-f`, `--break`, `--heading`,
+    `--column`, `--threads`, `-O`/`--open-files-in-pager`,
+    `--and`/`--or`/`--not`, bare `-`, outputs exceeding the 8 MiB /
+    50,000-line budget, non-zero exits (`1`/`2`/`128`), and any other
+    unrecognized flag.
 
 ### M2 System and search filters
 
@@ -217,7 +258,9 @@ re-executing the child.
     (`-H`/`--with-filename`, 2+ path operands, or a single verified directory
     with `-r`/`--recursive`), when `GREP_OPTIONS` is unset/empty, plus
     `-i`/`--ignore-case`, `-F`/`--fixed-strings`, `-E`/`--extended-regexp`,
-    `-w`/`--word-regexp`, `-v`/`--invert-match`, `-e <PAT>`/`--regexp[= ]<PAT>`,
+    `-w`/`--word-regexp`, `-v`/`--invert-match`, `-I`/
+    `--binary-files=without-match`, `-e <PAT>`/`--regexp[= ]<PAT>`,
+    `--exclude-dir[= ]<DIR>`, `--exclude[= ]<GLOB>`, `--include[= ]<GLOB>`,
     `--color=never`, `--colour=never`, `--`. Groups matches under
     `<path>:\n  <line>:<text>`.
   - Passthrough: ANY stdin/fd-reading invocation (no path operand, bare `-`
@@ -236,12 +279,15 @@ re-executing the child.
     non-stdin/fd path operand(s) where filename prefixes are guaranteed
     (`-H`/`--with-filename`, 2+ path operands, or a single verified directory),
     when `RIPGREP_CONFIG_PATH` is unset/empty, plus `-i`/`--ignore-case`,
-    `-S`/`--smart-case`, `-F`/`--fixed-strings`, `-w`/`--word-regexp`,
-    `-v`/`--invert-match`, `-e <PAT>`/`--regexp[= ]<PAT>`,
-    `-g <GLOB>`/`--glob[= ]<GLOB>`, `-t <TYPE>`/`--type[= ]<TYPE>`,
-    `--no-heading`, `--heading`, `--color=never`, `--`. Groups piped
-    `path:line:text` matches under `<path>:\n  <line>:<text>` and validates
-    `--heading` blocks safely.
+    `-S`/`--smart-case`, `-s`/`--case-sensitive`, `-F`/`--fixed-strings`,
+    `-w`/`--word-regexp`, `-v`/`--invert-match`, `-.`/`--hidden`,
+    `--no-ignore`, `--no-ignore-vcs`, `-e <PAT>`/`--regexp[= ]<PAT>`,
+    `-g <GLOB>`/`-g<GLOB>`/`--glob[= ]<GLOB>`,
+    `-t <TYPE>`/`-t<TYPE>`/`--type[= ]<TYPE>`,
+    `-T <TYPE>`/`-T<TYPE>`/`--type-not[= ]<TYPE>`,
+    `--max-depth[= ]<N>`, `--no-heading`, `--heading`, `--color=never`, `--`.
+    Groups piped `path:line:text` matches under `<path>:\n  <line>:<text>`
+    and validates `--heading` blocks safely.
   - Passthrough: ANY stdin/fd-reading invocation (`rg "pat"` with no path,
     bare `-` before or after `--`, `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`,
     `/dev/tty`, FIFOs/devices, symlinks to stdin/fd paths, `-f`/`--file*`),
@@ -254,6 +300,33 @@ re-executing the child.
     context flags, colon-ambiguous paths, outputs exceeding the 8 MiB /
     50,000-line budget, non-zero exits (`1` / `2`), and any other unrecognized
     flag.
+
+### Generic test runner filter (`btk test`)
+
+- **`btk test <command> [args...]`**:
+  - Supported: runs `<command> [args...]` directly once (zero shell
+    interpolation), captures `stdout` and `stderr` separately, preserves
+    `stderr` verbatim, and preserves the exact exit code. Filters `stdout` on
+    **both `0` and non-zero normal exit codes** (so failing test runs still
+    omit passing-test noise while keeping 100% of failure output, `stderr`,
+    and the failing exit code).
+  - Strictly recognized passing-test line formats:
+    - Cargo / Rust: `test <name> ... ok`
+    - Go verbose (`go test -v`): `--- PASS: <name> (<dur>)` (retains package
+      `ok  pkg ...` summaries and all `FAIL` lines)
+    - TAP / Node (`node --test`): `ok <digits> ...` (never `not ok` or `#`
+      diagnostics/directives) and indented `✔ <name>` / `✓ <name>` passing
+      lines
+    - Pytest verbose: `<node::id> PASSED` and `<node::id> PASSED [<pct>%]`
+    - Jest / Vitest: indented `✓ <name>` / `✔ <name>` passing lines
+  - Safety guard & fallback: never drops lines containing failure, error,
+    warning, panic, `not ok`, or `✖`/`✗`/`✕`/`×` markers. Appends an explicit
+    `[btk test: omitted N passing test lines]` summary line when `N > 0`.
+    Falls back to exact original `stdout` when 0 passing lines match, on
+    signaled exit, on ANSI escapes (run with `NO_COLOR=1` or plain output to
+    compress colored runners), NUL, CR, invalid UTF-8, >8 MiB / >50,000 lines,
+    or non-shrinking output. Bare `btk test` writes usage to `stderr` and
+    exits `2`.
 
 ## Benchmarks & cross-platform validation
 

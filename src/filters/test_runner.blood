@@ -1,0 +1,387 @@
+namespace btk.filters
+
+priv fn ascii_lower_copy(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn count_leading_spaces(s: str) -> u64 {
+    let k: u64 = 0u64
+    while k < s.len() && s.byte(k) == ' ' {
+        k += 1u64
+    }
+    k
+}
+
+priv fn strip_leading_spaces(s: str) -> str {
+    let k = count_leading_spaces(s)
+    s[k..s.len()].clone()
+}
+
+priv fn strip_leading_indent(s: str) -> str {
+    let k: u64 = 0u64
+    while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') {
+        k += 1u64
+    }
+    s[k..s.len()].clone()
+}
+
+/// Safety guard: any line containing failure, error, warning, panic, or failure-symbol markers
+/// must NEVER be dropped, even if it superficially resembles a passing-test line.
+priv fn has_danger_signal(line: str) -> bool {
+    if line.contains("✖")
+        || line.contains("✗")
+        || line.contains("✕")
+        || line.contains("×")
+    {
+        return true
+    }
+    let lower = ascii_lower_copy(line)
+    lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("warn")
+        || lower.contains("panic")
+        || lower.contains("not ok")
+}
+
+/// Cargo / Rust: `test <name> ... ok`
+priv fn is_cargo_passing(line: str) -> bool {
+    if !line.starts_with("test ") || !line.ends_with(" ... ok") || line.len() <= 12u64 {
+        return false
+    }
+    let name = line[5u64..line.len() - 7u64].trim()
+    name.len() > 0u64
+}
+
+/// Go verbose (`go test -v`): `[    ]--- PASS: <name> (<dur>)` (never package `ok  pkg ...` lines)
+priv fn is_go_passing(line: str) -> bool {
+    let trimmed = strip_leading_spaces(line)
+    if !trimmed.starts_with("--- PASS: ") || !trimmed.ends_with(")") || trimmed.len() <= 14u64 {
+        return false
+    }
+    let inner = trimmed[10u64..trimmed.len() - 1u64].clone()
+    let split_at: Option<u64> = .None
+    let j: u64 = 0u64
+    while j + 1u64 < inner.len() {
+        if inner.byte(j) == ' ' && inner.byte(j + 1u64) == '(' {
+            split_at = .Some(j)
+            break
+        }
+        j += 1u64
+    }
+    let sp = match split_at {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    if sp == 0u64 {
+        return false
+    }
+    let dur = inner[sp + 2u64..inner.len()].clone()
+    if dur.len() < 2u64 || !dur.ends_with("s") || !is_all_ascii(dur) {
+        return false
+    }
+    for k in 0u64..dur.len() {
+        let b = dur.byte(k)
+        if b >= '0' && b <= '9' {
+            return true
+        }
+    }
+    false
+}
+
+/// TAP / Node `node --test`: `[  ]ok <digits>[ ...]` (never `not ok`, never `#` diagnostics/directives)
+priv fn is_tap_ok_passing(line: str) -> bool {
+    let trimmed = strip_leading_spaces(line)
+    if !trimmed.starts_with("ok ") || trimmed.contains("#") {
+        return false
+    }
+    let at: u64 = 3u64
+    while at < trimmed.len() {
+        let b = trimmed.byte(at)
+        if b < '0' || b > '9' {
+            break
+        }
+        at += 1u64
+    }
+    if at == 3u64 {
+        return false
+    }
+    at == trimmed.len() || trimmed.byte(at) == ' '
+}
+
+/// Pytest verbose: `<node::id> PASSED` or `<node::id> PASSED   [ <pct>%]`
+priv fn is_pytest_passing(line: str) -> bool {
+    if !line.contains("::") {
+        return false
+    }
+    let pair = std.text.split_once(line, " PASSED") catch {
+        std.NotFound {} => return false,
+    }
+    if pair.before.trim().len() == 0u64 || !pair.before.contains("::") {
+        return false
+    }
+    let after = pair.after
+    if after.len() == 0u64 {
+        return true
+    }
+    if after.byte(0u64) != ' ' {
+        return false
+    }
+    let rest = strip_leading_spaces(after)
+    if !rest.starts_with("[") || !rest.ends_with("%]") || rest.len() < 4u64 {
+        return false
+    }
+    let pct = rest[1u64..rest.len() - 2u64].trim()
+    pct.len() >= 1u64 && pct.len() <= 3u64 && is_ascii_digits(pct)
+}
+
+/// Returns true when `line` contains a suite/file test-count summary such as `(12 tests)` or
+/// `(1 test)` so Vitest/Jest file summaries are never treated as individual passing test lines.
+priv fn has_test_count_summary(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if line.byte(i) == '(' {
+            let j = i + 1u64
+            while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' {
+                j += 1u64
+            }
+            if j > i + 1u64 && j < n {
+                // `line.byte(j)` is ASCII (loop stopped at non-digit); check `" test"` suffix safely.
+                if j + 5u64 <= n
+                    && line.byte(j) == ' '
+                    && line.byte(j + 1u64) == 't'
+                    && line.byte(j + 2u64) == 'e'
+                    && line.byte(j + 3u64) == 's'
+                    && line.byte(j + 4u64) == 't'
+                {
+                    if j + 5u64 < n && (line.byte(j + 5u64) == ')' || line.byte(j + 5u64) == 's' || line.byte(j + 5u64) == ' ') {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns true when the output contains recognizable Jest, Vitest, or Node `--test` spec
+/// framing lines, preventing arbitrary indented checkmark diagnostics from non-test tools
+/// from being dropped.
+priv fn has_checkmark_runner_context(lines: [str]) -> bool {
+    for line in lines {
+        let trimmed = strip_leading_spaces(line)
+        // Jest framing
+        if line.starts_with("PASS ")
+            || line.starts_with("FAIL ")
+            || line.starts_with("Test Suites: ")
+            || line.starts_with("Tests:")
+        {
+            return true
+        }
+        // Vitest framing (file summaries with `(N tests)`, `Test Files`, `Tests  `, `RUN  v`)
+        if trimmed.starts_with("Test Files ")
+            || trimmed.starts_with("Tests  ")
+            || line.starts_with(" RUN  ")
+            || line.starts_with(" ❯ ")
+            || ((line.starts_with(" ✓ ") || line.starts_with(" ✔ ")) && has_test_count_summary(line))
+        {
+            return true
+        }
+        // Node `--test` spec reporter framing (never match a bare `✖ ` line alone)
+        if trimmed.starts_with("▶ ")
+            || line.starts_with("ℹ tests ")
+            || line.starts_with("ℹ pass ")
+            || line.starts_with("ℹ fail ")
+            || line.starts_with("ℹ duration_ms ")
+            || trimmed == "✖ failing tests:"
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Jest / Vitest / Node spec reporter: individual passing test lines indented by at least 2 spaces
+/// (or a tab) starting with `✓ ` or `✔ `. Preserves 1-space Vitest file summaries (` ✓ file (N tests)`),
+/// any line containing a `(N tests)`/`(N test)` count summary, and arbitrary non-test checkmark lines
+/// when no Jest/Vitest/Node runner framing is present.
+priv fn is_checkmark_passing(line: str, allow_checkmarks: bool) -> bool {
+    if !allow_checkmarks {
+        return false
+    }
+    if !(line.starts_with("  ") || line.starts_with("\t")) {
+        return false
+    }
+    if has_test_count_summary(line) {
+        return false
+    }
+    let trimmed = strip_leading_indent(line)
+    if !trimmed.starts_with("✓ ") && !trimmed.starts_with("✔ ") {
+        return false
+    }
+    // Both `"✓ "` and `"✔ "` are 4 UTF-8 bytes (3-byte checkmark + 1-byte ASCII space).
+    if trimmed.len() <= 4u64 {
+        return false
+    }
+    trimmed[4u64..trimmed.len()].trim().len() > 0u64
+}
+
+priv fn is_passing_test_line(line: str, allow_checkmarks: bool) -> bool {
+    is_cargo_passing(line)
+        || is_go_passing(line)
+        || is_tap_ok_passing(line)
+        || is_pytest_passing(line)
+        || is_checkmark_passing(line, allow_checkmarks)
+}
+
+/// Returns true when `line` starts a sticky failure/diagnostic section whose subsequent lines
+/// must be preserved verbatim (Cargo `failures:` / `successes:` / `---- ... stdout|stderr ----`,
+/// pytest `=== FAILURES|ERRORS|warnings summary|short test summary info ===`, Jest
+/// `Summary of all failing tests`, and Vitest `⎯⎯⎯ Failed ...` banners).
+priv fn starts_sticky_diag_section(line: str) -> bool {
+    // Cargo failure / captured-output sections
+    if line == "failures:" || line == "successes:" {
+        return true
+    }
+    if line.starts_with("---- ") && (line.ends_with(" stdout ----") || line.ends_with(" stderr ----")) {
+        return true
+    }
+    // Pytest diagnostic / failure / summary sections
+    if line.starts_with("===") && line.ends_with("===") {
+        if line.contains(" FAILURES ")
+            || line.contains(" ERRORS ")
+            || line.contains(" warnings summary ")
+            || line.contains(" short test summary info ")
+        {
+            return true
+        }
+    }
+    // Jest final failure summary
+    if line == "Summary of all failing tests" {
+        return true
+    }
+    // Vitest failure / unhandled error banners
+    if line.starts_with("⎯⎯⎯")
+        && (line.contains("Failed Tests")
+            || line.contains("Failed Suites")
+            || line.contains("Unhandled Errors"))
+    {
+        return true
+    }
+    false
+}
+
+/// Returns true when `line` enters a Jest/Vitest per-file or per-test failure detail block.
+priv fn starts_jest_fail_block(line: str) -> bool {
+    line.starts_with("FAIL ")
+        || line.starts_with(" FAIL  ")
+        || line.starts_with("  ● ")
+        || line.starts_with("● ")
+}
+
+/// Generic fail-closed test runner stdout filter for `btk test <cmd...>`.
+/// Drops only strictly recognized passing-test lines (Cargo, Go `-v`, TAP / Node `--test`,
+/// pytest `-v`, Jest / Vitest), preserves all failure/diagnostic sections and suite/file
+/// summaries verbatim, never drops lines containing failure/error/warning/panic markers, and
+/// filters stdout on BOTH exit 0 and non-zero normal exit codes so failing runs keep 100% of
+/// failure output, stderr, and the exact exit code while omitting passing noise.
+/// Falls back to exact raw stdout if 0 passing lines match, on signaled exit, on NUL/ESC/CR/
+/// invalid UTF-8, on over-budget output (>8 MiB or >50,000 lines), or if output does not shrink.
+pub fn filter_test_runner(input: FilterInput) -> FilterOutcome {
+    match input.exit {
+        .Code { .. } => {},
+        .Signal { .. } | .Unknown => return .Passthrough { reason: .NonZeroExit },
+    }
+    if check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
+    }
+    if has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let text = match decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    if !text.ends_with("\n") {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+
+    let allow_checkmarks = has_checkmark_runner_context(lines.view_of())
+    let out = std.text.Builder.with_capacity(text.len())
+    let omitted: u64 = 0u64
+    let in_sticky_diag = false
+    let in_jest_fail_block = false
+    let in_tap_yaml = false
+    let tap_yaml_indent: u64 = 0u64
+
+    for line in lines {
+        if in_sticky_diag {
+            out.push_line(line)
+            continue
+        }
+        if in_tap_yaml {
+            out.push_line(line)
+            let sp = count_leading_spaces(line)
+            if sp == tap_yaml_indent && strip_leading_spaces(line) == "..." {
+                in_tap_yaml = false
+            }
+            continue
+        }
+        if starts_sticky_diag_section(line) {
+            in_sticky_diag = true
+            out.push_line(line)
+            continue
+        }
+        // TAP indented YAML diagnostic block (`  ---` ... `  ...`)
+        if line.starts_with("  ") && strip_leading_spaces(line) == "---" {
+            in_tap_yaml = true
+            tap_yaml_indent = count_leading_spaces(line)
+            out.push_line(line)
+            continue
+        }
+        if starts_jest_fail_block(line) {
+            in_jest_fail_block = true
+            out.push_line(line)
+            continue
+        }
+        if in_jest_fail_block {
+            if line.starts_with("PASS ") {
+                in_jest_fail_block = false
+                out.push_line(line)
+                continue
+            }
+            out.push_line(line)
+            continue
+        }
+
+        if !has_danger_signal(line) && is_passing_test_line(line, allow_checkmarks) {
+            omitted += 1u64
+        } else {
+            out.push_line(line)
+        }
+    }
+
+    if omitted == 0u64 {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    out.push_str("[btk test: omitted ")
+    out.push_u64(omitted)
+    out.push_line(" passing test lines]")
+    finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}

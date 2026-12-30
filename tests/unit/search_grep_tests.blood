@@ -90,6 +90,20 @@ test "grep rejects stdin traps, single-file no-filename mode, and unsupported fl
     assert btk.filters.search.grep_flags_supported(["-nH", "foo", "single.txt"])
     assert btk.filters.search.grep_flags_supported(["-niFw", "foo", "a.txt", "b.txt"])
     assert btk.filters.search.grep_flags_supported(["-rn", "--regexp=foo", "--color=never", "src"])
+    // Expanded grep allowlist flags
+    assert btk.filters.search.grep_flags_supported(["-rn", "--exclude-dir=.git", "--include=*.js", "-I", "foo", "."])
+    assert btk.filters.search.grep_flags_supported(["-rnI", "--exclude-dir", "node_modules", "--exclude", "*.lock", "--include", "*.blood", "--binary-files=without-match", "foo", "src"])
+    assert btk.filters.search.grep_flags_supported(["-rn", "--exclude=*.min.js", "foo", "."])
+    // Invalid / missing expanded flag arguments and rejected flags
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--exclude-dir"])
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--exclude-dir=", "foo", "."])
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--exclude"])
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--exclude=", "foo", "."])
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--include"])
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--include=", "foo", "."])
+    assert !btk.filters.search.grep_flags_supported(["-rn", "--binary-files=text", "foo", "."])
+    assert !btk.filters.search.grep_flags_supported(["-RnI", "foo", "."])
+    assert !btk.filters.search.grep_flags_supported(["-rI", "foo", "."])
 }
 
 test "grep fails closed on ambiguous colons, single-match expansion, CRLF, ANSI, invalid UTF-8, and non-zero exits" {
