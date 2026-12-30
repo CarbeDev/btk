@@ -17,7 +17,8 @@
 > Actions CI on **Linux `x86_64`** (`ubuntu-24.04`), **Linux `aarch64`**
 > (`ubuntu-24.04-arm`), and **macOS Apple Silicon (`darwin-arm64`, `macos-15`)**
 > in [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
-> on tag `v0.1.0` (and on `linux-x86_64` and `macos-arm64` in PR #6
+> on tag `v0.1.0` (build and the full test suite also passed on `linux-x86_64`
+> and `macos-arm64` in PR #6
 > [run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
 
 ## Reproduction
@@ -187,9 +188,10 @@ test harnesses are Bash 3.2 and BSD-userland compatible (no `declare -A`, POSIX
 
 > **Validation note**: Build, unit tests, black-box CLI checks, 3-way
 > differential conformance, and release packaging passed in GitHub Actions CI on
-> `macos-15` (`darwin-arm64`,
-> [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
-> and [PR #6 run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
+> `macos-15` (`darwin-arm64`) in
+> [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680);
+> build and the full test suite also passed on `macos-15` in
+> [PR #6 run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881).
 > The `@` extended-attribute and day-first locale passthrough rules below are
 > enforced by unit tests and fail-closed parser invariants (CI runs under
 > `LC_ALL=C` on temporary files without extended attributes). Benchmarks have

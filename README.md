@@ -268,7 +268,8 @@ release packaging passed in GitHub Actions CI across **Linux `x86_64`**
 (`ubuntu-24.04`), **Linux `aarch64`** (`ubuntu-24.04-arm`), and **macOS Apple
 Silicon (`darwin-arm64`, `macos-15`)** in
 [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
-on tag `v0.1.0` (and on `linux-x86_64` and `macos-arm64` in PR #6 CI
+on tag `v0.1.0` (build and the full test suite also passed on `linux-x86_64`
+and `macos-arm64` in PR #6 CI
 [run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
 Benchmarks in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) were measured only on
 **Linux `x86_64`** (Foundry / NixOS 26.05). Intel macOS (`x86_64`) is

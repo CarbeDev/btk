@@ -82,7 +82,8 @@ boilerplate:
   `macos-15`)** all passed build, unit tests, black-box CLI tests, 3-way
   differential conformance, and release packaging in GitHub Actions CI
   ([release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
-  on tag `v0.1.0`; `linux-x86_64` and `macos-arm64` also passed in PR #6
+  on tag `v0.1.0`; build and the full test suite also passed on `linux-x86_64`
+  and `macos-arm64` in PR #6
   [run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
 - **Benchmark coverage**: Performance, latency, RSS, and token benchmarks in
   [BENCHMARKS.md](BENCHMARKS.md) were measured only on **Linux `x86_64`**
