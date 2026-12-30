@@ -9,6 +9,7 @@ priv fn is_allowed_grep_short_char(b: u8) -> bool {
         || b == 'v'
         || b == 'H'
         || b == 'r'
+        || b == 'I'
 }
 
 /// Parses `grep` arguments against a strict conservative allowlist.
@@ -63,6 +64,7 @@ pub fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
                 || a == "--invert-match"
                 || a == "--color=never"
                 || a == "--colour=never"
+                || a == "--binary-files=without-match"
             {
                 i += 1u64
             } else if a == "--regexp" {
@@ -73,6 +75,21 @@ pub fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
                 i += 2u64
             } else if a.starts_with("--regexp=") {
                 has_explicit_pattern = true
+                i += 1u64
+            } else if a == "--exclude-dir" || a == "--exclude" || a == "--include" {
+                if i + 1u64 >= args.len || args[i + 1u64].len() == 0u64 {
+                    return .None
+                }
+                i += 2u64
+            } else if a.starts_with("--exclude-dir=") {
+                if a.len() <= 14u64 {
+                    return .None
+                }
+                i += 1u64
+            } else if a.starts_with("--exclude=") || a.starts_with("--include=") {
+                if a.len() <= 10u64 {
+                    return .None
+                }
                 i += 1u64
             } else {
                 return .None

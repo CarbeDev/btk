@@ -227,6 +227,97 @@ priv fn emit_commit(mut out: std.text.Builder, c: LogCommit) {
     out.push_str("\n")
 }
 
+/// Parses a single standard medium-format commit header and indented message block starting at
+/// `lines[i]`. Stops at the first non-blank, non-indented line (such as the next `commit <hex>`
+/// or `diff --git `) or EOF, advancing `i` past trailing blank lines.
+priv fn parse_medium_commit_block(lines: [str], mut i: u64) -> Option<LogCommit> {
+    let n = lines.len
+    if i >= n {
+        return .None
+    }
+    let head = match parse_commit_line(lines[i]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let commit = LogCommit {
+        short_hash: head.0,
+        refs: head.1,
+        merge_parents: "",
+        author: "",
+        date: "",
+        subject: "",
+        body_lines: 0u64,
+    }
+    let seen_merge = false
+    let seen_author = false
+    let seen_date = false
+    i += 1u64
+
+    while i < n && lines[i].len() > 0u64 {
+        let line = lines[i]
+        if line.starts_with("Merge: ") {
+            if seen_merge || seen_author || seen_date {
+                return .None
+            }
+            let mp = line[7u64..line.len()].trim()
+            if mp.len() == 0u64 {
+                return .None
+            }
+            commit.merge_parents = mp
+            seen_merge = true
+        } else if line.starts_with("Author: ") {
+            if seen_author || seen_date {
+                return .None
+            }
+            let auth = strip_author_email(line[8u64..line.len()].clone())
+            if auth.len() == 0u64 {
+                return .None
+            }
+            commit.author = auth
+            seen_author = true
+        } else if line.starts_with("Date:   ") {
+            if !seen_author || seen_date {
+                return .None
+            }
+            match format_compact_date(line[8u64..line.len()].clone()) {
+                .Some(d) => commit.date = d,
+                .None => return .None,
+            }
+            seen_date = true
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+
+    // Standard medium format requires Author, Date, and a blank separator line before message.
+    if !seen_author || !seen_date || i >= n || lines[i].len() != 0u64 {
+        return .None
+    }
+    i += 1u64
+
+    // Consume indented commit message lines and blank lines until the next unindented line or EOF.
+    while i < n {
+        let line = lines[i]
+        if line.starts_with("    ") {
+            let msg = line[4u64..line.len()].trim()
+            if msg.len() > 0u64 {
+                if commit.subject.len() == 0u64 {
+                    commit.subject = msg
+                } else {
+                    commit.body_lines += 1u64
+                }
+            }
+            i += 1u64
+        } else if line.len() == 0u64 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    .Some(commit)
+}
+
 /// Compresses standard default (medium) `git log` output into compact one-line commit records.
 /// Strictly requires `commit <40|64-hex>`, optional `Merge: `, required `Author: `, required
 /// strictly-validated `Date:   `, and a blank header/message separator; fails closed on
@@ -256,87 +347,9 @@ pub fn filter_log(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     let count: u64 = 0u64
 
     while i < n {
-        let head = match parse_commit_line(lines[i]) {
-            .Some(v) => v,
+        let commit = match parse_medium_commit_block(lines.view_of(), mut i) {
+            .Some(c) => c,
             .None => return .Passthrough { reason: .UnsupportedFormat },
-        }
-        let commit = LogCommit {
-            short_hash: head.0,
-            refs: head.1,
-            merge_parents: "",
-            author: "",
-            date: "",
-            subject: "",
-            body_lines: 0u64,
-        }
-        let seen_merge = false
-        let seen_author = false
-        let seen_date = false
-        i += 1u64
-
-        while i < n && lines[i].len() > 0u64 {
-            let line = lines[i]
-            if line.starts_with("Merge: ") {
-                if seen_merge || seen_author || seen_date {
-                    return .Passthrough { reason: .UnsupportedFormat }
-                }
-                let mp = line[7u64..line.len()].trim()
-                if mp.len() == 0u64 {
-                    return .Passthrough { reason: .UnsupportedFormat }
-                }
-                commit.merge_parents = mp
-                seen_merge = true
-            } else if line.starts_with("Author: ") {
-                if seen_author || seen_date {
-                    return .Passthrough { reason: .UnsupportedFormat }
-                }
-                let auth = strip_author_email(line[8u64..line.len()].clone())
-                if auth.len() == 0u64 {
-                    return .Passthrough { reason: .UnsupportedFormat }
-                }
-                commit.author = auth
-                seen_author = true
-            } else if line.starts_with("Date:   ") {
-                if !seen_author || seen_date {
-                    return .Passthrough { reason: .UnsupportedFormat }
-                }
-                match format_compact_date(line[8u64..line.len()].clone()) {
-                    .Some(d) => commit.date = d,
-                    .None => return .Passthrough { reason: .UnsupportedFormat },
-                }
-                seen_date = true
-            } else {
-                return .Passthrough { reason: .UnsupportedFormat }
-            }
-            i += 1u64
-        }
-
-        // Standard medium format requires Author, Date, and a blank separator line before message.
-        if !seen_author || !seen_date || i >= n || lines[i].len() != 0u64 {
-            return .Passthrough { reason: .UnsupportedFormat }
-        }
-        i += 1u64
-
-        // Consume indented commit message lines until the next commit header or EOF.
-        while i < n {
-            let line = lines[i]
-            if line.starts_with("    ") {
-                let msg = line[4u64..line.len()].trim()
-                if msg.len() > 0u64 {
-                    if commit.subject.len() == 0u64 {
-                        commit.subject = msg
-                    } else {
-                        commit.body_lines += 1u64
-                    }
-                }
-                i += 1u64
-            } else if line.len() == 0u64 {
-                i += 1u64
-            } else if parse_commit_line(line) is .Some { .. } {
-                break
-            } else {
-                return .Passthrough { reason: .UnsupportedFormat }
-            }
         }
         emit_commit(mut out, commit)
         count += 1u64

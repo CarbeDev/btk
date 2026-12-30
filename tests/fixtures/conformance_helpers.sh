@@ -172,3 +172,49 @@ fixture_m2_colon_dir() {
     printf '128\n' >"$dir/7:2/read_ahead_kb"
     printf '128\n128\n' >"$dir/a.txt"
 }
+
+fixture_show_repo() {
+    local dir="$1"
+    fixture_init_repo "$dir"
+    printf 'context line 01 with enough text\ncontext line 02 with enough text\ncontext line 03 adjacent\nline 4\ncontext line 05 adjacent\ncontext line 06 with enough text\ncontext line 07 with enough text\n' >"$dir/alpha.txt"
+    git -C "$dir" add alpha.txt
+    git -C "$dir" commit -q -m "Initial commit"
+    printf 'context line 01 with enough text\ncontext line 02 with enough text\ncontext line 03 adjacent\nline 4 changed\ncontext line 05 adjacent\ncontext line 06 with enough text\ncontext line 07 with enough text\n' >"$dir/alpha.txt"
+    GIT_AUTHOR_DATE="2026-12-30T11:30:00+00:00" GIT_COMMITTER_DATE="2026-12-30T11:30:00+00:00" \
+        git -C "$dir" commit -q -am $'Update alpha line 4\n\nBody detail 1\nBody detail 2'
+}
+
+fixture_show_merge_cc_repo() {
+    local dir="$1"
+    fixture_clean_repo "$dir"
+    git -C "$dir" checkout -q -b side
+    printf 'line 1\nline 2\nline 3\nline 4 side\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+    git -C "$dir" commit -q -am "Side edit"
+    git -C "$dir" checkout -q main
+    printf 'line 1\nline 2\nline 3\nline 4 main\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+    git -C "$dir" commit -q -am "Main edit"
+    git -C "$dir" merge side >/dev/null 2>&1 || true
+    printf 'line 1\nline 2\nline 3\nline 4 resolved\nline 5\nline 6\nline 7\n' >"$dir/alpha.txt"
+    git -C "$dir" add alpha.txt
+    git -C "$dir" commit -q -m "Resolve merge conflict"
+}
+
+fixture_git_grep_repo() {
+    local dir="$1"
+    fixture_init_repo "$dir"
+    mkdir -p "$dir/src/sub" "$dir/docs"
+    printf 'alpha needle\nbeta bar\ngamma needle baz\n' >"$dir/src/a.txt"
+    printf 'needle line 1\nother\nneedle line 3\n' >"$dir/src/sub/b.txt"
+    printf 'doc needle\ndoc second needle\n' >"$dir/docs/readme.md"
+    git -C "$dir" add src docs
+    git -C "$dir" commit -q -m "Seed search corpus"
+}
+
+fixture_m2_expanded_dir() {
+    local dir="$1"
+    mkdir -p "$dir/ignored" "$dir/sub"
+    printf 'needle hidden 1\nneedle hidden 2\n' >"$dir/.hidden.txt"
+    printf 'needle ignored 1\nneedle ignored 2\n' >"$dir/ignored/skip.txt"
+    printf 'needle sub 1\nneedle sub 2\n' >"$dir/sub/keep.txt"
+    printf 'needle md 1\nneedle md 2\n' >"$dir/sub/note.md"
+}

@@ -1,0 +1,70 @@
+namespace btk.filters.git
+
+/// Compresses standard `git show` commit output by combining compact commit header/body summary
+/// logic (shared with `git log`) and unified `diff --git` context collapse (shared with `git diff`).
+/// Fails closed on blob/tree/tag shows, combined merge diffs (`diff --cc` / `diff --combined`),
+/// binary patches, CRLF, NUL/ANSI escapes, invalid UTF-8, over-budget output, non-zero exit,
+/// unsupported flags, or non-shrinking output.
+pub fn filter_show(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
+    if !btk.filters.is_zero_exit(input.exit) {
+        return .Passthrough { reason: .NonZeroExit }
+    }
+    if !flags_supported(.Show, input.args.view_of()) {
+        return .Passthrough { reason: .UnsupportedFlags }
+    }
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
+    }
+    if btk.filters.has_cr(input.stdout.view_of()) {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    let text = match btk.filters.decode_plain_utf8(input.stdout.view_of()) {
+        .Ok(s) => s,
+        .Err(reason) => return .Passthrough { reason },
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return .Passthrough { reason: .EmptyOutput }
+    }
+
+    let out = std.text.Builder.with_capacity(text.len())
+    let n = lines.len()
+    let i: u64 = 0u64
+    let commit_count: u64 = 0u64
+
+    while i < n {
+        if commit_count > 0u64 {
+            out.push_str("\n")
+        }
+        let commit = match parse_medium_commit_block(lines.view_of(), mut i) {
+            .Some(c) => c,
+            .None => return .Passthrough { reason: .UnsupportedFormat },
+        }
+        emit_commit(mut out, commit)
+
+        let saw_diff = false
+        while i < n && lines[i].starts_with("diff --git ") {
+            match parse_and_emit_diff_file(lines.view_of(), mut i, mut out, true) {
+                .Ok(_) => saw_diff = true,
+                .Err(reason) => return .Passthrough { reason },
+            }
+        }
+
+        if i < n {
+            if saw_diff && lines[i].len() == 0u64 {
+                i += 1u64
+                if i >= n || !(parse_commit_line(lines[i]) is .Some { .. }) {
+                    return .Passthrough { reason: .UnsupportedFormat }
+                }
+            } else if !(parse_commit_line(lines[i]) is .Some { .. }) {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
+        }
+        commit_count += 1u64
+    }
+
+    if commit_count == 0u64 {
+        return .Passthrough { reason: .UnsupportedFormat }
+    }
+    btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}

@@ -147,6 +147,26 @@ test "rg rejects stdin traps and machine-readable or unsupported flags" {
     assert btk.filters.search.rg_flags_supported(["-n", "-e", "foo", "src"])
     assert btk.filters.search.rg_flags_supported(["-n", "src", "-e", "foo"])
     assert btk.filters.search.rg_flags_supported(["--line-number", "--glob=*.blood", "--type=rust", "--regexp=foo", "."])
+    // Expanded rg allowlist flags
+    assert btk.filters.search.rg_flags_supported(["-n", "--hidden", "-g", "*.blood", "foo", "src"])
+    assert btk.filters.search.rg_flags_supported(["-n", "-.", "--no-ignore", "--no-ignore-vcs", "-s", "foo", "src"])
+    assert btk.filters.search.rg_flags_supported(["-n.", "--case-sensitive", "-g*.blood", "-trust", "-Tmd", "--max-depth", "2", "foo", "src"])
+    assert btk.filters.search.rg_flags_supported(["-n", "-T", "json", "--type-not", "lock", "--type-not=md", "--max-depth=3", "foo", "src"])
+    // Invalid / missing expanded flag arguments and rejected flags
+    assert !btk.filters.search.rg_flags_supported(["-n", "-g"])
+    assert !btk.filters.search.rg_flags_supported(["-n", "-t"])
+    assert !btk.filters.search.rg_flags_supported(["-n", "-T"])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--type-not"])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--type-not=", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--glob=", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--type=", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--max-depth", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--max-depth=abc", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--max-depth=", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--no-color", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "-L", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["-n", "--follow", "foo", "."])
+    assert !btk.filters.search.rg_flags_supported(["--hidden", "foo", "."])
 }
 
 test "rg fails closed on non-zero exits, CRLF, invalid UTF-8, and handles 200-match large output" {

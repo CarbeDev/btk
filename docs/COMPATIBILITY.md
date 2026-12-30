@@ -19,10 +19,13 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
 | `git status` | Schema-preserving (strips hints) | Standard English long format + allowlisted flags | `--porcelain*`, `-s`, `-z`, `-b`, `-uall`, `-v`, non-English output, non-zero exit |
 | `git diff` | Signalled context collapse (`... (N unchanged)`) | Standard unified diff + allowlisted flags | `--name-only`, `--stat*`, `--numstat`, `--raw`, `--binary`, bare `-`, `diff --cc`, non-zero exit |
 | `git log` | Signalled body summary (`(+N body lines)`) | Standard medium format + allowlisted flags | `--oneline`, `--format*`, `--pretty*`, `-p`, `--graph`, `--stat*`, `--date*`, non-zero exit |
+| `git show` | Signalled commit summary + context collapse | Standard commit display + allowlisted flags | Blob/tree/tag shows (`HEAD:file`), merge `diff --cc`/`--combined`, `--stat*`, `--name-only`, `--format*`, `-s`, non-zero exit |
+| `git grep` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` working-tree / `--cached` repo search + allowlisted flags | Missing `-n`, rev-prefixed output (`HEAD:path:...`), colon paths, `-h`/`-c`/`-l`/`-A/-B/-C`/`--no-index`, exit `1`/`2`/`128` |
 | `ls` | Schema-preserving (`-l`) / prefix-grouped (`-1`) | Standard GNU/BSD `-l`/`-la`/`-lh`/`-lF` or multi-path single-column | Sort flags (`-S`, `-t`), `-l1`/`-1l`, `-i`, `-R`, `-Q`, `--zero`, env overrides, `@` xattr, >8 MiB / >50k lines |
 | `find` | Lossless 1:1 directory grouping (`dir/:\n  name`) | Pure read-only predicates (`-type f\|d\|l`, `-name`, `-maxdepth`, etc.) | Any side-effect/output action (`-exec`, `-delete`, `-print0`, `-printf`, `-ls`), >8 MiB / >50k lines |
-| `grep` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (`-r` dir, `-H`, or 2+ paths) | Stdin/fd paths, missing `-n`, single file without `-H`, `-R`, `-c`/`-l`/`-o`/`-A/-B/-C`, `GREP_OPTIONS`, colon paths, exit `1`/`2` |
-| `rg` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (dir, `-H`, or 2+ paths) | Stdin/fd paths, missing `-n`, single file without `-H`, `--json`, `-0`, `--vimgrep`, `-c`/`-l`/`-o`/`-A/-B/-C`, `RIPGREP_CONFIG_PATH`, colon paths, exit `1`/`2` |
+| `grep` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (`-r` dir, `-H`, or 2+ paths) + allowlisted flags (`--exclude-dir`, `--exclude`, `--include`, `-I`) | Stdin/fd paths, missing `-n`, single file without `-H`, `-R`, `-c`/`-l`/`-o`/`-A/-B/-C`, `GREP_OPTIONS`, colon paths, exit `1`/`2` |
+| `rg` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (dir, `-H`, or 2+ paths) + allowlisted flags (`--hidden`/`-.`, `--no-ignore*`, `-s`, `-g`/`-t`/`-T`, `--max-depth`) | Stdin/fd paths, missing `-n`, single file without `-H`, `--json`, `-0`, `--vimgrep`, `-c`/`-l`/`-o`/`-A/-B/-C`, `-L`/`--follow`, `RIPGREP_CONFIG_PATH`, colon paths, exit `1`/`2` |
+| `test <cmd...>` | Signalled passing-line omission (`[btk test: omitted N passing test lines]`) | Plain Cargo, Go `-v`, TAP/Node, pytest `-v`, or Jest/Vitest output (on **both `0` and non-zero** normal exit codes) | Unrecognized format (0 passing lines matched), ANSI escapes, CR/NUL/invalid UTF-8, signaled exit, >8 MiB / >50k lines, non-shrinking |
 | `bypass` | None (always passthrough) | Never | Always executes `<cmd> [args...]` directly with inherited streams |
 | All other commands | None (always passthrough) | Never | Always executes directly with inherited streams |
 
@@ -31,8 +34,8 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
 - `--help` / `-h` and `--version` / `-V` are handled only as the **first**
   argument to `btk`. Target flags such as `btk git --help` or `btk ls --help`
   pass through unchanged.
-- `btk` with no arguments or bare `btk bypass` writes usage to `stderr` and
-  exits `2`.
+- `btk` with no arguments or bare `btk bypass` / `btk test` writes usage to
+  `stderr` and exits `2`.
 - **Git global flags before the subcommand**:
   - Supported for filtering: `-C <dir>`, `--no-pager`.
   - Passthrough: `-c <k=v>`, `-p` / `--paginate`, `--git-dir`, `--work-tree`,
@@ -131,6 +134,66 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
   `tests/unit/cli_tests.blood`, and conformance cases `log-multi`, `log-n2`,
   `log-oneline`, `log-format`, `log-unborn`, `git-exactly-once`.
 
+### 3a. `git show`
+
+- **Compresses**:
+  - Standard commit display (`git show`, `git show <rev>`,
+    `git show <rev> -- <paths>`, multi-commit `git show <rev1> <rev2>`),
+    combining `git log` commit header/body summarization with `git diff`
+    unified-diff context collapse.
+  - Flags: `-U <n>` / `-U<n>` / `--unified=<n>`, `-w` / `--ignore-all-space`,
+    `-b` / `--ignore-space-change`, `--ignore-space-at-eol`,
+    `--ignore-blank-lines`, `--ignore-cr-at-eol`, `-M` / `-M<n>%` /
+    `--find-renames[=<n>%]`, `-C` / `-C<n>%` / `--find-copies[=<n>%]`,
+    `--no-renames`, `--no-ext-diff`, `--color=never`, `--no-color`,
+    `--patience`, `--minimal`, `--histogram`, `--diff-algorithm=*`,
+    `--decorate[=short|full|auto|no]`, `--no-decorate`.
+- **Passes through unchanged**:
+  - Blob, tree, and annotated-tag shows (e.g. `git show HEAD:README.md`,
+    `git show HEAD:src`, `git show v0.1.0`), merge commits emitting `diff --cc`
+    or `diff --combined`, `GIT binary patch`, CRLF/ANSI/non-UTF-8 output,
+    outputs exceeding 8 MiB / 50,000 lines, non-zero exit (e.g. exit `128`), or
+    non-shrinking output.
+  - Format-altering / machine-readable / summary flags: `--stat*`, `--numstat`,
+    `--shortstat`, `--name-only`, `--name-status`, `--format*`, `--pretty*`,
+    `--oneline`, `--raw`, `-s` / `--no-patch`, `--binary`, `-z`,
+    `--color=always|auto`, `--graph`, `--cc` / `-c` / `-m`, `--word-diff*`,
+    `--date*`, `--quiet` / `-q`, `-h` / `--help`, bare `-` (before or after
+    `--`), and any unrecognized flag.
+- **Known limitations**: Summarizes multi-line commit bodies behind
+  `(+N body line(s))` and collapses non-adjacent unchanged diff context behind
+  `... (N unchanged)`. Use `btk bypass git show` when full raw commit bodies or
+  raw patches are needed.
+- **Test coverage**: `tests/unit/git_show_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh`, and conformance cases
+  `show-commit`, `show-blob`, `show-stat`, `show-merge-cc`, `show-invalid-ref`.
+
+### 3b. `git grep`
+
+- **Compresses**:
+  - Line-numbered (`-n` / `--line-number`) working-tree and `--cached`
+    repository searches (including single-file repo searches, which `git grep`
+    always prefixes with filenames).
+  - Flags: `-i` / `--ignore-case`, `-E` / `--extended-regexp`, `-F` /
+    `--fixed-strings`, `-w` / `--word-regexp`, `-v` / `--invert-match`, `-I`,
+    `-e <PAT>` / `--regexp[= ]<PAT>`, `--color=never`, `--no-color`,
+    `--cached`, `--` pathspecs.
+  - Output format: lossless 1:1 grouping under `<path>:\n  <line>:<text>` using
+    BTK's shared strict `search/common.blood` validator.
+- **Passes through unchanged**:
+  - Searches without `-n` / `--line-number`, rev-prefixed output
+    (`<rev>:<path>:<line>:<text>`, e.g. `git grep -n pat HEAD`), colon-containing
+    paths, `--no-index`, `-h` (no filename), `-c` / `--count`, `-l` /
+    `--files-with-matches`, `-L`, `-o`, `-A` / `-B` / `-C`, `-p`, `-W`, `-z`,
+    `-f`, `--break`, `--heading`, `--column`, `--threads`, `-O` /
+    `--open-files-in-pager`, `--and` / `--or` / `--not`, bare `-`, outputs
+    exceeding 8 MiB / 50,000 lines, non-zero exits (`1` no match, `2` / `128`
+    error), or non-shrinking output.
+- **Test coverage**: `tests/unit/git_grep_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh`, and conformance cases
+  `git-grep-multi`, `git-grep-single`, `git-grep-rev`, `git-grep-nomatch`,
+  `git-grep-count`.
+
 ### 4. `ls`
 
 - **Compresses**:
@@ -215,7 +278,9 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
     - `-r` / `--recursive` with a single host-verified directory (`lstat`).
   - Additional allowlisted flags: `-i` / `--ignore-case`, `-F` /
     `--fixed-strings`, `-E` / `--extended-regexp`, `-w` / `--word-regexp`,
-    `-v` / `--invert-match`, `-e <PAT>` / `--regexp[= ]<PAT>`, `--color=never`,
+    `-v` / `--invert-match`, `-I` / `--binary-files=without-match`,
+    `-e <PAT>` / `--regexp[= ]<PAT>`, `--exclude-dir[= ]<DIR>`,
+    `--exclude[= ]<GLOB>`, `--include[= ]<GLOB>`, `--color=never`,
     `--colour=never`, `--`.
   - Requires `GREP_OPTIONS` to be unset or empty.
   - Output format: lossless 1:1 grouping under `<path>:\n  <line>:<text>`,
@@ -242,8 +307,8 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
   `/dev/stdin`/`/dev/fd/0`/`/proc/self/fd/0`, `-R`, `GREP_OPTIONS`, colon
   paths, single-file preservation, 60k-line `ulimit -v 262144` budget fallback,
   exit `1` / permission denied), and conformance cases `grep-recursive`,
-  `grep-nomatch`, `grep-unusual`, `grep-large`, `grep-count`,
-  `grep-error-denied`, `m2-exactly-once`.
+  `grep-recursive`, `grep-exclude-dir`, `grep-nomatch`, `grep-unusual`,
+  `grep-large`, `grep-count`, `grep-error-denied`, `m2-exactly-once`.
 
 ### 7. `rg` (ripgrep)
 
@@ -254,10 +319,13 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
     - 2+ verified regular file/directory paths, OR
     - A single host-verified directory (`lstat`).
   - Additional allowlisted flags: `-i` / `--ignore-case`, `-S` /
-    `--smart-case`, `-F` / `--fixed-strings`, `-w` / `--word-regexp`, `-v` /
-    `--invert-match`, `-e <PAT>` / `--regexp[= ]<PAT>`, `-g <GLOB>` /
-    `--glob[= ]<GLOB>`, `-t <TYPE>` / `--type[= ]<TYPE>`, `--no-heading`,
-    `--heading`, `--color=never`, `--`.
+    `--smart-case`, `-s` / `--case-sensitive`, `-F` / `--fixed-strings`,
+    `-w` / `--word-regexp`, `-v` / `--invert-match`, `-.` / `--hidden`,
+    `--no-ignore`, `--no-ignore-vcs`, `-e <PAT>` / `--regexp[= ]<PAT>`,
+    `-g <GLOB>` / `-g<GLOB>` / `--glob[= ]<GLOB>`,
+    `-t <TYPE>` / `-t<TYPE>` / `--type[= ]<TYPE>`,
+    `-T <TYPE>` / `-T<TYPE>` / `--type-not[= ]<TYPE>`,
+    `--max-depth[= ]<N>`, `--no-heading`, `--heading`, `--color=never`, `--`.
   - Requires `RIPGREP_CONFIG_PATH` to be unset or empty.
   - Output format: lossless 1:1 grouping under `<path>:\n  <line>:<text>`
     (also validates `--heading` blocks), verified on host via `lstat`.
@@ -285,10 +353,44 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
   `/dev/stdin`/`/dev/fd/0`/`/dev/fd/3`/`/proc/self/fd/0`, `RIPGREP_CONFIG_PATH`,
   colon paths, single-file preservation, 60k-line & >9 MiB `ulimit -v 262144`
   budget fallback, exit `1` / permission denied), and conformance cases
-  `rg-line-num`, `rg-no-line-num`, `rg-colon-path`, `rg-nomatch`, `rg-unusual`,
-  `rg-large`, `rg-json`, `rg-error-denied`, `m2-exactly-once`.
+  `rg-line-num`, `rg-hidden-glob`, `rg-no-line-num`, `rg-colon-path`,
+  `rg-nomatch`, `rg-unusual`, `rg-large`, `rg-json`, `rg-error-denied`,
+  `m2-exactly-once`.
 
-### 8. `bypass`
+### 8. `test <command> [args...]`
+
+- **Behavior**: `btk test <command> [args...]` executes `<command> [args...]`
+  directly once with zero shell interpolation, captures `stdout` and `stderr`
+  separately, preserves `stderr` verbatim, and preserves the exact child exit
+  code. Unlike read-only git/search filters, `btk test` filters `stdout` on
+  **both `0` and non-zero normal exit codes** so failing test runs drop passing
+  noise while preserving 100% of failure diagnostics, `stderr`, and the failing
+  exit code.
+- **Compresses** (strictly recognized passing-test line patterns only):
+  - Cargo / Rust: `test <name> ... ok`
+  - Go verbose (`go test -v`): `[    ]--- PASS: <name> (<dur>)` (retains
+    package summaries `ok  pkg ...` and all `FAIL` lines)
+  - TAP / Node (`node --test`): `[  ]ok <digits> ...` (never `not ok` or `#`
+    diagnostics/directives) and indented `✔ <name>` / `✓ <name>` passing lines
+  - Pytest verbose: `<node::id> PASSED` and `<node::id> PASSED [<pct>%]`
+  - Jest / Vitest: indented `✓ <name>` / `✔ <name>` passing lines
+  - Appends `[btk test: omitted N passing test lines]` at the end of filtered
+    `stdout`.
+- **Safety guard & passthrough**:
+  - Never drops any line containing `FAIL`, `ERROR`, `WARN`, `WARNING`,
+    `PANIC`, `not ok` (case-insensitive), or `✖`/`✗`/`✕`/`×`.
+  - Falls back to exact original `stdout` when 0 passing lines match
+    (unrecognized format), on signaled exit, on ANSI escapes (use `NO_COLOR=1`
+    or plain output when running colored test runners), NUL, CR, invalid UTF-8,
+    outputs exceeding 8 MiB / 50,000 lines, or non-shrinking output.
+- **Error case**: Bare `btk test` (no target command) prints usage to `stderr`
+  and exits `2`.
+- **Test coverage**: `tests/unit/test_runner_tests.blood`,
+  `tests/unit/cli_tests.blood`, `scripts/test.sh`, and conformance cases
+  `test-cargo-pass`, `test-pytest-fail`, `test-go-fail`, `test-tap-fail`,
+  `test-unrecognized`.
+
+### 9. `bypass`
 
 - **Behavior**: `btk bypass <command> [args...]` unconditionally executes
   `<command>` directly once via inherited `stdin`, `stdout`, and `stderr` with

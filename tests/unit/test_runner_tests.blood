@@ -1,0 +1,197 @@
+namespace btk.tests
+
+priv fn test_input(stdout: str, stderr: str, exit: std.sys.Exit) -> btk.filters.FilterInput {
+    btk.filters.FilterInput {
+        subcommand: "test",
+        args: Vec.new(),
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: btk.filters.str_to_bytes(stderr),
+        exit,
+    }
+}
+
+test "btk test omits Cargo passing lines on both exit 0 and failing exit 101 while keeping failures and stderr" {
+    let cargo_ok = "running 4 tests\ntest parser::test_alpha ... ok\ntest parser::test_beta ... ok\ntest parser::test_gamma ... ok\ntest parser::test_delta ... ok\n\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+    match btk.filters.filter_test_runner(test_input(cargo_ok, "", .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < cargo_ok.len()
+            assert !s.contains("test parser::test_alpha ... ok")
+            assert s.contains("running 4 tests\n")
+            assert s.contains("test result: ok. 4 passed;")
+            assert s.ends_with("[btk test: omitted 4 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let cargo_fail = "running 4 tests\ntest parser::test_alpha ... ok\ntest parser::test_beta ... ok\ntest parser::test_gamma ... ok\ntest parser::test_broken ... FAILED\n\nfailures:\n\n---- parser::test_broken stdout ----\nthread 'parser::test_broken' panicked at src/lib.rs:42:5:\nassertion failed: false\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored\n"
+    let stderr_msg = "error: test failed, to rerun pass `--lib`\n"
+    match btk.filters.filter_test_runner(test_input(cargo_fail, stderr_msg, .Code { code: 101u8 })) {
+        .Filtered { stdout, stderr } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            let e = std.text.from_utf8_slice(stderr.view_of())?
+            assert s.len() < cargo_fail.len()
+            assert !s.contains("test parser::test_alpha ... ok")
+            assert s.contains("test parser::test_broken ... FAILED\n")
+            assert s.contains("assertion failed: false\n")
+            assert s.contains("test result: FAILED. 3 passed; 1 failed; 0 ignored\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+            assert e == stderr_msg
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "btk test omits Go verbose PASS lines while keeping package ok summaries and FAIL lines" {
+    let go_out = "=== RUN   TestAlpha\n--- PASS: TestAlpha (0.00s)\n=== RUN   TestBeta\n=== RUN   TestBeta/sub_one\n    --- PASS: TestBeta/sub_one (0.00s)\n=== RUN   TestBeta/sub_two\n    --- PASS: TestBeta/sub_two (0.01s)\n--- PASS: TestBeta (0.01s)\n=== RUN   TestBroken\n    broken_test.go:12: expected 4, got 5\n--- FAIL: TestBroken (0.00s)\nFAIL\nFAIL\tgithub.com/example/pkg\t0.015s\nok  \tgithub.com/example/other\t0.003s\n"
+    match btk.filters.filter_test_runner(test_input(go_out, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < go_out.len()
+            assert !s.contains("--- PASS: TestAlpha (0.00s)")
+            assert !s.contains("--- PASS: TestBeta/sub_one (0.00s)")
+            assert s.contains("broken_test.go:12: expected 4, got 5\n")
+            assert s.contains("--- FAIL: TestBroken (0.00s)\n")
+            assert s.contains("FAIL\tgithub.com/example/pkg\t0.015s\n")
+            assert s.contains("ok  \tgithub.com/example/other\t0.003s\n")
+            assert s.ends_with("[btk test: omitted 4 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "btk test omits TAP and Node passing lines while preserving not ok, # diagnostics, and failures" {
+    let tap_out = "TAP version 13\nok 1 - adds positive numbers\nok 2 - subtracts positive numbers\nok 3 - multiplies positive numbers\nok 4 - skipped case # SKIP platform unsupported\nnot ok 5 - divides by zero\n  ---\n  message: expected infinity\n  ...\n1..5\n# tests 5\n# pass 3\n# fail 1\n"
+    match btk.filters.filter_test_runner(test_input(tap_out, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < tap_out.len()
+            assert !s.contains("ok 1 - adds positive numbers")
+            assert !s.contains("ok 2 - subtracts positive numbers")
+            assert s.contains("ok 4 - skipped case # SKIP platform unsupported\n")
+            assert s.contains("not ok 5 - divides by zero\n")
+            assert s.contains("# tests 5\n# pass 3\n# fail 1\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let node_spec = "▶ math suite\n  ✔ adds numbers (0.42ms)\n  ✔ subtracts numbers (0.18ms)\n  ✔ multiplies numbers (0.21ms)\n  ✖ divides by zero (0.55ms)\nℹ tests 4\nℹ pass 3\nℹ fail 1\n"
+    match btk.filters.filter_test_runner(test_input(node_spec, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < node_spec.len()
+            assert !s.contains("✔ adds numbers")
+            assert s.contains("  ✖ divides by zero (0.55ms)\n")
+            assert s.contains("ℹ fail 1\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "btk test omits pytest verbose PASSED lines while keeping FAILED, ERROR, XFAIL, and WARNING" {
+    let pytest_out = "tests/test_math.py::test_add PASSED                                      [ 20%]\ntests/test_math.py::test_sub PASSED                                      [ 40%]\ntests/test_math.py::test_mul PASSED\ntests/test_math.py::test_div FAILED                                      [ 60%]\ntests/test_math.py::test_xfail XFAIL                                     [ 80%]\ntests/test_math.py::test_setup ERROR                                     [100%]\n=== 1 failed, 3 passed, 1 xfailed, 1 error in 0.14s ===\n"
+    match btk.filters.filter_test_runner(test_input(pytest_out, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < pytest_out.len()
+            assert !s.contains("test_add PASSED")
+            assert !s.contains("test_mul PASSED")
+            assert s.contains("tests/test_math.py::test_div FAILED")
+            assert s.contains("tests/test_math.py::test_xfail XFAIL")
+            assert s.contains("tests/test_math.py::test_setup ERROR")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "btk test omits Jest and Vitest checkmark lines while keeping failures and suite summaries" {
+    let jest_out = "PASS src/alpha.test.ts\n  math helpers\n    ✓ adds two numbers (2 ms)\n    ✓ subtracts two numbers (1 ms)\n    ✓ multiplies two numbers (1 ms)\nFAIL src/beta.test.ts\n  edge cases\n    ✕ handles overflow (5 ms)\n    ✗ handles null input (2 ms)\nTest Suites: 1 failed, 1 passed, 2 total\n"
+    match btk.filters.filter_test_runner(test_input(jest_out, "", .Code { code: 1u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < jest_out.len()
+            assert !s.contains("✓ adds two numbers")
+            assert s.contains("PASS src/alpha.test.ts\n")
+            assert s.contains("FAIL src/beta.test.ts\n")
+            assert s.contains("    ✕ handles overflow (5 ms)\n")
+            assert s.contains("    ✗ handles null input (2 ms)\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "btk test danger guard never drops lines containing failure, error, warning, panic, or failure symbols" {
+    let guarded = "test normal_one ... ok\ntest normal_two ... ok\ntest normal_three ... ok\ntest handles_fail_closed ... ok\ntest reports_error_code ... ok\ntest emits_warning_msg ... ok\ntest catches_panic_path ... ok\n--- PASS: TestWarnBehavior (0.00s)\n  ✓ detects ✖ symbol properly (1 ms)\n  ✓ detects ✗ symbol properly (1 ms)\n  ✓ detects ✕ symbol properly (1 ms)\n"
+    match btk.filters.filter_test_runner(test_input(guarded, "", .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert !s.contains("test normal_one ... ok")
+            assert s.contains("test handles_fail_closed ... ok\n")
+            assert s.contains("test reports_error_code ... ok\n")
+            assert s.contains("test emits_warning_msg ... ok\n")
+            assert s.contains("test catches_panic_path ... ok\n")
+            assert s.contains("--- PASS: TestWarnBehavior (0.00s)\n")
+            assert s.contains("  ✓ detects ✖ symbol properly (1 ms)\n")
+            assert s.contains("  ✓ detects ✗ symbol properly (1 ms)\n")
+            assert s.contains("  ✓ detects ✕ symbol properly (1 ms)\n")
+            assert s.ends_with("[btk test: omitted 3 passing test lines]\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "btk test falls back on unrecognized output, non-shrinking output, signaled exit, CRLF, ANSI, NUL, and invalid UTF-8" {
+    // Unrecognized format (0 passing lines matched)
+    let unknown = "{\"event\":\"ok\",\"passed\":5}\nplain custom output line\n"
+    assert btk.filters.filter_test_runner(test_input(unknown, "", .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Non-shrinking (single short passing line < summary line length)
+    let tiny = "ok 1\n"
+    assert btk.filters.filter_test_runner(test_input(tiny, "", .Code { code: 0u8 }))
+        == .Passthrough { reason: .OutputExpanded }
+
+    // Signaled child falls back
+    let cargo_ok = "test a ... ok\ntest b ... ok\ntest c ... ok\n"
+    assert btk.filters.filter_test_runner(test_input(cargo_ok, "", .Signal { number: 15u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+
+    // CRLF fails closed
+    assert btk.filters.filter_test_runner(test_input("test a ... ok\r\ntest b ... ok\r\n", "", .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Empty stdout fails closed
+    assert btk.filters.filter_test_runner(test_input("", "", .Code { code: 0u8 }))
+        == .Passthrough { reason: .EmptyOutput }
+
+    // ANSI escape fails closed
+    let ansi: Vec<u8> = Vec.new()
+    ansi.push(27u8)
+    ansi.push_bytes(b"[32mtest a ... ok\ntest b ... ok\ntest c ... ok\n")
+    let ansi_in = btk.filters.FilterInput {
+        subcommand: "test",
+        args: Vec.new(),
+        stdout: ansi,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.filter_test_runner(ansi_in) == .Passthrough { reason: .BinaryOrControl }
+
+    // Invalid UTF-8 fails closed
+    let bad: Vec<u8> = Vec.new()
+    bad.push_bytes(b"test a ... ok\n")
+    bad.push(255u8)
+    bad.push(10u8)
+    let bad_in = btk.filters.FilterInput {
+        subcommand: "test",
+        args: Vec.new(),
+        stdout: bad,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.filter_test_runner(bad_in) == .Passthrough { reason: .InvalidUtf8 }
+}

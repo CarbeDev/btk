@@ -8,10 +8,14 @@ test "registry resolves supported git filters and declines unsupported commands"
     assert btk.registry.resolve_git("status", []) == .Some(.GitStatus)
     assert btk.registry.resolve_git("diff", ["--cached"]) == .Some(.GitDiff)
     assert btk.registry.resolve_git("log", ["-n", "3"]) == .Some(.GitLog)
+    assert btk.registry.resolve_git("show", ["HEAD"]) == .Some(.GitShow)
+    assert btk.registry.resolve_git("grep", ["-n", "foo"]) == .Some(.GitGrep)
     assert btk.registry.resolve_git("commit", []) == .None
     assert btk.registry.resolve_git("status", ["--porcelain"]) == .None
     assert btk.registry.resolve_git("diff", ["--stat"]) == .None
     assert btk.registry.resolve_git("log", ["--oneline"]) == .None
+    assert btk.registry.resolve_git("show", ["--stat"]) == .None
+    assert btk.registry.resolve_git("grep", ["foo"]) == .None
 }
 
 test "registry enforces expansion guard and preserves stderr separation" {

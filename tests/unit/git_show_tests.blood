@@ -1,0 +1,133 @@
+namespace btk.tests
+
+priv fn show_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filters.FilterInput {
+    let a: Vec<str> = Vec.with_capacity(args.len)
+    for item in args {
+        a.push(item.clone())
+    }
+    btk.filters.FilterInput {
+        subcommand: "show",
+        args: a,
+        stdout: btk.filters.str_to_bytes(stdout),
+        stderr: Vec.new(),
+        exit,
+    }
+}
+
+test "git show compresses standard commit header, body summary, and unified diff context" {
+    let raw = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c (HEAD -> main)\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000\n\n    Fix parser edge case\n\n    Detailed explanation line 1\n    Detailed explanation line 2\n\ndiff --git a/src/a.blood b/src/a.blood\nindex 1111111..2222222 100644\n--- a/src/a.blood\n+++ b/src/a.blood\n@@ -1,7 +1,7 @@ fn alpha()\n     let outer_context_line_one = 1\n     let outer_context_line_two = 2\n     let adjacent_before_change = 3\n-    let value = old_value\n+    let value = new_value\n     let adjacent_after_change = 4\n     let trailing_context_line_one = 5\n     let trailing_context_line_two = 6\n"
+    match btk.filters.git.filter_show(show_input(raw, ["HEAD"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < raw.len()
+            assert s.starts_with("d165f42 (HEAD -> main) 2026-12-30 Test User: Fix parser edge case (+2 body lines)\n=== src/a.blood\n")
+            assert s.contains("  ... (2 unchanged)\n     let adjacent_before_change = 3\n-    let value = old_value\n+    let value = new_value\n     let adjacent_after_change = 4\n  ... (2 unchanged)\n")
+            assert !s.contains("outer_context_line_one")
+            assert !s.contains("index 1111111")
+        },
+        .Passthrough { .. } => assert false,
+    }
+}
+
+test "git show handles multiple commits, metadata-only renames, empty commits, and safe flags" {
+    let multi = "commit 1111111111111111111111111111111111111111\nAuthor: Alice <alice@example.com>\nDate:   Wed Dec 30 10:00:00 2026 +0000\n\n    Rename helper\n\ndiff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n\ncommit 2222222222222222222222222222222222222222\nAuthor: Bob <bob@example.com>\nDate:   Tue Dec 29 09:00:00 2026 +0000\n\n    Empty release marker\n"
+    match btk.filters.git.filter_show(show_input(multi, ["-M", "--no-ext-diff", "--color=never", "HEAD", "HEAD~1"], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s.len() < multi.len()
+            assert s.contains("1111111 2026-12-30 Alice: Rename helper\n=== old.txt -> new.txt [renamed]\n\n2222222 2026-12-29 Bob: Empty release marker\n")
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    assert btk.filters.git.flags_supported(.Show, [])
+    assert btk.filters.git.flags_supported(.Show, ["HEAD", "--", "src/main.blood"])
+    assert btk.filters.git.flags_supported(.Show, ["-U5", "-w", "-b", "--ignore-all-space", "--ignore-blank-lines", "-M90%", "-C", "--no-renames", "--no-ext-diff", "--color=never", "--no-color", "--patience", "--minimal", "--histogram", "--diff-algorithm=patience"])
+    assert btk.filters.git.flags_supported(.Show, ["-U", "3", "--unified=4", "HEAD~1"])
+}
+
+test "git show fails closed on blob/tree/tag shows, merge combined diffs, unsupported flags, and non-zero exit" {
+    // Blob show (e.g. `git show HEAD:README.md`)
+    let blob = "# BTK — Blood Token Killer\n\nSome content.\n"
+    assert btk.filters.git.filter_show(show_input(blob, ["HEAD:README.md"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Tree show (`git show HEAD:src`)
+    let tree = "tree HEAD:src\n\ncli/\nexecution/\nfilters/\n"
+    assert btk.filters.git.filter_show(show_input(tree, ["HEAD:src"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Annotated tag show (`git show v0.1.0`)
+    let tag = "tag v0.1.0\nTagger: Test User <test@example.com>\nDate:   Wed Dec 30 10:00:00 2026 +0000\n\nRelease v0.1.0\n\ncommit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:00:00 2026 +0000\n\n    Init\n"
+    assert btk.filters.git.filter_show(show_input(tag, ["v0.1.0"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Merge commit emitting `diff --cc` or `diff --combined`
+    let merge_cc = "commit 99887766554433221100aabbccddeeff00112233\nMerge: 1122334 5566778\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:00:00 2026 +0000\n\n    Merge branch 'side'\n\ndiff --cc shared.txt\nindex 1111111,2222222..3333333\n--- a/shared.txt\n+++ b/shared.txt\n@@@ -1,1 -1,1 +1,2 @@@\n+ a\n +b\n"
+    assert btk.filters.git.filter_show(show_input(merge_cc, ["HEAD"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let merge_combined = "commit 99887766554433221100aabbccddeeff00112233\nMerge: 1122334 5566778\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:00:00 2026 +0000\n\n    Merge branch 'side'\n\ndiff --combined shared.txt\nindex 1111111,2222222..3333333\n"
+    assert btk.filters.git.filter_show(show_input(merge_combined, ["HEAD"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Unsupported / format-altering / machine-readable flags
+    assert !btk.filters.git.flags_supported(.Show, ["--stat"])
+    assert !btk.filters.git.flags_supported(.Show, ["--stat=80"])
+    assert !btk.filters.git.flags_supported(.Show, ["--numstat"])
+    assert !btk.filters.git.flags_supported(.Show, ["--shortstat"])
+    assert !btk.filters.git.flags_supported(.Show, ["--name-only"])
+    assert !btk.filters.git.flags_supported(.Show, ["--name-status"])
+    assert !btk.filters.git.flags_supported(.Show, ["--format=%H"])
+    assert !btk.filters.git.flags_supported(.Show, ["--pretty=short"])
+    assert !btk.filters.git.flags_supported(.Show, ["--oneline"])
+    assert !btk.filters.git.flags_supported(.Show, ["--raw"])
+    assert !btk.filters.git.flags_supported(.Show, ["-s"])
+    assert !btk.filters.git.flags_supported(.Show, ["--no-patch"])
+    assert !btk.filters.git.flags_supported(.Show, ["--binary"])
+    assert !btk.filters.git.flags_supported(.Show, ["-z"])
+    assert !btk.filters.git.flags_supported(.Show, ["--color=always"])
+    assert !btk.filters.git.flags_supported(.Show, ["--color=auto"])
+    assert !btk.filters.git.flags_supported(.Show, ["--graph"])
+    assert !btk.filters.git.flags_supported(.Show, ["--cc"])
+    assert !btk.filters.git.flags_supported(.Show, ["-c"])
+    assert !btk.filters.git.flags_supported(.Show, ["-m"])
+    assert !btk.filters.git.flags_supported(.Show, ["--word-diff"])
+    assert !btk.filters.git.flags_supported(.Show, ["--date=iso"])
+    assert !btk.filters.git.flags_supported(.Show, ["--quiet"])
+    assert !btk.filters.git.flags_supported(.Show, ["-q"])
+    assert !btk.filters.git.flags_supported(.Show, ["-h"])
+    assert !btk.filters.git.flags_supported(.Show, ["--help"])
+    assert !btk.filters.git.flags_supported(.Show, ["-"])
+    assert !btk.filters.git.flags_supported(.Show, ["--", "-"])
+    assert !btk.filters.git.flags_supported(.Show, ["--cached"])
+    assert !btk.filters.git.flags_supported(.Show, ["--unknown-flag"])
+
+    assert btk.filters.git.filter_show(show_input(blob, ["--stat"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_show(show_input(blob, ["--name-only"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_show(show_input(blob, ["--format=%H"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.git.filter_show(show_input("", [], .Code { code: 128u8 }))
+        == .Passthrough { reason: .NonZeroExit }
+    assert btk.filters.git.filter_show(show_input("", [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .EmptyOutput }
+
+    // CRLF and ANSI escape fail closed
+    let crlf = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\r\nAuthor: A <a@b>\r\nDate:   Wed Dec 30 10:00:00 2026 +0000\r\n\r\n    Msg\r\n"
+    assert btk.filters.git.filter_show(show_input(crlf, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let ansi: Vec<u8> = Vec.new()
+    ansi.push(27u8)
+    ansi.push_bytes(b"[33mcommit d165f42c0054b7fe5ed0be7c21006c0773e8106c\n")
+    let ansi_in = btk.filters.FilterInput {
+        subcommand: "show",
+        args: Vec.new(),
+        stdout: ansi,
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.git.filter_show(ansi_in) == .Passthrough { reason: .BinaryOrControl }
+}

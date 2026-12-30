@@ -1,15 +1,18 @@
 namespace btk.registry
 
-/// Identified filter target in the BTK registry (M1 Git + M2 system/search).
+/// Identified filter target in the BTK registry.
 @derive(std.Eq, std.Show, Copy)
 pub enum FilterId {
     GitStatus,
     GitDiff,
     GitLog,
+    GitShow,
+    GitGrep,
     SystemLs,
     SystemFind,
     SearchGrep,
     SearchRg,
+    TestRunner,
 }
 
 /// Resolves a Git subcommand and argument slice to an eligible filter, or `.None` for passthrough.
@@ -21,6 +24,8 @@ pub fn resolve_git(subcommand: str, args: [str]) -> Option<FilterId> {
                     .Status => .Some(.GitStatus),
                     .Diff => .Some(.GitDiff),
                     .Log => .Some(.GitLog),
+                    .Show => .Some(.GitShow),
+                    .Grep => .Some(.GitGrep),
                 }
             } else {
                 .None
@@ -66,10 +71,13 @@ pub fn apply(id: FilterId, input: btk.filters.FilterInput) -> btk.filters.Filter
         .GitStatus => btk.filters.git.filter_status(input),
         .GitDiff => btk.filters.git.filter_diff(input),
         .GitLog => btk.filters.git.filter_log(input),
+        .GitShow => btk.filters.git.filter_show(input),
+        .GitGrep => btk.filters.git.filter_grep(input),
         .SystemLs => btk.filters.system.filter_ls(input),
         .SystemFind => btk.filters.system.filter_find(input),
         .SearchGrep => btk.filters.search.filter_grep(input),
         .SearchRg => btk.filters.search.filter_rg(input),
+        .TestRunner => btk.filters.filter_test_runner(input),
     }
 }
 
@@ -81,6 +89,6 @@ pub fn verify_filtered_on_host(id: FilterId, args: [str], filtered_stdout: [u8])
         .SystemLs => btk.filters.system.verify_ls_on_host(args, filtered_stdout),
         .SystemFind => btk.filters.system.verify_find_on_host(filtered_stdout),
         .SearchGrep | .SearchRg => btk.filters.search.verify_search_on_host(filtered_stdout),
-        .GitStatus | .GitDiff | .GitLog => true,
+        .GitStatus | .GitDiff | .GitLog | .GitShow | .GitGrep | .TestRunner => true,
     }
 }

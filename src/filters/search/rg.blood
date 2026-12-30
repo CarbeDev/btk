@@ -4,10 +4,12 @@ priv fn is_allowed_rg_short_char(b: u8) -> bool {
     b == 'n'
         || b == 'i'
         || b == 'S'
+        || b == 's'
         || b == 'F'
         || b == 'w'
         || b == 'v'
         || b == 'H'
+        || b == '.'
 }
 
 /// Parses `rg` (ripgrep) arguments against a strict conservative allowlist.
@@ -59,10 +61,14 @@ pub fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
                 i += 1u64
             } else if a == "--ignore-case"
                 || a == "--smart-case"
+                || a == "--case-sensitive"
                 || a == "--fixed-strings"
                 || a == "--word-regexp"
                 || a == "--invert-match"
                 || a == "--color=never"
+                || a == "--hidden"
+                || a == "--no-ignore"
+                || a == "--no-ignore-vcs"
             {
                 i += 1u64
             } else if a == "--regexp" {
@@ -74,12 +80,35 @@ pub fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
             } else if a.starts_with("--regexp=") {
                 has_explicit_pattern = true
                 i += 1u64
-            } else if a == "--glob" || a == "--type" {
-                if i + 1u64 >= args.len {
+            } else if a == "--glob" || a == "--type" || a == "--type-not" {
+                if i + 1u64 >= args.len || args[i + 1u64].len() == 0u64 {
                     return .None
                 }
                 i += 2u64
-            } else if a.starts_with("--glob=") || a.starts_with("--type=") {
+            } else if a.starts_with("--glob=") {
+                if a.len() <= 7u64 {
+                    return .None
+                }
+                i += 1u64
+            } else if a.starts_with("--type=") {
+                if a.len() <= 7u64 {
+                    return .None
+                }
+                i += 1u64
+            } else if a.starts_with("--type-not=") {
+                if a.len() <= 11u64 {
+                    return .None
+                }
+                i += 1u64
+            } else if a == "--max-depth" {
+                if i + 1u64 >= args.len || !btk.filters.is_ascii_digits(args[i + 1u64]) {
+                    return .None
+                }
+                i += 2u64
+            } else if a.starts_with("--max-depth=") {
+                if !btk.filters.is_ascii_digits(a[12u64..a.len()].clone()) {
+                    return .None
+                }
                 i += 1u64
             } else {
                 return .None
@@ -95,11 +124,15 @@ pub fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
                 i += 2u64
                 continue
             }
-            if a == "-g" || a == "-t" {
-                if i + 1u64 >= args.len {
+            if a == "-g" || a == "-t" || a == "-T" {
+                if i + 1u64 >= args.len || args[i + 1u64].len() == 0u64 {
                     return .None
                 }
                 i += 2u64
+                continue
+            }
+            if (a.starts_with("-g") || a.starts_with("-t") || a.starts_with("-T")) && a.len() > 2u64 {
+                i += 1u64
                 continue
             }
             if a.len() < 2u64 {
