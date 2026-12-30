@@ -33,7 +33,8 @@ priv fn is_allowed_ls_short_char(b: u8) -> bool {
 }
 
 priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
-    let long_format = false
+    let saw_long = false
+    let saw_one = false
     let human_readable = false
     let after_sep = false
 
@@ -74,9 +75,9 @@ priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
                     return .None
                 }
                 if b == 'l' {
-                    long_format = true
+                    saw_long = true
                 } else if b == '1' {
-                    long_format = false
+                    saw_one = true
                 } else if b == 'h' {
                     human_readable = true
                 }
@@ -85,7 +86,11 @@ priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
         }
     }
 
-    .Some(LsFlags { long_format, human_readable })
+    // Reject conflicting format selectors (`-l` combined with `-1`) where GNU/BSD precedence differs.
+    if saw_long && saw_one {
+        return .None
+    }
+    .Some(LsFlags { long_format: saw_long, human_readable })
 }
 
 /// Returns true when every `ls` argument is within the conservative M2 allowlist.
@@ -415,6 +420,7 @@ priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [
         return .Passthrough { reason: .EmptyOutput }
     }
     let out = std.text.Builder.with_capacity(text.len())
+    let seen_names: std.Map<str, bool> = std.Map.new()
     let state: LongState = .Start
     let n = lines.len()
     let i: u64 = 0u64
@@ -428,12 +434,17 @@ priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [
         match state {
             .Start => {
                 if is_total_line(line, human) {
+                    seen_names.clear()
                     state = .InDir
                     dir_entries = 0u64
                     dir_total_line = line.clone()
                     has_dir_total = true
                     i += 1u64
                 } else if parse_long_row(line, human) is .Some(entry) {
+                    if seen_names.contains_str(entry.name) {
+                        return .Passthrough { reason: .UnsupportedFormat }
+                    }
+                    seen_names.insert(entry.name.clone(), true)
                     emit_long_entry(mut out, entry)
                     emitted_any = true
                     state = .InLooseFiles
@@ -443,6 +454,7 @@ priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [
                     && i + 1u64 < n
                     && is_total_line(lines[i + 1u64], human)
                 {
+                    seen_names.clear()
                     out.push_line(line)
                     emitted_any = true
                     state = .InDir
@@ -459,6 +471,10 @@ priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [
                     state = .AfterBlank
                     i += 1u64
                 } else if parse_long_row(line, human) is .Some(entry) {
+                    if seen_names.contains_str(entry.name) {
+                        return .Passthrough { reason: .UnsupportedFormat }
+                    }
+                    seen_names.insert(entry.name.clone(), true)
                     emit_long_entry(mut out, entry)
                     emitted_any = true
                     i += 1u64
@@ -476,6 +492,10 @@ priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [
                     state = .AfterBlank
                     i += 1u64
                 } else if parse_long_row(line, human) is .Some(entry) {
+                    if seen_names.contains_str(entry.name) {
+                        return .Passthrough { reason: .UnsupportedFormat }
+                    }
+                    seen_names.insert(entry.name.clone(), true)
                     emit_long_entry(mut out, entry)
                     emitted_any = true
                     dir_entries += 1u64
@@ -490,6 +510,7 @@ priv fn filter_ls_long(text: str, human: bool, orig_stdout: [u8], orig_stderr: [
                     && i + 1u64 < n
                     && is_total_line(lines[i + 1u64], human)
                 {
+                    seen_names.clear()
                     if emitted_any {
                         out.push_str("\n")
                     }
@@ -539,10 +560,15 @@ priv fn filter_ls_single_column(text: str, orig_stdout: [u8], orig_stderr: [u8])
         return .Passthrough { reason: .EmptyOutput }
     }
     let groups: std.Map<str, Vec<str>> = std.Map.new()
+    let seen_lines: std.Map<str, bool> = std.Map.new()
     for line in lines {
         if line.len() == 0u64 || line.byte(0u64) == ' ' || line.ends_with("/:") {
             return .Passthrough { reason: .UnsupportedFormat }
         }
+        if seen_lines.contains_str(line) {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        seen_lines.insert(line.clone(), true)
         let slash = match find_last_slash(line) {
             .Some(idx) => idx,
             .None => return .Passthrough { reason: .OutputExpanded },
@@ -591,6 +617,9 @@ pub fn filter_ls(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     let flags = match parse_ls_flags(input.args.view_of()) {
         .Some(f) => f,
         .None => return .Passthrough { reason: .UnsupportedFlags },
+    }
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
     }
     if btk.filters.has_cr(input.stdout.view_of()) {
         return .Passthrough { reason: .UnsupportedFormat }

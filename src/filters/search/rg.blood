@@ -11,12 +11,17 @@ priv fn is_allowed_rg_short_char(b: u8) -> bool {
 }
 
 /// Parses `rg` (ripgrep) arguments against a strict conservative allowlist.
-/// Guarantees zero stdin capture: requires at least one explicit non-`-` path operand (never
-/// captures implicit stdin `rg "pat"`), rejects any bare `-` operand before or after `--`,
-/// rejects `-f`/`--file*`, and routes machine-readable/count/stats/context/unsupported flags
-/// directly to zero-buffering passthrough.
-priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
+/// Guarantees zero stdin capture and unambiguous line-numbered parsing:
+/// - Requires explicit `-n` / `--line-number` (because piped `rg` omits line numbers by default;
+///   requiring `-n` ensures every line strictly validates as `<path>:<positive-digits>:<text>`
+///   and prevents colon-containing paths from being misparsed).
+/// - Rejects missing path operands, bare `-` (before or after `--`), stdin/fd aliases
+///   (`/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`), `-f`/`--file*`, and any
+///   machine-readable/count/stats/context/unsupported flag.
+/// - Single-path invocations without `-H` are additionally verified to be a directory on the host.
+pub fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
     let has_line_number = false
+    let has_with_filename = false
     let use_heading = false
     let has_explicit_pattern = false
     let after_sep = false
@@ -43,6 +48,9 @@ priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
             if a == "--line-number" {
                 has_line_number = true
                 i += 1u64
+            } else if a == "--with-filename" {
+                has_with_filename = true
+                i += 1u64
             } else if a == "--heading" {
                 use_heading = true
                 i += 1u64
@@ -54,7 +62,6 @@ priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
                 || a == "--fixed-strings"
                 || a == "--word-regexp"
                 || a == "--invert-match"
-                || a == "--with-filename"
                 || a == "--color=never"
             {
                 i += 1u64
@@ -105,6 +112,8 @@ priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
                 }
                 if b == 'n' {
                     has_line_number = true
+                } else if b == 'H' {
+                    has_with_filename = true
                 }
             }
             i += 1u64
@@ -114,10 +123,14 @@ priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
         i += 1u64
     }
 
+    if !has_line_number {
+        return .None
+    }
+
     let paths: Vec<str> = Vec.new()
     if has_explicit_pattern {
         for p in positionals.view_of() {
-            if p.len() == 0u64 {
+            if p.len() == 0u64 || is_stdin_or_fd_path(p) {
                 return .None
             }
             paths.push(p.clone())
@@ -128,7 +141,7 @@ priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
             return .None
         }
         for k in 1u64..positionals.len() {
-            if positionals[k].len() == 0u64 {
+            if positionals[k].len() == 0u64 || is_stdin_or_fd_path(positionals[k]) {
                 return .None
             }
             paths.push(positionals[k].clone())
@@ -140,18 +153,34 @@ priv fn parse_rg_args(args: [str]) -> Option<SearchConfig> {
     }
     .Some(SearchConfig {
         has_line_number,
+        has_with_filename,
         use_heading,
         paths,
     })
 }
 
-/// Returns true when `rg` arguments are eligible for M2 filtering (explicit non-`-` path(s)
-/// present, zero stdin risk, and all flags within the conservative allowlist).
+/// Returns true when `rg` arguments are eligible for M2 filtering (line-numbered, explicit
+/// non-stdin/fd path(s) present, zero stdin risk, and all flags within the conservative allowlist).
 pub fn rg_flags_supported(args: [str]) -> bool {
     parse_rg_args(args) is .Some { .. }
 }
 
-/// Compresses `rg` match output by grouping repeated file path prefixes under `<path>:` headers.
+/// Returns `.Some(path)` when a single-path `rg` invocation without `-H` requires host directory
+/// verification before capturing (because `rg` on a single regular file omits filename prefixes).
+pub fn rg_single_dir_check_path(args: [str]) -> Option<str> {
+    let cfg = match parse_rg_args(args) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if !cfg.has_with_filename && cfg.paths.len() == 1u64 {
+        .Some(cfg.paths[0u64].clone())
+    } else {
+        .None
+    }
+}
+
+/// Compresses line-numbered `rg` match output by grouping repeated file path prefixes under
+/// `<path>:` headers.
 pub fn filter_rg(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     if !btk.filters.is_zero_exit(input.exit) {
         return .Passthrough { reason: .NonZeroExit }

@@ -11,7 +11,7 @@ priv fn write_streams(stdout: [u8], stderr: [u8]) needs { std.sys.Stdio } fails 
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
-        match btk.cli.parse(std.os.args_bytes()) {
+        match btk.cli.parse_with_host(std.os.args_bytes()) {
             .ShowHelp => {
                 std.sys.Stdio.write_out(btk.cli.HELP_TEXT)?
                 0u8

@@ -327,17 +327,96 @@ check_bypass_status() {
     fi
 }
 
-# --- M2 ls / find / grep / rg semantic fact checkers ---
+# --- M2 lossless reconstruction & semantic fact checkers ---
+
+# Extracts `<kind> <exact_name>` from raw GNU `ls -l` output (preserving leading filename spaces).
+extract_raw_ls_entries() {
+    awk '
+        /^total / { next }
+        /^[-dlps][-rwxstST+.]*[ ]+[0-9]+[ ]+[^ ]+[ ]+[^ ]+[ ]+[^ ]+[ ]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ ]+[0-9]+[ ]+([0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9][0-9]) / {
+            kind = substr($0, 1, 1)
+            line = $0
+            sub(/^[-dlps][-rwxstST+.]*[ ]+[0-9]+[ ]+[^ ]+[ ]+[^ ]+[ ]+[^ ]+[ ]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ ]+[0-9]+[ ]+([0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9][0-9]) /, "", line)
+            print kind " " line
+            next
+        }
+        { exit 2 }
+    ' "$1"
+}
+
+# Extracts `<kind> <exact_name>` from BTK compressed `ls -l` output (preserving leading filename spaces).
+extract_btk_ls_entries() {
+    awk '
+        /^[-dlps] [^ ]+ / {
+            kind = substr($0, 1, 1)
+            line = $0
+            sub(/^[-dlps] [^ ]+ /, "", line)
+            print kind " " line
+            next
+        }
+        { exit 2 }
+    ' "$1"
+}
+
+# Reconstructs BTK directory-grouped `find` output back into flat full paths.
+reconstruct_btk_find() {
+    awk '
+        BEGIN { prefix = "" }
+        /^  / {
+            if (prefix == "") exit 2
+            print prefix substr($0, 3)
+            next
+        }
+        /\/:$/ {
+            prefix = substr($0, 1, length($0) - 1)
+            next
+        }
+        {
+            prefix = ""
+            print $0
+        }
+    ' "$1"
+}
+
+# Reconstructs BTK file-grouped line-numbered search output back into `path:line:text`.
+reconstruct_btk_search() {
+    awk '
+        BEGIN { header = "" }
+        /^  / {
+            if (header == "") exit 2
+            print header ":" substr($0, 3)
+            next
+        }
+        /:$/ {
+            header = substr($0, 1, length($0) - 1)
+            next
+        }
+        { exit 2 }
+    ' "$1"
+}
 
 check_ls_long() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "a.txt" "$out" || return 1
-    grep -qF "helper.txt" "$out" || return 1
-    grep -qF "link_a -> a.txt" "$out" || return 1
-    grep -qF "sub" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(extract_raw_ls_entries "$raw_out" | sort) <(extract_btk_ls_entries "$out" | sort) >/dev/null || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    elif [[ "$impl" == "raw" ]]; then
+        local entries
+        entries="$(extract_raw_ls_entries "$out")" || return 1
+        grep -qxF -- "- a.txt" <<<"$entries" || return 1
+        grep -qxF -- "- extra.txt" <<<"$entries" || return 1
+        grep -qxF -- "- helper.txt" <<<"$entries" || return 1
+        grep -qxF -- "l link_a -> a.txt" <<<"$entries" || return 1
+        grep -qxF -- "d sub" <<<"$entries" || return 1
+    else
+        # rtk-oss strips `.` and `..` and formats dirs with trailing `/`.
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 5 ]] || return 1
+        grep -qE '(^|[[:space:]])a\.txt([[:space:]]|$)' "$out" || return 1
+        grep -qE '(^|[[:space:]])extra\.txt([[:space:]]|$)' "$out" || return 1
+        grep -qE '(^|[[:space:]])helper\.txt([[:space:]]|$)' "$out" || return 1
+        grep -qF "link_a -> a.txt" "$out" || return 1
+        grep -qE '(^|[[:space:]])sub/?([[:space:]]|$)' "$out" || return 1
     fi
 }
 
@@ -352,28 +431,45 @@ check_ls_empty() {
 check_ls_unusual() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "old file.txt" "$out" || return 1
-    grep -qF -- "-dash.txt" "$out" || return 1
-    grep -qF "café_日本語.txt" "$out" || return 1
-    grep -qF "link space -> old file.txt" "$out" || return 1
-    # BTK and raw must preserve the exact leading space in ` lead.txt`.
-    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
-        grep -qF "  lead.txt" "$out" || return 1
-    else
-        grep -qF "lead.txt" "$out" || return 1
-    fi
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(extract_raw_ls_entries "$raw_out" | sort) <(extract_btk_ls_entries "$out" | sort) >/dev/null || return 1
+        # Verify leading space of ` lead.txt` sits strictly after `<kind> <size> `, not indentation.
+        grep -qE '^- [0-9]+  lead\.txt$' "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    elif [[ "$impl" == "raw" ]]; then
+        local entries
+        entries="$(extract_raw_ls_entries "$out")" || return 1
+        [[ "$(wc -l <<<"$entries" | tr -d ' ')" -eq 7 ]] || return 1
+        grep -qxF -- "-  lead.txt" <<<"$entries" || return 1
+        grep -qxF -- "- -dash.txt" <<<"$entries" || return 1
+        grep -qxF -- "- old file.txt" <<<"$entries" || return 1
+        grep -qxF -- "- café_日本語.txt" <<<"$entries" || return 1
+        grep -qxF -- "l link space -> old file.txt" <<<"$entries" || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 5 ]] || return 1
+        grep -qF "old file.txt" "$out" || return 1
+        grep -qF -- "-dash.txt" "$out" || return 1
+        grep -qF "café_日本語.txt" "$out" || return 1
+        grep -qF "link space -> old file.txt" "$out" || return 1
+        grep -qF "lead.txt" "$out" || return 1
     fi
 }
 
 check_ls_large() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "file_1.txt" "$out" || return 1
-    grep -qF "file_30.txt" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(extract_raw_ls_entries "$raw_out" | sort) <(extract_btk_ls_entries "$out" | sort) >/dev/null || return 1
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 30 ]] || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    elif [[ "$impl" == "raw" ]]; then
+        local entries
+        entries="$(extract_raw_ls_entries "$out")" || return 1
+        [[ "$(wc -l <<<"$entries" | tr -d ' ')" -eq 30 ]] || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 30 ]] || return 1
+        grep -qF "file_1.txt" "$out" || return 1
+        grep -qF "file_30.txt" "$out" || return 1
     fi
 }
 
@@ -381,7 +477,7 @@ check_ls_inode() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     grep -qE '^[[:space:]]*[0-9]+[[:space:]]+' "$out" || return 1
-    grep -qF "a.txt" "$out" || return 1
+    grep -qE '[[:space:]]a\.txt$' "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
         cmp -s "$raw_out" "$out" || return 1
     fi
@@ -399,24 +495,46 @@ check_ls_denied() {
 check_find_tree() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "a.txt" "$out" || return 1
-    grep -qF "b.txt" "$out" || return 1
-    grep -qF "helper.txt" "$out" || return 1
-    grep -qF "readme.md" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    elif [[ "$impl" == "raw" ]]; then
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 10 ]] || return 1
+        grep -qxF "./src/a.txt" "$out" || return 1
+        grep -qxF "./src/sub/b.txt" "$out" || return 1
+        grep -qxF "./src/helper.txt" "$out" || return 1
+        grep -qxF "./src/extra.txt" "$out" || return 1
+        grep -qxF "./docs/readme.md" "$out" || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 6 ]] || return 1
+        grep -qF "src/a.txt" "$out" || return 1
+        grep -qF "src/sub/b.txt" "$out" || return 1
+        grep -qF "src/helper.txt" "$out" || return 1
+        grep -qF "src/extra.txt" "$out" || return 1
+        grep -qF "docs/readme.md" "$out" || return 1
     fi
 }
 
 check_find_type_f() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "a.txt" "$out" || return 1
-    grep -qF "b.txt" "$out" || return 1
-    grep -qF "helper.txt" "$out" || return 1
-    ! grep -qF "readme.md" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    elif [[ "$impl" == "raw" ]]; then
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 4 ]] || return 1
+        grep -qxF "./src/a.txt" "$out" || return 1
+        grep -qxF "./src/sub/b.txt" "$out" || return 1
+        grep -qxF "./src/helper.txt" "$out" || return 1
+        grep -qxF "./src/extra.txt" "$out" || return 1
+        ! grep -qF "readme.md" "$out" || return 1
+    else
+        # rtk-oss groups `find` entries on horizontal directory lines (`src/ a.txt extra.txt helper.txt`).
+        grep -qF "a.txt" "$out" || return 1
+        grep -qF "b.txt" "$out" || return 1
+        grep -qF "helper.txt" "$out" || return 1
+        grep -qF "extra.txt" "$out" || return 1
+        ! grep -qF "readme.md" "$out" || return 1
     fi
 }
 
@@ -434,28 +552,37 @@ check_find_empty() {
 check_find_unusual() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "old file.txt" "$out" || return 1
-    grep -qF -- "-dash.txt" "$out" || return 1
-    grep -qF "café_日本語.txt" "$out" || return 1
-    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
-        grep -qF " lead.txt" "$out" || return 1
-    else
-        grep -qF "lead.txt" "$out" || return 1
-    fi
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
+        # Verify 2-space indent + 1-space leading filename = 3 leading spaces on ` lead.txt`.
+        grep -qxF "   lead.txt" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    elif [[ "$impl" == "raw" ]]; then
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 7 ]] || return 1
+        grep -qxF "./sub/ lead.txt" "$out" || return 1
+        grep -qxF "./sub/-dash.txt" "$out" || return 1
+        grep -qxF "./sub/old file.txt" "$out" || return 1
+        grep -qxF "./sub/café_日本語.txt" "$out" || return 1
+        grep -qxF "./sub/link space" "$out" || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 5 ]] || return 1
+        grep -qF "old file.txt" "$out" || return 1
+        grep -qF -- "-dash.txt" "$out" || return 1
+        grep -qF "café_日本語.txt" "$out" || return 1
+        grep -qF "lead.txt" "$out" || return 1
     fi
 }
 
 check_find_large() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "alpha" "$out" || return 1
-    grep -qF "delta" "$out" || return 1
-    grep -qF "file_1.txt" "$out" || return 1
-    grep -qF "file_30.txt" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 120 ]] || return 1
+        grep -qF "src/alpha/file_1.txt" "$out" || return 1
+        grep -qF "src/delta/file_30.txt" "$out" || return 1
     fi
 }
 
@@ -478,15 +605,27 @@ check_find_denied() {
 check_search_matches() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "a.txt" "$out" || return 1
-    grep -qF "b.txt" "$out" || return 1
-    grep -qF "readme.md" "$out" || return 1
-    grep -qF "alpha needle" "$out" || return 1
-    grep -qF "gamma needle baz" "$out" || return 1
-    grep -qF "needle line 3" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_search "$out" | sort) >/dev/null || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 6 ]] || return 1
+        diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
     fi
+}
+
+check_rg_no_line_num() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    [[ "$(wc -l <"$out" | tr -d ' ')" -eq 6 ]] || return 1
+    diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
+}
+
+check_rg_colon_path() {
+    local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
+    [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
+    [[ "$(wc -l <"$out" | tr -d ' ')" -eq 2 ]] || return 1
+    diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
 }
 
 check_search_nomatch() {
@@ -503,26 +642,25 @@ check_search_nomatch() {
 check_search_unusual() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "old file.txt" "$out" || return 1
-    grep -qF -- "-dash.txt" "$out" || return 1
-    grep -qF "café_日本語.txt" "$out" || return 1
-    grep -qF "needle lead 2" "$out" || return 1
-    grep -qF "needle two" "$out" || return 1
-    if [[ "$impl" == "raw" || "$impl" == "btk" ]]; then
-        grep -qF " lead.txt" "$out" || return 1
-    fi
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_search "$out" | sort) >/dev/null || return 1
+        grep -qxF "./sub/ lead.txt:" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 8 ]] || return 1
+        diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
     fi
 }
 
 check_search_large() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
-    grep -qF "needle a 1" "$out" || return 1
-    grep -qF "needle d 30 extra" "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
+        diff -u <(sort "$raw_out") <(reconstruct_btk_search "$out" | sort) >/dev/null || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
+    else
+        [[ "$(wc -l <"$out" | tr -d ' ')" -eq 240 ]] || return 1
+        diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
     fi
 }
 
@@ -710,7 +848,8 @@ run_case grep       "grep-error-denied" fixture_m2_denied_dir     check_search_d
 
 # M2: rg cases
 run_case rg         "rg-line-num"      fixture_m2_tree            check_search_matches   RUN    rg -n needle .
-run_case rg         "rg-default"       fixture_m2_tree            check_search_matches   RUN    rg needle .
+run_case rg         "rg-no-line-num"   fixture_m2_tree            check_rg_no_line_num   RUN    rg needle .
+run_case rg         "rg-colon-path"    fixture_m2_colon_dir       check_rg_colon_path    RUN    rg -n -g read_ahead_kb . .
 run_case rg         "rg-nomatch"       fixture_m2_tree            check_search_nomatch   RUN    rg -n NO_MATCH_XYZ .
 run_case rg         "rg-unusual"       fixture_m2_unusual_dir     check_search_unusual   RUN    rg -n needle .
 run_case rg         "rg-large"         fixture_m2_large_dir       check_search_large     RUN    rg -n needle src

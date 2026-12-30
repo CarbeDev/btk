@@ -115,13 +115,18 @@ re-executing the child.
   both streams verbatim.
 - **Stream separation**: `stderr` is never merged into `stdout`; even when
   `stdout` is filtered, any `stderr` bytes are forwarded unchanged on `stderr`.
-- **Fail-closed decoding, UTF-8 boundary safety, and bounded allocation**:
+- **Fail-closed decoding, UTF-8 boundary safety, and pre-split memory budgets**:
   empty `stdout` returns `.EmptyOutput`; NUL (`0x00`) or ESC (`0x1b`, e.g.
   forced ANSI color) returns `.BinaryOrControl`; invalid UTF-8 returns
   `.InvalidUtf8`; CR (`\r`) returns `.UnsupportedFormat` so CRLF distinctions
-  are never lost. Every slice index is verified against ASCII delimiter bytes
-  before slicing so valid multi-byte UTF-8 never traps on `utf8_boundary`.
-  Allocations never pre-size from untrusted parsed integers.
+  are never lost. Every M2 filter enforces a zero-allocation pre-split budget
+  (`MAX_FILTER_BYTES` = 8 MiB, `MAX_FILTER_LINES` = 50,000 newlines counted in
+  a single byte pass before UTF-8 decoding or `Vec` splitting) and returns
+  `.Passthrough(.OutputTooLarge)` with the original bytes when exceeded,
+  preventing memory exhaustion well below the 128 MiB capture ceiling (verified
+  under `ulimit -v 262144`). Every slice index is verified against ASCII
+  delimiter bytes before slicing so valid multi-byte UTF-8 never traps on
+  `utf8_boundary`. Allocations never pre-size from untrusted parsed integers.
 - **Strict grammar validation per filter**:
   - `git status`: consumes only Git's exact fixed padding (12 columns for
     staged/unstaged, 17 columns for unmerged) to preserve leading filename
@@ -134,26 +139,39 @@ re-executing the child.
     optional `Merge: `, required `Author: `, required strictly validated
     `Date:   `, and a blank header/message separator.
   - `ls`: strictly validates GNU/POSIX `ls -l` mode strings (10 chars or Linux
-    `+`/`.` ACL/SELinux suffix; rejects BSD `@` and char/block device rows),
-    link count, owner, group, size (allowing human suffixes only with `-h`/
-    `--human-readable`), POSIX (`Mon DD HH:MM|YYYY`) or ISO (`YYYY-MM-DD HH:MM`)
-    timestamps, and **exactly one** ASCII space before the filename so leading
-    spaces (` lead.txt`), dashes (`-dash.txt`), Unicode, and symlink targets
-    (`name -> target`) are preserved verbatim. Single-column listings group by
-    parent directory only when every line contains `/` (which mathematically
-    excludes embedded-newline continuations since `/` cannot appear in POSIX
-    filenames) and grouping strictly shrinks output.
-  - `find`: validates that every output line is non-empty, does not start with
-    space or end with `/:`, and matches one of the invocation's explicit
-    starting path operands (default `.`), catching embedded-newline
-    continuations fail-closed. Groups entries by parent directory (`dir/:\n
-    name`) per directory only when grouping strictly saves bytes.
-  - `grep` and `rg`: require every matched path to match an explicit non-`-`
-    path operand, reject colons in path operands and leading-space top-level
-    paths, validate 1-indexed strictly increasing line numbers per file under
-    `-n` (catching ambiguous colons in filenames such as `c:foo.txt` and
-    `c:1:d.txt` as well as single-file `1:text` output), and strictly validate
-    `rg --heading` blocks when `--heading` is active.
+    `+`/`.` ACL/SELinux suffix; rejects BSD `@`, char/block device rows, and
+    duplicate entry names within a block), link count, owner, group, size
+    (allowing human suffixes only with `-h`/`--human-readable`), POSIX
+    (`Mon DD HH:MM|YYYY`) or ISO (`YYYY-MM-DD HH:MM`) timestamps, and
+    **exactly one** ASCII space before the filename so leading spaces
+    (` lead.txt`), dashes (`-dash.txt`), Unicode, and symlink targets
+    (`name -> target`) are preserved verbatim. Rejects conflicting `-l` + `-1`
+    selectors (`-l1`, `-1l`) and routes to passthrough whenever `TIME_STYLE` or
+    `QUOTING_STYLE` is set and non-empty. Single-column listings group by
+    parent directory only when every line contains `/`, has no duplicates, and
+    strictly shrinks output. Note: line-delimited `ls` output cannot distinguish
+    adversarial embedded-newline filenames that forge valid lines; callers
+    requiring newline-safe output should use `ls --zero`, which BTK passes
+    through untouched.
+  - `find`: validates that every output line is non-empty, unique (failing
+    closed on duplicate paths or repeated parent prefixes from embedded-newline
+    replays), does not start with space or end with `/:`, and matches one of
+    the invocation's explicit starting path operands (default `.`). Groups
+    entries by parent directory (`dir/:\n  name`) per directory only when
+    grouping strictly saves bytes. Note: line-delimited `find` output cannot
+    distinguish an adversarial embedded-newline filename whose continuation
+    forges a unique valid sibling path; callers requiring newline-safe
+    traversal should use `find ... -print0`, which BTK passes through untouched.
+  - `grep` and `rg`: filter only line-numbered (`-n`/`--line-number`) searches
+    whose filename prefixes are guaranteed (`-H`/`--with-filename`, 2+ path
+    operands, or a single host-verified directory via `lstat`), never splitting
+    non-numbered output. Every line must strictly validate as
+    `<path>:<positive-ascii-digits>:<text>` (rejecting colons followed by `/`
+    or non-digits such as `/sys/devices/virtual/bdi/7:1/read_ahead_kb:1:128`,
+    colon-path continuations in single-match files, colons in explicit path
+    operands, leading-space top-level paths, and non-increasing line numbers
+    within a file). Strictly validates line-numbered `rg --heading` blocks when
+    `--heading` is active.
 - **No silent truncation**: every file, entry, path, hunk, commit, and match
   line is preserved verbatim; omitted diff context emits explicit
   `... (N unchanged)` markers and multi-line commit bodies emit
@@ -162,27 +180,33 @@ re-executing the child.
   checks `filtered_bytes.len() < orig_stdout.len()`; equal or larger output
   falls back to `Passthrough(.OutputExpanded)` and emits original bytes.
 
-### Flag eligibility and stdin/side-effect safety policy
+### Flag eligibility, environment, and stdin/side-effect safety policy
 
 BTK uses strict conservative allowlists in `src/filters/git/flags.blood`,
 `src/filters/system/{ls,find}.blood`, and `src/filters/search/{grep,rg}.blood`
-(see `README.md` for the complete flag matrix). Because `run_captured` connects
-`stdin` to `/dev/null`, ANY invocation that could read `stdin` — including
-`git diff` with bare `-` (even after `--`), `grep`/`rg` without an explicit
-non-`-` path operand (`rg "pat"` reads piped `stdin`!), `grep`/`rg` with bare
-`-` (before or after `--`), or `-f`/`--file*` — routes directly to
-zero-buffering `run_passthrough`. Similarly, ANY `find` action with side
-effects (`-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`)
-or custom/binary output (`-ls`, `-printf`, `-print0`, `-quit`) routes directly
-to `run_passthrough`.
+plus host pre-capture guards in `btk.cli.apply_host_guards` (see `README.md`
+for the complete flag matrix). Because `run_captured` connects `stdin` to
+`/dev/null`, ANY invocation that could read `stdin` or a file descriptor —
+including `git diff` with bare `-` (even after `--`), `grep`/`rg` without an
+explicit path operand, bare `-` (before or after `--`), `/dev/stdin`,
+`/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`, FIFOs/devices, symlinks targeting
+stdin/fd paths, or `-f`/`--file*` — routes directly to zero-buffering
+`run_passthrough`. Host environment guards also route `rg` to passthrough when
+`RIPGREP_CONFIG_PATH` is set and non-empty, `grep` when `GREP_OPTIONS` is set
+and non-empty, and `ls` when `TIME_STYLE` or `QUOTING_STYLE` is set and
+non-empty. Similarly, ANY `find` action with side effects (`-exec`, `-execdir`,
+`-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`) or custom/binary output (`-ls`,
+`-printf`, `-print0`, `-quit`) routes directly to `run_passthrough`.
 
 ## 3-way differential conformance harness
 
 `tests/differential/run_conformance.sh` executes isolated temporary Git,
 filesystem, and search fixtures (built by
-`tests/fixtures/conformance_helpers.sh` with isolated `HOME`, `XDG_*`,
-`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
-`RTK_TELEMETRY_DISABLED=1`) against three implementations:
+`tests/fixtures/conformance_helpers.sh` with isolated `HOME`,
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`,
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+`RTK_TELEMETRY_DISABLED=1`, and unset `RIPGREP_CONFIG_PATH`/`GREP_OPTIONS`/
+`TIME_STYLE`/`QUOTING_STYLE`) against three implementations:
 
 1. Raw unfiltered commands (`git`, `ls`, `find`, `grep`, `rg`)
 2. Test-only Apache-2.0 `rtk-oss` v1.4.0 (bootstrapped via

@@ -3,8 +3,54 @@ namespace btk.filters.search
 /// Parsed search invocation metadata shared by `grep` and `rg` filters.
 pub struct SearchConfig {
     pub has_line_number: bool,
+    pub has_with_filename: bool,
     pub use_heading: bool,
     pub paths: Vec<str>,
+}
+
+/// Collapses repeated ASCII `/` bytes so path checks catch aliases like `//dev/stdin` or
+/// `/proc//self//fd/0` without ever slicing inside a UTF-8 scalar.
+priv fn collapse_slashes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_slash = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '/' {
+            if !prev_slash {
+                out.push_byte(b)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Returns true when `path` refers to stdin, an open file descriptor, or the controlling TTY
+/// (`-`, `/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`), which must NEVER be captured
+/// with stdin redirected to `/dev/null`.
+pub fn is_stdin_or_fd_path(path: str) -> bool {
+    if path == "-" {
+        return true
+    }
+    let norm = collapse_slashes(path)
+    if norm == "/dev/stdin" || norm.starts_with("/dev/stdin/") {
+        return true
+    }
+    if norm == "/dev/fd" || norm.starts_with("/dev/fd/") {
+        return true
+    }
+    if norm == "/dev/tty" {
+        return true
+    }
+    if norm.starts_with("/proc/") && (norm.contains("/fd/") || norm.ends_with("/fd")) {
+        return true
+    }
+    false
 }
 
 priv fn find_first_colon(s: str) -> Option<u64> {
@@ -16,9 +62,11 @@ priv fn find_first_colon(s: str) -> Option<u64> {
     .None
 }
 
-/// Strictly parses a 1-indexed `<digits>:` prefix from a search match body.
-/// Only slices at verified ASCII byte offsets so UTF-8 boundaries can never trap.
-priv fn parse_positive_line_prefix(rest: str) -> Option<u64> {
+/// Strictly parses a 1-indexed `<digits>:` prefix from a search match body, returning
+/// `(line_number, byte_index_after_colon)`. Rejects non-digit or `/` suffixes immediately
+/// (preventing colon-containing paths like `/sys/.../7:1/read_ahead_kb:1:128` from splitting
+/// inside `7:1/`).
+priv fn parse_positive_line_prefix(rest: str) -> Option<(u64, u64)> {
     let at: u64 = 0u64
     while at < rest.len() {
         let b = rest.byte(at)
@@ -37,7 +85,33 @@ priv fn parse_positive_line_prefix(rest: str) -> Option<u64> {
     if val == 0u64 {
         return .None
     }
-    .Some(val)
+    .Some((val, at + 1u64))
+}
+
+/// Conservative guard against single-match filenames containing `:<digits>:` (such as
+/// `./c:1:d.txt:1:hit` where splitting at the first `:` would leave `d.txt:1:hit` as the
+/// match text). Returns true when `text` starts with a non-whitespace segment followed by
+/// `:<positive-ascii-digits>:`.
+priv fn looks_like_colon_path_continuation(text: str) -> bool {
+    let colon: Option<u64> = .None
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' {
+            return false
+        }
+        if b == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let c = match colon {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    if c == 0u64 || c + 1u64 >= text.len() {
+        return false
+    }
+    parse_positive_line_prefix(text[c + 1u64..text.len()].clone()) is .Some { .. }
 }
 
 priv fn any_path_has_colon(paths: [str]) -> bool {
@@ -49,10 +123,10 @@ priv fn any_path_has_colon(paths: [str]) -> bool {
     false
 }
 
-/// Validates and groups standard line-oriented `path:line:text` or `path:text` output.
-/// Fails closed if any line does not start with a valid path matching the command's explicit
-/// path operands, if a path starts with space, or if line numbers (`-n`) are missing or
-/// non-increasing within a file (which catches ambiguous colons inside filenames).
+/// Validates and groups line-numbered `path:line:text` search output.
+/// Fails closed if any line does not strictly match `<path>:<positive-digits>:<text>`, if
+/// `<path>` does not match explicit operands or starts with space, if `<text>` looks like a
+/// colon-path continuation, or if line numbers are not strictly increasing within a file.
 priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<str, Vec<str>>> {
     let groups: std.Map<str, Vec<str>> = std.Map.new()
     let last_line_no: std.Map<str, u64> = std.Map.new()
@@ -75,18 +149,24 @@ priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<s
             return .None
         }
         let rest = line[colon + 1u64..line.len()].clone()
-        if cfg.has_line_number {
-            let line_no = match parse_positive_line_prefix(rest) {
-                .Some(n) => n,
-                .None => return .None,
-            }
-            if last_line_no.lookup_str(path) is .Some(prev) {
-                if line_no <= prev {
-                    return .None
-                }
-            }
-            last_line_no.insert(path.clone(), line_no)
+        let parsed_ln = match parse_positive_line_prefix(rest) {
+            .Some(v) => v,
+            .None => return .None,
         }
+        let line_no = parsed_ln.0
+        let text_start = parsed_ln.1
+        if text_start < rest.len() {
+            let match_text = rest[text_start..rest.len()].clone()
+            if looks_like_colon_path_continuation(match_text) {
+                return .None
+            }
+        }
+        if last_line_no.lookup_str(path) is .Some(prev) {
+            if line_no <= prev {
+                return .None
+            }
+        }
+        last_line_no.insert(path.clone(), line_no)
         groups.push_entry(path, rest)
     }
 
@@ -96,7 +176,7 @@ priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<s
     .Some(groups)
 }
 
-/// Validates and groups `rg --heading` output (`path\nmatch1\n...\n\npath2\n...`).
+/// Validates and groups line-numbered `rg --heading` output (`path\nline:text\n...\n\npath2\n...`).
 priv fn parse_heading_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<str, Vec<str>>> {
     let groups: std.Map<str, Vec<str>> = std.Map.new()
     let last_line_no: std.Map<str, u64> = std.Map.new()
@@ -117,18 +197,17 @@ priv fn parse_heading_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Ma
         let block_matches: u64 = 0u64
         while i < n && lines[i].len() > 0u64 {
             let m = lines[i]
-            if cfg.has_line_number {
-                let line_no = match parse_positive_line_prefix(m) {
-                    .Some(num) => num,
-                    .None => return .None,
-                }
-                if last_line_no.lookup_str(header) is .Some(prev) {
-                    if line_no <= prev {
-                        return .None
-                    }
-                }
-                last_line_no.insert(header.clone(), line_no)
+            let parsed_ln = match parse_positive_line_prefix(m) {
+                .Some(v) => v,
+                .None => return .None,
             }
+            let line_no = parsed_ln.0
+            if last_line_no.lookup_str(header) is .Some(prev) {
+                if line_no <= prev {
+                    return .None
+                }
+            }
+            last_line_no.insert(header.clone(), line_no)
             groups.push_entry(header.clone(), m.clone())
             block_matches += 1u64
             i += 1u64
@@ -151,15 +230,18 @@ priv fn parse_heading_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Ma
     .Some(groups)
 }
 
-/// Shared search output compressor grouping matches under `<path>:\n  <match>` headers.
-/// Preserves every matched path, line number, and match text verbatim, failing closed on
-/// CRLF, NUL/ANSI escapes, invalid UTF-8, ambiguous colons, non-zero exit codes, or expansion.
+/// Shared line-numbered search output compressor grouping matches under `<path>:\n  <line>:<text>`.
+/// Enforces pre-split memory budgets, strict line-number validation, and operand-prefix matching;
+/// fails closed on CRLF, NUL/ANSI escapes, invalid UTF-8, colon-ambiguous paths, or expansion.
 pub fn filter_search(input: btk.filters.FilterInput, cfg: SearchConfig) -> btk.filters.FilterOutcome {
     if !btk.filters.is_zero_exit(input.exit) {
         return .Passthrough { reason: .NonZeroExit }
     }
-    if cfg.paths.is_empty() {
+    if !cfg.has_line_number || cfg.paths.is_empty() {
         return .Passthrough { reason: .UnsupportedFlags }
+    }
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
     }
     if btk.filters.has_cr(input.stdout.view_of()) {
         return .Passthrough { reason: .UnsupportedFormat }

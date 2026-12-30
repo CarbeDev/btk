@@ -51,7 +51,10 @@ test "ls handles empty output, empty dir fallback, bare single-column fallback, 
     assert btk.filters.system.filter_ls(ls_input("", ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .EmptyOutput }
     assert btk.filters.system.filter_ls(ls_input("total 0\n", ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
     assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\nsub\n", [], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
-    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l1"], .Code { code: 0u8 })) == .Passthrough { reason: .OutputExpanded }
+    // Conflicting format selectors (`-l` with `-1`) fail closed via UnsupportedFlags.
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l1"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-1l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+    assert btk.filters.system.filter_ls(ls_input("a.txt\nb.txt\n", ["-l", "-1"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
 
     let prefixed = "src/filters/system/ls.blood\nsrc/filters/system/find.blood\nsrc/filters/system/ lead.txt\n"
     match btk.filters.system.filter_ls(ls_input(prefixed, ["-1"], .Code { code: 0u8 })) {
@@ -92,6 +95,26 @@ test "ls fails closed on BSD/malformed formats, devices, CRLF, ANSI, invalid UTF
     // Embedded newline inside filename
     let embedded_nl = "total 8\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 line1\nline2\n"
     assert btk.filters.system.filter_ls(ls_input(embedded_nl, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Duplicate entry name within a directory block (forged record or duplicate operand)
+    let dup_entry = "total 8\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\n"
+    assert btk.filters.system.filter_ls(ls_input(dup_entry, ["-l"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Pre-split line budget enforcement (> 50,000 lines returns OutputTooLarge immediately)
+    let huge_lines = std.bytes.Bytes.with_capacity(100_004u64)
+    for _ in 0u64..50_002u64 {
+        huge_lines.push_bytes(b"a\n")
+    }
+    let args_budget: Vec<str> = Vec.new()
+    args_budget.push("-l")
+    let huge_in = btk.filters.FilterInput {
+        subcommand: "ls",
+        args: args_budget,
+        stdout: huge_lines.into_vec(),
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.system.filter_ls(huge_in) == .Passthrough { reason: .OutputTooLarge }
 
     // CRLF
     let crlf = "total 8\r\n-rw-r--r-- 1 dev users 3 Dec 30 11:48 a.txt\r\n"

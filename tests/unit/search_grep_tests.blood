@@ -25,13 +25,13 @@ test "grep groups recursive path:line:text and path:text matches by file header"
         .Passthrough { .. } => assert false,
     }
 
-    // Without `-n` (`path:text` format), match text containing colons is preserved verbatim.
-    let no_num = "src/main.blood:let x: u64 = 1;\nsrc/main.blood:let y: str = \"http://localhost:8080\";\nsrc/main.blood:    indented: true\n"
-    match btk.filters.search.filter_grep(grep_input(no_num, ["-H", "let", "src/main.blood"], .Code { code: 0u8 })) {
+    // With `-nH`, match text containing colons (including URLs and types) is preserved verbatim.
+    let with_colons = "src/main.blood:10:let x: u64 = 1;\nsrc/main.blood:20:let y: str = \"http://localhost:8080\";\nsrc/main.blood:30:    indented: true\n"
+    match btk.filters.search.filter_grep(grep_input(with_colons, ["-nH", "let", "src/main.blood"], .Code { code: 0u8 })) {
         .Filtered { stdout, .. } => {
             let s = std.text.from_utf8_slice(stdout.view_of())?
-            assert s.len() < no_num.len()
-            assert s == "src/main.blood:\n  let x: u64 = 1;\n  let y: str = \"http://localhost:8080\";\n      indented: true\n"
+            assert s.len() < with_colons.len()
+            assert s == "src/main.blood:\n  10:let x: u64 = 1;\n  20:let y: str = \"http://localhost:8080\";\n  30:    indented: true\n"
         },
         .Passthrough { .. } => assert false,
     }
@@ -62,6 +62,12 @@ test "grep rejects stdin traps, single-file no-filename mode, and unsupported fl
     assert !btk.filters.search.grep_flags_supported(["-e", "foo"])
     assert !btk.filters.search.grep_flags_supported(["-rn", "foo", "-"])
     assert !btk.filters.search.grep_flags_supported(["-rn", "foo", "--", "-"])
+    assert !btk.filters.search.grep_flags_supported(["-nH", "foo", "/dev/stdin"])
+    assert !btk.filters.search.grep_flags_supported(["-nH", "foo", "/dev/fd/0"])
+    assert !btk.filters.search.grep_flags_supported(["-nH", "foo", "/proc/self/fd/0"])
+    assert !btk.filters.search.grep_flags_supported(["-nH", "foo", "/proc/42/fd/3"])
+    assert !btk.filters.search.grep_flags_supported(["-r", "foo", "."])
+    assert !btk.filters.search.grep_flags_supported(["-H", "foo", "single.txt"])
     assert !btk.filters.search.grep_flags_supported(["-f", "-", "."])
     assert !btk.filters.search.grep_flags_supported(["--file=-", "."])
     assert !btk.filters.search.grep_flags_supported(["--file", "-", "."])
@@ -80,7 +86,7 @@ test "grep rejects stdin traps, single-file no-filename mode, and unsupported fl
     assert btk.filters.search.grep_flags_supported(["-rn", "foo", "."])
     assert btk.filters.search.grep_flags_supported(["-nH", "foo", "single.txt"])
     assert btk.filters.search.grep_flags_supported(["-niFw", "foo", "a.txt", "b.txt"])
-    assert btk.filters.search.grep_flags_supported(["-r", "--regexp=foo", "--color=never", "src"])
+    assert btk.filters.search.grep_flags_supported(["-rn", "--regexp=foo", "--color=never", "src"])
 }
 
 test "grep fails closed on ambiguous colons, single-match expansion, CRLF, ANSI, invalid UTF-8, and non-zero exits" {
@@ -100,9 +106,35 @@ test "grep fails closed on ambiguous colons, single-match expansion, CRLF, ANSI,
     let colon_name = "./sub/c:foo.txt:1:hit\n./sub/c:foo.txt:2:hit\n"
     assert btk.filters.search.filter_grep(grep_input(colon_name, ["-rn", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
 
-    // Filename with `:1:` (`./sub/c:1:d.txt`) under `-n`: repeated line number `1` fails strictly-increasing check.
+    // Filename with `:1:` (`./sub/c:1:d.txt`) under `-n`: both multi-match AND single-match fail closed!
     let colon_digit_name = "./sub/c:1:d.txt:1:hit 1\n./sub/c:1:d.txt:2:hit 2\n"
     assert btk.filters.search.filter_grep(grep_input(colon_digit_name, ["-rn", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let colon_single_mixed = "./src/a.txt:1:hit 1\n./src/a.txt:2:hit 2\n./sub/c:1:d.txt:1:hit\n"
+    assert btk.filters.search.filter_grep(grep_input(colon_single_mixed, ["-rn", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Colon inside directory segment like `/sys/devices/virtual/bdi/7:1/read_ahead_kb` fails closed.
+    let sysfs_with_n = "/sys/devices/virtual/bdi/7:1/read_ahead_kb:1:128\n/sys/devices/virtual/bdi/7:2/read_ahead_kb:1:128\n"
+    assert btk.filters.search.filter_grep(grep_input(sysfs_with_n, ["-rn", ".", "/sys/devices/virtual/bdi"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let sysfs_no_n = "/sys/devices/virtual/bdi/7:1/read_ahead_kb:128\n/sys/devices/virtual/bdi/7:2/read_ahead_kb:128\n"
+    assert btk.filters.search.filter_grep(grep_input(sysfs_no_n, ["-r", ".", "/sys/devices/virtual/bdi"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFlags }
+
+    // Pre-split line budget enforcement (> 50,000 lines returns OutputTooLarge immediately)
+    let huge_grep = std.bytes.Bytes.with_capacity(100_004u64)
+    for _ in 0u64..50_002u64 {
+        huge_grep.push_bytes(b"a\n")
+    }
+    let huge_args: Vec<str> = Vec.new()
+    huge_args.push("-rn")
+    huge_args.push("hit")
+    huge_args.push(".")
+    let huge_in = btk.filters.FilterInput {
+        subcommand: "grep",
+        args: huge_args,
+        stdout: huge_grep.into_vec(),
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.search.filter_grep(huge_in) == .Passthrough { reason: .OutputTooLarge }
 
     // Legacy stdout binary notice fails closed.
     let bin_notice = "Binary file ./bin.dat matches\n"

@@ -76,6 +76,28 @@ test "find fails closed on empty output, expansion, embedded newlines, ambiguous
     let embedded = ".\n./src/a\nb\n./src/c\n./src/d\n"
     assert btk.filters.system.filter_find(find_input(embedded, ["."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
 
+    // Adversarial embedded-newline directory `bucket\n.` replays `.` and `./src/bucket`
+    let forged_dup_dot = ".\n./src\n./src/bucket\n.\n./src/a.txt\n./src/b.txt\n"
+    assert btk.filters.system.filter_find(find_input(forged_dup_dot, ["."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let forged_dup_prefix = "./src/bucket\n./a\n./src/bucket\n./b\n"
+    assert btk.filters.system.filter_find(find_input(forged_dup_prefix, [".", "-type", "f"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Pre-split line budget enforcement (> 50,000 lines returns OutputTooLarge immediately)
+    let huge_find = std.bytes.Bytes.with_capacity(100_004u64)
+    for _ in 0u64..50_002u64 {
+        huge_find.push_bytes(b".\n")
+    }
+    let find_args: Vec<str> = Vec.new()
+    find_args.push(".")
+    let huge_find_in = btk.filters.FilterInput {
+        subcommand: "find",
+        args: find_args,
+        stdout: huge_find.into_vec(),
+        stderr: Vec.new(),
+        exit: .Code { code: 0u8 },
+    }
+    assert btk.filters.system.filter_find(huge_find_in) == .Passthrough { reason: .OutputTooLarge }
+
     // File literally named `:` inside a directory would collide with `dir/:` header
     let colon_file = "./src/a.txt\n./src/:\n./src/b.txt\n"
     assert btk.filters.system.filter_find(find_input(colon_file, ["."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }

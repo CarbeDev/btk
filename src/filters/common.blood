@@ -9,7 +9,31 @@ pub enum PassthroughReason {
     InvalidUtf8,
     BinaryOrControl,
     UnsupportedFormat,
+    OutputTooLarge,
     OutputExpanded,
+}
+
+/// Conservative pre-split processing budgets for M2 filters to prevent memory amplification
+/// under constrained virtual-memory limits (e.g. `ulimit -v 262144`).
+pub const MAX_FILTER_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_FILTER_LINES: u64 = 50_000u64
+
+/// Checks byte-size and newline-count budgets in a single zero-allocation scan BEFORE decoding
+/// or splitting captured stdout into per-line allocations.
+pub fn check_filter_budget(bytes: [u8]) -> std.Result<(), PassthroughReason> {
+    if bytes.len > MAX_FILTER_BYTES {
+        return .Err(.OutputTooLarge)
+    }
+    let lines: u64 = 0u64
+    for b in bytes {
+        if b == 10u8 {
+            lines += 1u64
+            if lines > MAX_FILTER_LINES {
+                return .Err(.OutputTooLarge)
+            }
+        }
+    }
+    .Ok(())
 }
 
 /// Pure, subprocess-free input passed to every filter.

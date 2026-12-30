@@ -149,8 +149,116 @@ for tool in grep rg; do
     rc=0
     printf '%s' "$stdin_payload" | build/btk "$tool" NO_SUCH_TOKEN >"$tmp/out" 2>"$tmp/err" || rc=$?
     [[ "$rc" -eq 1 && ! -s "$tmp/out" && ! -s "$tmp/err" ]]
+
+    # Explicit stdin / fd aliases must never lose stdin.
+    for alias_path in /dev/stdin /dev/fd/0 /proc/self/fd/0; do
+        raw_rc=0
+        printf '%s' "$stdin_payload" | "$tool" -nH match "$alias_path" >"$tmp/raw_alias.out" 2>"$tmp/raw_alias.err" || raw_rc=$?
+        btk_rc=0
+        printf '%s' "$stdin_payload" | build/btk "$tool" -nH match "$alias_path" >"$tmp/btk_alias.out" 2>"$tmp/btk_alias.err" || btk_rc=$?
+        [[ "$raw_rc" -eq 0 && "$btk_rc" -eq "$raw_rc" && ! -s "$tmp/btk_alias.err" ]]
+        cmp -s "$tmp/raw_alias.out" "$tmp/btk_alias.out"
+    done
 done
-echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, exit 1)'
+echo 'PASS M2 piped stdin preserved for grep and rg (implicit, -- -, -e, -f -, --file=-, /dev/stdin, /dev/fd/0, /proc/self/fd/0, exit 1)'
+
+# 1b. Host env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l conflict.
+printf -- '--vimgrep\n' >"$tmp/rg_vimgrep.conf"
+RIPGREP_CONFIG_PATH="$tmp/rg_vimgrep.conf" rg -n needle "$tmp/m2/sub" | sort >"$tmp/raw_rg_vim"
+RIPGREP_CONFIG_PATH="$tmp/rg_vimgrep.conf" build/btk rg -n needle "$tmp/m2/sub" | sort >"$tmp/btk_rg_vim"
+cmp -s "$tmp/raw_rg_vim" "$tmp/btk_rg_vim"
+
+printf -- '--file=-\n' >"$tmp/rg_file_stdin.conf"
+raw_rc=0
+printf 'needle\n' | RIPGREP_CONFIG_PATH="$tmp/rg_file_stdin.conf" rg -n "$tmp/m2/sub" "$tmp/m2/a.txt" >"$tmp/raw_rg_cfg_in" 2>"$tmp/raw_rg_cfg_err" || raw_rc=$?
+btk_rc=0
+printf 'needle\n' | RIPGREP_CONFIG_PATH="$tmp/rg_file_stdin.conf" build/btk rg -n "$tmp/m2/sub" "$tmp/m2/a.txt" >"$tmp/btk_rg_cfg_in" 2>"$tmp/btk_rg_cfg_err" || btk_rc=$?
+[[ "$raw_rc" -eq 0 && "$btk_rc" -eq 0 ]]
+diff -u <(sort "$tmp/raw_rg_cfg_in") <(sort "$tmp/btk_rg_cfg_in") >/dev/null
+
+raw_rc=0
+GREP_OPTIONS="--count" grep -rn needle "$tmp/m2/sub" >"$tmp/raw_grep_opt.out" 2>"$tmp/raw_grep_opt.err" || raw_rc=$?
+btk_rc=0
+GREP_OPTIONS="--count" build/btk grep -rn needle "$tmp/m2/sub" >"$tmp/btk_grep_opt.out" 2>"$tmp/btk_grep_opt.err" || btk_rc=$?
+[[ "$btk_rc" -eq "$raw_rc" ]]
+cmp -s "$tmp/raw_grep_opt.out" "$tmp/btk_grep_opt.out"
+cmp -s "$tmp/raw_grep_opt.err" "$tmp/btk_grep_opt.err"
+
+TIME_STYLE='+%b %e %H:%M UTC' ls -l "$tmp/m2/sub" >"$tmp/raw_ls_ts"
+TIME_STYLE='+%b %e %H:%M UTC' build/btk ls -l "$tmp/m2/sub" >"$tmp/btk_ls_ts"
+cmp -s "$tmp/raw_ls_ts" "$tmp/btk_ls_ts"
+
+QUOTING_STYLE=shell-escape ls -l "$tmp/m2/sub" >"$tmp/raw_ls_qs"
+QUOTING_STYLE=shell-escape build/btk ls -l "$tmp/m2/sub" >"$tmp/btk_ls_qs"
+cmp -s "$tmp/raw_ls_qs" "$tmp/btk_ls_qs"
+
+for conflict_flags in -l1 -1l; do
+    ls "$conflict_flags" "$tmp/m2/sub" >"$tmp/raw_ls_conf"
+    expect_status 0 ls "$conflict_flags" "$tmp/m2/sub"
+    cmp -s "$tmp/raw_ls_conf" "$tmp/out"
+done
+echo 'PASS M2 env guards (RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_STYLE, QUOTING_STYLE) and ls -l1/-1l passthrough'
+
+# 1c. Colon-containing paths (e.g. 7:1/read_ahead_kb, single-match c:1:d.txt) and single-file / fd content preservation.
+mkdir -p "$tmp/m2_colon/7:1" "$tmp/m2_colon/7:2" "$tmp/m2_single"
+printf '128\n' >"$tmp/m2_colon/7:1/read_ahead_kb"
+printf '128\n' >"$tmp/m2_colon/7:2/read_ahead_kb"
+printf '128\n128\n' >"$tmp/m2_colon/a.txt"
+printf '128\n' >"$tmp/m2_colon/c:1:d.txt"
+
+rg -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/raw_colon_no_n"
+build/btk rg -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/btk_colon_no_n"
+cmp -s "$tmp/raw_colon_no_n" "$tmp/btk_colon_no_n"
+
+rg -n -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/raw_colon_n"
+build/btk rg -n -g read_ahead_kb . "$tmp/m2_colon" | sort >"$tmp/btk_colon_n"
+cmp -s "$tmp/raw_colon_n" "$tmp/btk_colon_n"
+
+rg -n 128 "$tmp/m2_colon" | sort >"$tmp/raw_colon_mix"
+build/btk rg -n 128 "$tmp/m2_colon" | sort >"$tmp/btk_colon_mix"
+cmp -s "$tmp/raw_colon_mix" "$tmp/btk_colon_mix"
+
+grep -rn 128 "$tmp/m2_colon" >"$tmp/raw_colon_grep"
+expect_status 0 grep -rn 128 "$tmp/m2_colon"
+cmp -s "$tmp/raw_colon_grep" "$tmp/out"
+
+printf '%s:1:hit one\n%s:2:hit two\n' "$tmp/m2_single/f.txt" "$tmp/m2_single/f.txt" >"$tmp/m2_single/f.txt"
+rg -n hit "$tmp/m2_single/f.txt" >"$tmp/raw_sf_rg"
+expect_status 0 rg -n hit "$tmp/m2_single/f.txt"
+cmp -s "$tmp/raw_sf_rg" "$tmp/out"
+
+grep -rn hit "$tmp/m2_single/f.txt" >"$tmp/raw_sf_grep"
+expect_status 0 grep -rn hit "$tmp/m2_single/f.txt"
+cmp -s "$tmp/raw_sf_grep" "$tmp/out"
+
+printf '/dev/fd/3:1:hit one\n/dev/fd/3:2:hit two\n' >"$tmp/m2_single/fd3.txt"
+rg hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/raw_fd3_rg"
+build/btk rg hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/btk_fd3_rg"
+cmp -s "$tmp/raw_fd3_rg" "$tmp/btk_fd3_rg"
+rg -n hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/raw_fd3_rgn"
+build/btk rg -n hit /dev/fd/3 3<"$tmp/m2_single/fd3.txt" >"$tmp/btk_fd3_rgn"
+cmp -s "$tmp/raw_fd3_rgn" "$tmp/btk_fd3_rgn"
+echo 'PASS M2 colon-containing paths, single-file content, and /dev/fd/3 preservation'
+
+# 1d. Memory-budget regression under tight virtual memory (`ulimit -v 262144`, >50k lines & >8 MiB).
+mkdir -p "$tmp/m2_mem"
+awk 'BEGIN { for (i = 1; i <= 60000; i++) printf "needle line %d\n", i }' >"$tmp/m2_mem/many.txt"
+grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/raw_mem_grep"
+(ulimit -v 262144; build/btk grep -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_grep" 2>"$tmp/btk_mem_grep.err")
+[[ ! -s "$tmp/btk_mem_grep.err" ]]
+cmp -s "$tmp/raw_mem_grep" "$tmp/btk_mem_grep"
+
+rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/raw_mem_rg"
+(ulimit -v 262144; build/btk rg -nH needle "$tmp/m2_mem/many.txt" >"$tmp/btk_mem_rg" 2>"$tmp/btk_mem_rg.err")
+[[ ! -s "$tmp/btk_mem_rg.err" ]]
+cmp -s "$tmp/raw_mem_rg" "$tmp/btk_mem_rg"
+
+awk 'BEGIN { pad = sprintf("%0950d", 0); for (i = 1; i <= 9500; i++) printf "needle %d %s\n", i, pad }' >"$tmp/m2_mem/wide.txt"
+rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/raw_mem_wide"
+(ulimit -v 262144; build/btk rg -nH needle "$tmp/m2_mem/wide.txt" >"$tmp/btk_mem_wide" 2>"$tmp/btk_mem_wide.err")
+[[ ! -s "$tmp/btk_mem_wide.err" ]]
+cmp -s "$tmp/raw_mem_wide" "$tmp/btk_mem_wide"
+echo 'PASS M2 memory budget fallback under ulimit -v 262144 (60,000 lines & >9 MiB, exit 0, exact bytes)'
 
 # 2. find side-effect actions (-exec, -delete) and binary -print0 pass through safely.
 : >"$tmp/m2_find/killme.txt"

@@ -6,6 +6,9 @@ fixture_git_env() {
     export HOME="$work/home"
     export XDG_CONFIG_HOME="$work/xdg_config"
     export XDG_DATA_HOME="$work/xdg_data"
+    export XDG_CACHE_HOME="$work/xdg_cache"
+    export XDG_STATE_HOME="$work/xdg_state"
+    unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE
     export GIT_CONFIG_NOSYSTEM=1
     export GIT_CONFIG_GLOBAL=/dev/null
     export GIT_CEILING_DIRECTORIES="$work"
@@ -17,7 +20,7 @@ fixture_git_env() {
     export GIT_COMMITTER_DATE="2026-12-30T10:00:00+00:00"
     export RTK_TELEMETRY_DISABLED=1
     export LC_ALL=C
-    mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+    mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 }
 
 fixture_init_repo() {
@@ -160,4 +163,12 @@ fixture_m2_denied_dir() {
     mkdir -p "$dir/locked"
     printf 'needle visible\n' >"$dir/visible.txt"
     chmod 000 "$dir/locked"
+}
+
+fixture_m2_colon_dir() {
+    local dir="$1"
+    mkdir -p "$dir/7:1" "$dir/7:2"
+    printf '128\n' >"$dir/7:1/read_ahead_kb"
+    printf '128\n' >"$dir/7:2/read_ahead_kb"
+    printf '128\n128\n' >"$dir/a.txt"
 }

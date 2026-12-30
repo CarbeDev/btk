@@ -136,6 +136,9 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
         .Some(p) => p,
         .None => return .Passthrough { reason: .UnsupportedFlags },
     }
+    if btk.filters.check_filter_budget(input.stdout.view_of()) is .Err(reason) {
+        return .Passthrough { reason }
+    }
     if btk.filters.has_cr(input.stdout.view_of()) {
         return .Passthrough { reason: .UnsupportedFormat }
     }
@@ -153,6 +156,7 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
 
     let operands = parsed.start_paths.view_of()
     let groups: std.Map<str, Vec<str>> = std.Map.new()
+    let seen_paths: std.Map<str, bool> = std.Map.new()
     for line in lines {
         if line.len() == 0u64 || line.byte(0u64) == ' ' || line.ends_with("/:") {
             return .Passthrough { reason: .UnsupportedFormat }
@@ -160,6 +164,12 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
         if !btk.filters.path_matches_operands(line, operands) {
             return .Passthrough { reason: .UnsupportedFormat }
         }
+        // Fail closed on duplicate paths (catches duplicate roots and embedded-newline replays
+        // such as a directory named `bucket\n.` emitting `./src/bucket` multiple times).
+        if seen_paths.contains_str(line) {
+            return .Passthrough { reason: .UnsupportedFormat }
+        }
+        seen_paths.insert(line.clone(), true)
         match find_last_slash_in_path(line) {
             .Some(slash) => {
                 if slash + 1u64 < line.len() {

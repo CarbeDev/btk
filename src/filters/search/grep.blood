@@ -13,11 +13,14 @@ priv fn is_allowed_grep_short_char(b: u8) -> bool {
 }
 
 /// Parses `grep` arguments against a strict conservative allowlist.
-/// Guarantees zero stdin capture: rejects missing path operands, any bare `-` operand (before
-/// or after `--`), `-f`/`--file*`, and any machine-readable/context/count/unsupported flag.
-/// Also routes single-file searches without `-H`/`-r`/`-R` directly to passthrough because
-/// `grep` omits filename prefixes in that mode.
-priv fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
+/// Guarantees zero stdin capture and unambiguous line-numbered parsing:
+/// - Requires `-n` / `--line-number` (non-`-n` searches pass through directly).
+/// - Rejects missing path operands, bare `-` (before or after `--`), stdin/fd aliases
+///   (`/dev/stdin`, `/dev/fd/*`, `/proc/*/fd/*`, `/dev/tty`), `-f`/`--file*`, and any
+///   machine-readable/context/count/unsupported flag.
+/// - Requires filename-prefix eligibility (`-H`/`--with-filename`, `-r`/`-R`, or >= 2 paths);
+///   single-path `-r`/`-R` without `-H` is additionally verified to be a directory on the host.
+pub fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
     let has_line_number = false
     let has_with_filename = false
     let has_recursive = false
@@ -107,10 +110,14 @@ priv fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
         i += 1u64
     }
 
+    if !has_line_number {
+        return .None
+    }
+
     let paths: Vec<str> = Vec.new()
     if has_explicit_pattern {
         for p in positionals.view_of() {
-            if p.len() == 0u64 {
+            if p.len() == 0u64 || is_stdin_or_fd_path(p) {
                 return .None
             }
             paths.push(p.clone())
@@ -121,7 +128,7 @@ priv fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
             return .None
         }
         for k in 1u64..positionals.len() {
-            if positionals[k].len() == 0u64 {
+            if positionals[k].len() == 0u64 || is_stdin_or_fd_path(positionals[k]) {
                 return .None
             }
             paths.push(positionals[k].clone())
@@ -137,18 +144,35 @@ priv fn parse_grep_args(args: [str]) -> Option<SearchConfig> {
     }
     .Some(SearchConfig {
         has_line_number,
+        has_with_filename,
         use_heading: false,
         paths,
     })
 }
 
-/// Returns true when `grep` arguments are eligible for M2 filtering (explicit non-`-` paths,
-/// filename-prefixed output expected, and all flags within the conservative allowlist).
+/// Returns true when `grep` arguments are eligible for M2 filtering (line-numbered, explicit
+/// non-stdin/fd paths, filename-prefixed mode, and all flags within the conservative allowlist).
 pub fn grep_flags_supported(args: [str]) -> bool {
     parse_grep_args(args) is .Some { .. }
 }
 
-/// Compresses `grep` match output by grouping repeated file path prefixes under `<path>:` headers.
+/// Returns `.Some(path)` when a single-path `grep` invocation without `-H` requires host
+/// directory verification before capturing (because `grep -r` on a single regular file omits
+/// filename prefixes).
+pub fn grep_single_dir_check_path(args: [str]) -> Option<str> {
+    let cfg = match parse_grep_args(args) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if !cfg.has_with_filename && cfg.paths.len() == 1u64 {
+        .Some(cfg.paths[0u64].clone())
+    } else {
+        .None
+    }
+}
+
+/// Compresses line-numbered `grep` match output by grouping repeated file path prefixes under
+/// `<path>:` headers.
 pub fn filter_grep(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     if !btk.filters.is_zero_exit(input.exit) {
         return .Passthrough { reason: .NonZeroExit }
