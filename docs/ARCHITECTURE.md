@@ -248,9 +248,12 @@ provides per-host archives verified by embedded SHA-256 checksums in
 `scripts/bootstrap.sh` before extraction into `.toolchain/`. On NixOS 26.05
 x86_64, `scripts/bootstrap.sh` patches only the extracted `blood` and
 `blood-dev` ELF interpreters via `patchelf` inside `shell.nix` (which provides
-Clang, LLD, `patchelf`, and `ripgrep`). Only Linux x86_64 has been locally
-verified; Linux arm64 and macOS arm64 are untested here, and no musl or Windows
-support is claimed for BTK itself.
+Clang, LLD, `patchelf`, and `ripgrep`). Build and the full test suite passed in GitHub Actions CI across Linux `x86_64`
+(`ubuntu-24.04`), Linux `aarch64` (`ubuntu-24.04-arm`), and macOS Apple Silicon
+(`darwin-arm64`, `macos-15`) in
+[release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
+on tag `v0.1.0` (with local benchmarks measured on Linux `x86_64` only). Intel
+macOS (`x86_64`), musl Linux, and Windows are unsupported.
 
 ## Reference boundary (Apache-2.0 `rtk-oss` vs BUSL-1.1 `rtk-engine`)
 

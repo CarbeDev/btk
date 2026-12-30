@@ -10,11 +10,15 @@
 > directly to API bill reductions.
 
 > [!NOTE]
-> **Platform validation status:** All benchmark and conformance results below
-> were measured on **Linux x86_64 (Foundry / NixOS 26.05)**. **macOS (Apple
-> Silicon `Darwin-arm64`) validation has NOT yet been run** on this host and
-> will be executed locally on Kevin's Apple Silicon MacBook via
-> `scripts/validate_local.sh`. Linux `aarch64` has also not been executed here.
+> **Platform validation & benchmark scope:** All benchmark numbers below were
+> measured **only on Linux `x86_64` (Foundry / NixOS 26.05)** — no benchmark
+> results are claimed for other platforms. Build, unit tests, black-box CLI
+> checks, 3-way differential conformance, and release packaging passed in GitHub
+> Actions CI on **Linux `x86_64`** (`ubuntu-24.04`), **Linux `aarch64`**
+> (`ubuntu-24.04-arm`), and **macOS Apple Silicon (`darwin-arm64`, `macos-15`)**
+> in [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
+> on tag `v0.1.0` (and on `linux-x86_64` and `macos-arm64` in PR #6
+> [run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
 
 ## Reproduction
 
@@ -169,7 +173,7 @@ BTK separates **lossless 1:1 structural grouping** (`find`, `grep`, `rg`) from *
 
 No benchmark cases failed or were skipped on Linux x86_64.
 
-## Cross-Platform Portability & Expected macOS Behavior
+## Cross-Platform Portability & macOS Behavior
 
 `scripts/bootstrap.sh` (Blood `0.0.28`) and `scripts/bootstrap_rtk_oss.sh`
 (Apache-2.0 `rtk-oss` `v1.4.0`) pin verified SHA-256 archives for
@@ -179,28 +183,38 @@ test harnesses are Bash 3.2 and BSD-userland compatible (no `declare -A`, POSIX
 `ls --sort=*` and `grep --dereference-recursive`, and Linux-only guards for
 `/proc/self/fd/0` and `ulimit -v`, without weakening core functional assertions).
 
-### Expected Filter Behavior on macOS (Apple Silicon, BSD Userland)
+### Filter Behavior on macOS (Apple Silicon, BSD Userland)
 
-> **Reminder**: The matrix below is derived from code audit against Apple's
-> BSD `ls`/`find`/`grep` behavior and unit tests, and **has NOT yet been
-> executed on macOS hardware**. Run `scripts/validate_local.sh` on macOS to
-> verify live on hardware.
+> **Validation note**: Build, unit tests, black-box CLI checks, 3-way
+> differential conformance, and release packaging passed in GitHub Actions CI on
+> `macos-15` (`darwin-arm64`,
+> [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
+> and [PR #6 run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
+> The `@` extended-attribute and day-first locale passthrough rules below are
+> enforced by unit tests and fail-closed parser invariants (CI runs under
+> `LC_ALL=C` on temporary files without extended attributes). Benchmarks have
+> not been measured on macOS.
 
-| Command / Case | Expected Behavior on macOS | Notes |
+| Command / Case | Behavior on macOS | Notes |
 | --- | --- | --- |
 | `git status`, `git diff`, `git log` | **Compresses** (standard formats); **Passthrough** (machine-readable/custom flags) | `git` output format is identical across Linux and macOS. |
 | `ls -l`, `ls -la`, `ls -lh`, `ls -lF` (standard `C` / `en_US` locale, no `@` xattr) | **Compresses** | BTK accepts BSD double-spaced columns, BSD `-lh` byte suffixes (`0B`, `33B`, `512B`), and BSD `-lF` symlink suffixes (`link@ -> target`). |
 | `ls -l` with macOS `@` extended attributes (e.g. `com.apple.provenance` / `com.apple.quarantine`) | **Safe passthrough** | BTK fails closed on mode suffix `@` so extended-attribute indicators are never silently stripped. |
 | `ls -l` with day-first locale (`30 Dec 11:48`, e.g. `en_GB`) or `CLICOLOR_FORCE` set | **Safe passthrough** | Day-before-month dates fail closed in the parser; non-empty `CLICOLOR_FORCE` routes to zero-buffering passthrough pre-capture. |
 | `find` (pure read-only listing predicates) | **Compresses** (including BSD `find src/` double-slash paths preserved verbatim); **Passthrough** on `-exec`, `-delete`, `-print0`, etc. | Reconstructed paths preserve exact BSD `find` output verbatim and pass `lstat` host verification. |
-| `grep -rn` / `grep -nH` (Apple BSD `grep`) | **Compresses** (line-numbered multi-file/dir/`-H` searches); **Passthrough** on stdin/fd, `-R`, `GREP_OPTIONS`, non-zero exit (`1`/`2`) | Apple BSD `grep` exits `2` on permission errors even when matches exist, matching GNU `grep`; `--dereference-recursive` is probed by capability rather than version banner (unit-tested everywhere). |
+| `grep -rn` / `grep -nH` (Apple BSD `grep`) | **Compresses** (line-numbered multi-file/dir/`-H` searches); **Passthrough** on stdin/fd, `-R`, `-S`, `GREP_OPTIONS`, non-zero exit (`1`/`2`) | Apple BSD `grep` (2.6.0-FreeBSD) exits `2` on permission errors even when matches exist and treats `-R` as a non-dereferencing synonym for `-r`; `--dereference-recursive` is probed by capability rather than version banner. |
 | `rg -n` (ripgrep) | **Compresses** (line-numbered explicit-path searches); **Passthrough** on stdin/fd, `--json`, non-`-n`, `RIPGREP_CONFIG_PATH` | `rg` behavior is identical across Linux and macOS. |
 
-## Unexecuted / Out-of-Scope Benchmarks
+## Unmeasured / Out-of-Scope Benchmarks
 
-- **macOS Apple Silicon (`Darwin-arm64`)**: Not executed here (Linux Foundry
-  host). Scheduled for local execution on Kevin's MacBook via
-  `scripts/validate_local.sh`.
-- **Linux `aarch64`**: Not executed here (no arm64 Linux host available).
-- **M4 features** (config, opt-in metrics/history, additional filters): Not in
-  M3 scope.
+- **macOS Apple Silicon (`darwin-arm64`)**: Build and full test suite passed in
+  GitHub Actions CI (`macos-15`,
+  [run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)),
+  but benchmarks were not measured on macOS. Run `scripts/bench.sh` or
+  `scripts/validate_local.sh` locally on Apple Silicon to collect local numbers.
+- **Linux `aarch64`**: Build and full test suite passed in GitHub Actions CI
+  (`ubuntu-24.04-arm`,
+  [run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)),
+  but benchmarks were not measured on `aarch64`.
+- **M4+ features** (config, opt-in metrics/history, additional filters): Not in
+  M3 benchmark scope.

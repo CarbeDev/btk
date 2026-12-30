@@ -12,7 +12,7 @@ runner (`scripts/validate_local.sh`), cross-platform macOS/BSD portability
 fixes, and documented results in [benchmarks](docs/BENCHMARKS.md). M4 adds
 open-source release readiness: installation and compatibility docs, known
 limitations, an agent usage skill, portable release packaging with SHA-256
-checksums, a Homebrew formula template, gated CI/release workflows, and
+checksums, a Homebrew formula template, CI and release workflows, and
 contribution/release checklists. All other commands, stdin-reading searches,
 side-effect actions, and machine-readable or unrecognized flags pass through
 directly unchanged. There is no raw history persistence and zero RTK runtime
@@ -20,8 +20,10 @@ dependency.
 
 ## Documentation
 
-- [Installation](docs/INSTALL.md) — source builds, GitHub Release artifacts,
-  Homebrew (once a tap exists), prerequisites, and platform validation status.
+- [Installation](docs/INSTALL.md) — GitHub Release artifacts
+  ([v0.1.0](https://github.com/CarbeDev/btk/releases/tag/v0.1.0)), Homebrew
+  (`brew install carbedev/tap/btk`), source builds, prerequisites, and platform
+  validation status.
 - [Compatibility Matrix](docs/COMPATIBILITY.md) — per-command compression vs.
   passthrough rules and test coverage.
 - [Known Limitations](docs/LIMITATIONS.md) — capture ceiling, filter budgets,
@@ -34,6 +36,19 @@ dependency.
   reference boundaries.
 - [Contributing](CONTRIBUTING.md) and [Releasing](docs/RELEASING.md) — workflow
   conventions, invariants, and release checklist.
+
+## Quick Install
+
+Install via Homebrew (`CarbeDev/homebrew-tap`, macOS Apple Silicon and Linux):
+
+```sh
+brew install carbedev/tap/btk
+```
+
+Or download prebuilt tarballs (`btk-0.1.0-linux-x86_64.tar.gz`,
+`btk-0.1.0-linux-aarch64.tar.gz`, `btk-0.1.0-darwin-arm64.tar.gz`) and
+`SHA256SUMS` from the [v0.1.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.1.0).
+See [docs/INSTALL.md](docs/INSTALL.md) for checksum verification and source builds.
 
 ## Build, test, benchmark, and local validation
 
@@ -248,9 +263,15 @@ tokens, `tiktoken o200k_base` tokens, latency median/p95, wrapper vs. filter
 overhead breakdown, peak RSS, binary sizes, and `rtk-oss` truncation/behavior
 audit), along with the macOS BSD filter compression vs. passthrough matrix.
 
-Verified locally on Foundry (`NixOS 26.05 x86_64`). **macOS (Apple Silicon
-`Darwin-arm64`) validation has NOT yet been run** (deferred by Kevin) and
-**Linux `aarch64` has never been executed**. Intel macOS (`x86_64`) is
+Build, unit tests, black-box CLI tests, 3-way differential conformance, and
+release packaging passed in GitHub Actions CI across **Linux `x86_64`**
+(`ubuntu-24.04`), **Linux `aarch64`** (`ubuntu-24.04-arm`), and **macOS Apple
+Silicon (`darwin-arm64`, `macos-15`)** in
+[release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
+on tag `v0.1.0` (and on `linux-x86_64` and `macos-arm64` in PR #6 CI
+[run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)).
+Benchmarks in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) were measured only on
+**Linux `x86_64`** (Foundry / NixOS 26.05). Intel macOS (`x86_64`) is
 unsupported by the pinned Blood v0.0.28 toolchain. See
 [docs/INSTALL.md](docs/INSTALL.md), [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md),
 [docs/LIMITATIONS.md](docs/LIMITATIONS.md), and

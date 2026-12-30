@@ -4,9 +4,9 @@
 
 | Platform | Target name | Status | Notes |
 | --- | --- | --- | --- |
-| Linux `x86_64` (glibc) | `linux-x86_64` | **Validated** | Built, unit-tested, black-box CLI tested, 3-way conformance tested, benchmarked, and portable-binary smoke-tested. |
-| Linux `aarch64` (glibc) | `linux-aarch64` | **Prepared — NOT validated** | Build/bootstrap digests and packaging target exist, but have never been executed on arm64 Linux hardware. |
-| macOS Apple Silicon (`arm64`) | `darwin-arm64` | **Prepared — NOT validated** | Build/bootstrap digests and BSD userland support exist, but hardware validation on macOS has been deferred. |
+| Linux `x86_64` (glibc) | `linux-x86_64` | **Validated (CI + benchmarks)** | Build, full test suite (unit, CLI, 3-way conformance), and release packaging passed in GitHub Actions CI (`ubuntu-24.04`, [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680) and [PR #6 run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)); benchmarked locally on NixOS `x86_64`. |
+| Linux `aarch64` (glibc) | `linux-aarch64` | **Validated (CI)** | Build, full test suite (unit, CLI, 3-way conformance), and release packaging passed in GitHub Actions CI (`ubuntu-24.04-arm`, [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)). Benchmarks were measured on Linux `x86_64` only. |
+| macOS Apple Silicon (`arm64`) | `darwin-arm64` | **Validated (CI)** | Build, full test suite (unit, CLI, 3-way conformance), and release packaging passed in GitHub Actions CI (`macos-15`, [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680) and [PR #6 run 52773029881](https://github.com/CarbeDev/btk/actions/runs/52773029881)). Benchmarks were measured on Linux `x86_64` only; `ls -l` entries with `@` extended attributes safely pass through unchanged. |
 | Intel macOS (`x86_64`) | — | **Unsupported** | Pinned Blood v0.0.28 provides no `macos-x86_64` toolchain archive. |
 | Windows / musl Linux | — | **Unsupported** | Not targeted or tested. |
 
@@ -27,16 +27,16 @@ required):
 
 ## Option 1: Install from GitHub Release Artifacts
 
-> [!NOTE]
-> Release artifacts become available once the repository is public and a tagged
-> `v*` release is published (see [RELEASING.md](RELEASING.md)).
+Prebuilt archives (`btk-0.1.0-linux-x86_64.tar.gz`,
+`btk-0.1.0-linux-aarch64.tar.gz`, `btk-0.1.0-darwin-arm64.tar.gz`) and
+`SHA256SUMS` are published on the
+[v0.1.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.1.0).
 
-1. Download the tarball for your platform and `SHA256SUMS` from the GitHub
-   Release page (`https://github.com/CarbeDev/btk/releases`):
+1. Download the tarball for your platform and `SHA256SUMS`:
 
    ```sh
    VERSION="0.1.0"
-   TARGET="linux-x86_64"   # or: linux-aarch64, darwin-arm64 (unvalidated)
+   TARGET="linux-x86_64"   # or: linux-aarch64, darwin-arm64
    BASE="https://github.com/CarbeDev/btk/releases/download/v${VERSION}"
 
    curl -fLO "${BASE}/btk-${VERSION}-${TARGET}.tar.gz"
@@ -70,32 +70,29 @@ required):
    btk --help
    ```
 
-## Option 2: Install via Homebrew (Once a Tap Exists)
+## Option 2: Install via Homebrew
 
-> [!NOTE]
-> No Homebrew tap repository has been created yet while BTK is private. The
-> formula template lives in
-> [packaging/homebrew/btk.rb.template](../packaging/homebrew/btk.rb.template)
-> and is rendered at release time via
-> [scripts/render_homebrew_formula.sh](../scripts/render_homebrew_formula.sh).
-
-Once the `CarbeDev/homebrew-tap` repository is published:
+Install directly from the `CarbeDev/homebrew-tap` tap:
 
 ```sh
-brew tap CarbeDev/tap
+brew install carbedev/tap/btk
+btk --version
+```
+
+Or tap first and install:
+
+```sh
+brew tap carbedev/tap
 brew install btk
 btk --version
 ```
 
-Or in one command:
-
-```sh
-brew install CarbeDev/tap/btk
-```
-
-Supported Homebrew platforms will match the table above (Linux `x86_64`
-validated; Apple Silicon macOS and Linux `aarch64` unvalidated; Intel macOS
-unsupported).
+Supported Homebrew platforms match the table above: Linux `x86_64`, Linux
+`aarch64`, and Apple Silicon macOS (`darwin-arm64`) are CI-validated; Intel
+macOS (`x86_64`) is unsupported. The formula template lives in
+[packaging/homebrew/btk.rb.template](../packaging/homebrew/btk.rb.template) and
+is rendered via
+[scripts/render_homebrew_formula.sh](../scripts/render_homebrew_formula.sh).
 
 ## Option 3: Build from Source
 
@@ -120,7 +117,7 @@ nix-shell --run scripts/build.sh
 nix-shell --run scripts/test.sh
 ```
 
-On **other glibc Linux hosts** or **Apple Silicon macOS** (unvalidated):
+On **other glibc Linux hosts** or **Apple Silicon macOS**:
 
 ```sh
 scripts/build.sh

@@ -1,8 +1,8 @@
 # Rendered from packaging/homebrew/btk.rb.template by scripts/render_homebrew_formula.sh.
 # Platform validation status:
-#   - Linux x86_64: validated.
-#   - macOS Apple Silicon (darwin-arm64): build target prepared; NOT yet hardware-validated.
-#   - Linux aarch64: build target prepared; NOT yet hardware-validated.
+#   - Linux x86_64: build and full test suite passed in GitHub Actions CI (ubuntu-24.04); benchmarked locally.
+#   - macOS Apple Silicon (darwin-arm64): build and full test suite passed in GitHub Actions CI (macos-15).
+#   - Linux aarch64: build and full test suite passed in GitHub Actions CI (ubuntu-24.04-arm).
 #   - Intel macOS (darwin-x86_64): unsupported by the pinned Blood toolchain.
 class Btk < Formula
   desc "Blood Token Killer - fast, fail-closed CLI output compressor"
@@ -40,9 +40,10 @@ class Btk < Formula
 
   def caveats
     <<~EOS
-      Platform validation status:
-        - Linux x86_64: validated.
-        - macOS Apple Silicon (arm64) and Linux aarch64: prepared targets, NOT yet hardware-validated.
+      Platform status:
+        - Linux x86_64, Linux aarch64, and macOS Apple Silicon (arm64): build and full test suite passed in GitHub Actions CI.
+        - Benchmarks were measured on Linux x86_64 only.
+        - On macOS, `ls -l` entries with `@` extended attributes safely pass through unchanged.
         - Intel macOS (x86_64): unsupported by the pinned Blood toolchain.
     EOS
   end

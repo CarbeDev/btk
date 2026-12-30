@@ -1,11 +1,11 @@
 # Releasing BTK
 
-This checklist separates automated/local pre-release checks from the
-publication actions that require explicit approval from Kevin Carbeti.
+This checklist covers pre-release verification and maintainer release
+publication steps.
 
-## 1. Pre-Release Verification (Safe While Repository Is Private)
+## 1. Pre-Release Verification
 
-Run these checks on the release commit before requesting publication:
+Run these checks on the release commit before tagging:
 
 1. Confirm `VERSION_LINE` in `src/cli/args.blood` matches the intended release
    version (e.g. `btk 0.1.0\n` for tag `v0.1.0`).
@@ -32,52 +32,47 @@ Run these checks on the release commit before requesting publication:
    ```sh
    actionlint .github/workflows/ci.yml .github/workflows/release.yml
    ```
-   Confirm every job still contains `if: ${{ !github.event.repository.private }}`
-   so private-repo Actions minutes are never consumed accidentally.
-5. (Optional, when hardware is available) Run `scripts/validate_local.sh` on
-   Apple Silicon macOS (`darwin-arm64`) and/or Linux `aarch64`, and update
-   platform validation claims in `README.md`, `docs/INSTALL.md`,
-   `docs/LIMITATIONS.md`, and `packaging/homebrew/btk.rb.template` only after
-   those runs succeed.
+   Confirm workflow permissions stay least-privilege (`contents: read` by
+   default; `contents: write` only on the `release` job).
+5. Confirm `README.md`, `docs/INSTALL.md`, `docs/LIMITATIONS.md`,
+   `docs/BENCHMARKS.md`, and `packaging/homebrew/btk.rb.template` accurately
+   reflect current CI validation, benchmark scope, and release asset names.
 
-## 2. Publication Steps Requiring Kevin's Explicit Approval
+## 2. Release Publication Steps
 
 > [!IMPORTANT]
-> **Do not execute any step in this section automatically.** Each action below
-> requires Kevin's explicit approval.
+> **Do not execute publication steps automatically.** Tagging, publishing a
+> GitHub Release, and updating the Homebrew tap require explicit maintainer
+> approval.
 
-1. **Make the repository public**: Change `CarbeDev/btk` visibility from
-   private to public in GitHub repository settings (this also enables the
-   job-gated CI and release workflows).
-2. **Verify GitHub Actions and branch protection**: Confirm default branch
+1. **Verify GitHub Actions and branch protection**: Confirm default branch
    protections and workflow permissions (`contents: read` default; `release.yml`
    grants `contents: write` only on its `release` job).
-3. **Create and push the release tag**:
+2. **Create and push the annotated release tag**:
    ```sh
    git checkout main
    git pull --ff-only origin main
-   git tag -a v0.1.0 -m "Release v0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.1.0 -m "BTK v0.1.0"
+   git push origin refs/tags/v0.1.0
    ```
-   On a public repository, pushing `v*` triggers `.github/workflows/release.yml`
-   to build release tarballs, compute and verify `SHA256SUMS`, and create a
-   **draft** GitHub Release (`gh release create --draft --verify-tag`). The
-   workflow never publishes the release automatically.
-4. **Review and manually publish the draft GitHub Release**: Inspect the draft
+   Pushing `v*` triggers `.github/workflows/release.yml` to run the full test
+   suite and build release tarballs across `linux-x86_64` (`ubuntu-24.04`),
+   `linux-aarch64` (`ubuntu-24.04-arm`), and `darwin-arm64` (`macos-15`),
+   compute and verify `SHA256SUMS`, validate the rendered Homebrew formula, and
+   create a **draft** GitHub Release (`gh release create --draft --verify-tag`).
+   The workflow never publishes the release automatically.
+3. **Review and manually publish the draft GitHub Release**: Inspect the draft
    release in GitHub: verify the uploaded `btk-<version>-<os>-<arch>.tar.gz`
    archives (including `LICENSE`, `NOTICE`, and `licenses/BLOOD-LICENSE.txt`),
-   verify `SHA256SUMS` against downloaded assets, verify the release notes
-   accurately state which platforms were validated vs. unvalidated, and publish
-   the draft release manually only after Kevin's explicit approval.
-5. **Create and populate the Homebrew tap repository**:
-   - Create `CarbeDev/homebrew-tap` (public, Apache-2.0 or standard tap
-     layout).
-   - Render `Formula/btk.rb` from the published `SHA256SUMS`:
+   download the assets and run `sha256sum -c SHA256SUMS`, verify the release
+   notes accurately reflect platform validation and benchmark scope, and publish
+   the draft release manually.
+4. **Update the Homebrew tap (`CarbeDev/homebrew-tap`)**:
+   - Render `Formula/btk.rb` from the release `SHA256SUMS`:
      ```sh
      scripts/render_homebrew_formula.sh --from-sha256sums 0.1.0 SHA256SUMS -o Formula/btk.rb
      ```
    - Verify with `ruby -c Formula/btk.rb` and (where Homebrew is installed)
-     `brew audit --strict Formula/btk.rb` and `brew install --build-from-source` /
+     `brew audit --strict Formula/btk.rb` and `brew install carbedev/tap/btk` /
      `brew test btk`.
-   - Commit and push `Formula/btk.rb` to `CarbeDev/homebrew-tap`, then update
-     the Homebrew note in `docs/INSTALL.md`.
+   - Commit and push `Formula/btk.rb` to `CarbeDev/homebrew-tap`.
