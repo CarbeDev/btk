@@ -175,6 +175,11 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
                 if slash + 1u64 < line.len() {
                     let prefix = line[0u64..slash + 1u64].clone()
                     let base = line[slash + 1u64..line.len()].clone()
+                    // Reject `.` or `..` basenames under a parent prefix (catches forged
+                    // newline files like `./dir/.\n.` where both halves exist as directories).
+                    if base == "." || base == ".." {
+                        return .Passthrough { reason: .UnsupportedFormat }
+                    }
                     groups.push_entry(prefix, base)
                 } else {
                     groups.push_entry("", line.clone())
@@ -213,11 +218,31 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
     btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
 }
 
-/// Host-boundary post-validation for rewritten `find` output: reconstructs every emitted path
-/// and verifies it exists via `lstat`. Any forged embedded-newline split (e.g. a directory
-/// named `bucket\n.` producing `./long_directory/bucket` and `./a`) fails `lstat` and falls
-/// back to the exact original captured stdout bytes.
-pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+/// Host-boundary post-validation for rewritten `find` output:
+/// 1. Checks every adjacent raw line pair `raw_lines[i] + "\n" + raw_lines[i + 1]` via `lstat`;
+///    if any joined newline path exists on disk (even when both split fragments also exist),
+///    falls back immediately to original stdout bytes.
+/// 2. Reconstructs every emitted path from `filtered_stdout` and verifies it exists via `lstat`.
+pub fn verify_find_on_host(raw_stdout: [u8], filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    let raw_text = std.text.from_utf8_slice(raw_stdout) catch {
+        std.Malformed { .. } => return false,
+    }
+    let raw_lines = std.text.lines(raw_text)
+    if raw_lines.len() >= 2u64 {
+        for i in 0u64..raw_lines.len() - 1u64 {
+            let joined = "${raw_lines[i]}\n${raw_lines[i + 1u64]}"
+            let exists = try {
+                let _st = std.sys.Fs.lstat(joined)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if exists {
+                return false
+            }
+        }
+    }
+
     let text = std.text.from_utf8_slice(filtered_stdout) catch {
         std.Malformed { .. } => return false,
     }

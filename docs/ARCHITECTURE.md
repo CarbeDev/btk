@@ -156,13 +156,16 @@ re-executing the child.
     should still use `ls --zero`, which BTK passes through untouched.
   - `find`: validates that every output line is non-empty, unique (failing
     closed on duplicate paths or repeated parent prefixes from embedded-newline
-    replays), does not start with space or end with `/:`, and matches one of
-    the invocation's explicit starting path operands (default `.`). Groups
-    entries by parent directory (`dir/:\n  name`) per directory only when
-    grouping strictly saves bytes. Before committing a rewrite, host-boundary
-    post-validation (`verify_find_on_host`) reconstructs every emitted path and
-    verifies it via `lstat`, falling back to original captured bytes on forged
-    newline splits. Callers requiring newline-safe traversal should still use
+    replays), does not start with space or end with `/:`, does not have a `.`
+    or `..` child basename under a parent prefix, and matches one of the
+    invocation's explicit starting path operands (default `.`). Groups entries
+    by parent directory (`dir/:\n  name`) per directory only when grouping
+    strictly saves bytes. Before committing a rewrite, host-boundary
+    post-validation (`verify_find_on_host`) checks every adjacent raw line pair
+    `raw_lines[i] + "\n" + raw_lines[i+1]` via `lstat` (catching embedded-newline
+    files even when both split halves also exist on disk) and verifies every
+    reconstructed path via `lstat`, falling back to original captured bytes on
+    any failure. Callers requiring newline-safe traversal should still use
     `find ... -print0`, which BTK passes through untouched.
   - `grep` and `rg`: filter only line-numbered (`-n`/`--line-number`) searches
     whose filename prefixes are guaranteed (`-H`/`--with-filename`, 2+ path

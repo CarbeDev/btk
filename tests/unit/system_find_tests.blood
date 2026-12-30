@@ -82,6 +82,12 @@ test "find fails closed on empty output, expansion, embedded newlines, ambiguous
     let forged_dup_prefix = "./src/bucket\n./a\n./src/bucket\n./b\n"
     assert btk.filters.system.filter_find(find_input(forged_dup_prefix, [".", "-type", "f"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
 
+    // Child basename `.` or `..` under a parent prefix fails closed (e.g. forged `$'.\n.'` file).
+    let dot_child = "./src/filters/.\n.\n./src/filters/a.txt\n./src/filters/b.txt\n"
+    assert btk.filters.system.filter_find(find_input(dot_child, [".", "-type", "f"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let dotdot_child = "./src/filters/..\n./src/filters/a.txt\n./src/filters/b.txt\n"
+    assert btk.filters.system.filter_find(find_input(dotdot_child, [".", "-type", "f"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
     // Pre-split line budget enforcement (> 50,000 lines returns OutputTooLarge immediately)
     let huge_find = std.bytes.Bytes.with_capacity(100_004u64)
     for _ in 0u64..50_002u64 {
@@ -136,7 +142,7 @@ test "find handles large 250-path tree with bounded allocation and large shrinka
     }
 }
 
-test "find host verification accepts real grouped paths and rejects forged non-existent splits" {
+test "find host verification accepts real grouped paths and rejects forged splits even when both halves exist" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("btk-find-host")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
@@ -146,11 +152,31 @@ test "find host verification accepts real grouped paths and rejects forged non-e
         std.sys.write_text("$sub/a.txt", "a\n")?
         std.sys.write_text("$sub/b.txt", "b\n")?
 
+        let valid_raw = "$sub/a.txt\n$sub/b.txt\n"
         let valid_grouped = "$sub/:\n  a.txt\n  b.txt\n"
-        assert btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(valid_grouped).view_of())
+        assert btk.filters.system.verify_find_on_host(
+            btk.filters.str_to_bytes(valid_raw).view_of(),
+            btk.filters.str_to_bytes(valid_grouped).view_of(),
+        )
 
         // Forged newline split (`$sub/bucket` does not exist on disk) must fail host verification.
+        let forged_raw = "$sub/a.txt\n$sub/bucket\n$root/ghost\n"
         let forged_grouped = "$sub/:\n  a.txt\n  bucket\n$root/ghost\n"
-        assert !btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(forged_grouped).view_of())
+        assert !btk.filters.system.verify_find_on_host(
+            btk.filters.str_to_bytes(forged_raw).view_of(),
+            btk.filters.str_to_bytes(forged_grouped).view_of(),
+        )
+
+        // Adjacent raw lines whose newline-joined path exists on disk must fail even if BOTH halves exist!
+        std.sys.Fs.make_dir_all("$sub/exist_dir")?
+        std.sys.Fs.make_dir_all("$root/exist_file")?
+        std.sys.Fs.make_dir_all("$sub/exist_dir\n$root")?
+        std.sys.write_text("$sub/exist_dir\n$root/exist_file", "x\n")?
+        let both_exist_raw = "$sub/exist_dir\n$root/exist_file\n$sub/a.txt\n$sub/b.txt\n"
+        let both_exist_grouped = "$sub/:\n  exist_dir\n  a.txt\n  b.txt\n$root/exist_file\n"
+        assert !btk.filters.system.verify_find_on_host(
+            btk.filters.str_to_bytes(both_exist_raw).view_of(),
+            btk.filters.str_to_bytes(both_exist_grouped).view_of(),
+        )
     }
 }

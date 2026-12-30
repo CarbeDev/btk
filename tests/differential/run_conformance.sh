@@ -395,7 +395,9 @@ reconstruct_btk_find() {
 }
 
 # Extracts unambiguous tab-delimited `<path>\t<line>\t<text>` records from raw line-numbered
-# search output (`path:line:text`). Exits non-zero on any malformed record.
+# search output (`path:line:text`). Rejects any malformed line or ambiguous secondary
+# `:<positive-digits>:` boundary (e.g. `./report:7:1:hit` or `./report:7:old copy.txt:1:hit`)
+# with non-zero exit code 2.
 extract_raw_search_records() {
     awk '
         {
@@ -408,6 +410,7 @@ extract_raw_search_records() {
             lno = substr(rest, 1, c2 - 1)
             if (lno !~ /^[1-9][0-9]*$/) exit 2
             txt = substr(rest, c2 + 1)
+            if (txt ~ /^[1-9][0-9]*:/ || txt ~ /:[1-9][0-9]*:/) exit 2
             printf "%s\t%s\t%s\n", path, lno, txt
         }
     ' "$1"
@@ -913,9 +916,24 @@ run_checker_self_tests() {
         exit 1
     fi
 
-    # 2. Misattributed `report:7` path (`./report:\n  7:1:hit\n`) must not match true `(./report:7, 1, hit)`.
-    printf './report:7\t1\thit\n' >"$sdir/srch_true_rec"
+    # 2. Misattributed `report:7` path (`./report:7:1:hit` vs `./report:\n  7:1:hit\n`) must fail
+    #    both `extract_raw_search_records` and `compare_search_records` directly.
+    printf './report:7:1:hit\n' >"$sdir/srch_colon_raw"
+    printf './report:7:old copy.txt:1:hit\n' >"$sdir/srch_colon_space_raw"
     printf './report:\n  7:1:hit\n' >"$sdir/srch_misattr"
+    if extract_raw_search_records "$sdir/srch_colon_raw" >"$sdir/srch_colon_raw_rec"; then
+        echo "SELFTEST FAIL: extract_raw_search_records accepted ambiguous ./report:7:1:hit" >&2
+        exit 1
+    fi
+    if extract_raw_search_records "$sdir/srch_colon_space_raw" >"$sdir/srch_colon_space_rec"; then
+        echo "SELFTEST FAIL: extract_raw_search_records accepted ambiguous ./report:7:old copy.txt:1:hit" >&2
+        exit 1
+    fi
+    if compare_search_records "$sdir/srch_colon_raw" "$sdir/srch_misattr"; then
+        echo "SELFTEST FAIL: compare_search_records passed misattributed ./report:7:1:hit" >&2
+        exit 1
+    fi
+    printf './report:7\t1\thit\n' >"$sdir/srch_true_rec"
     extract_btk_search_records "$sdir/srch_misattr" >"$sdir/srch_misattr_rec" || {
         echo "SELFTEST FAIL: extractor rejected syntactically valid search block" >&2
         exit 1
