@@ -1,0 +1,34 @@
+namespace btk
+
+priv fn status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 125,
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let argv = std.os.args_bytes()
+        if argv.is_empty() {
+            std.sys.Stdio.write_err_bytes("usage: btk <command> [args...]\n")?
+            return 2
+        }
+        let cmd = std.sys.RawCommand.new(move argv)
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        let exit = std.sys.run_raw_inherit(cmd, opts) catch {
+            err => {
+                std.sys.Stdio.write_err_bytes("btk: $err\n")?
+                return if err.kind is .NotFound { 127 } else { 125 }
+            },
+        }
+        status(exit)
+    }
+}

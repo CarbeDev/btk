@@ -1,0 +1,16 @@
+namespace btk
+
+test "native host feasibility" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("btk")?
+        defer { std.r#test.TempDir.close_quiet(move t) }
+        let path = "${std.r#test.TempDir.path(t)}/probe"
+        std.sys.write_text(path, "ok")?
+        assert std.sys.Fs.read_text(path)? == "ok"
+        let answer = scope {
+            let job = fork { 42u64 }
+            std.tasks.Task.join_ok(move job)
+        }
+        assert answer == 42
+    }
+}

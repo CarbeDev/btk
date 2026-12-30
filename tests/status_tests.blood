@@ -1,0 +1,7 @@
+namespace btk
+
+test "translate POSIX termination status" {
+    assert status(.Code { code: 255 }) == 255
+    assert status(.Signal { number: 15 }) == 143
+    assert status(.Unknown) == 125
+}
