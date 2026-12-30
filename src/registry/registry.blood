@@ -72,3 +72,15 @@ pub fn apply(id: FilterId, input: btk.filters.FilterInput) -> btk.filters.Filter
         .SearchRg => btk.filters.search.filter_rg(input),
     }
 }
+
+/// Host-boundary post-validation for rewritten M2 outputs. Verifies emitted filesystem paths
+/// via `lstat` before committing a rewrite so forged newline records or ambiguous colon-split
+/// prefixes fail closed to original captured stdout bytes.
+pub fn verify_filtered_on_host(id: FilterId, args: [str], filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    match id {
+        .SystemLs => btk.filters.system.verify_ls_on_host(args, filtered_stdout),
+        .SystemFind => btk.filters.system.verify_find_on_host(filtered_stdout),
+        .SearchGrep | .SearchRg => btk.filters.search.verify_search_on_host(filtered_stdout),
+        .GitStatus | .GitDiff | .GitLog => true,
+    }
+}

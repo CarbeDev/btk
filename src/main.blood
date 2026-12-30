@@ -52,7 +52,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 }
                 match btk.registry.apply(filter, input) {
                     .Filtered { stdout, stderr } => {
-                        write_streams(stdout.view_of(), stderr.view_of())?
+                        if btk.registry.verify_filtered_on_host(filter, input.args.view_of(), stdout.view_of()) {
+                            write_streams(stdout.view_of(), stderr.view_of())?
+                        } else {
+                            write_streams(input.stdout.view_of(), input.stderr.view_of())?
+                        }
                     },
                     .Passthrough { .. } => {
                         write_streams(input.stdout.view_of(), input.stderr.view_of())?

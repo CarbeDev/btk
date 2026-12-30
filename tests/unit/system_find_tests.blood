@@ -135,3 +135,22 @@ test "find handles large 250-path tree with bounded allocation and large shrinka
         .Passthrough { .. } => assert false,
     }
 }
+
+test "find host verification accepts real grouped paths and rejects forged non-existent splits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-find-host")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let sub = "$root/long_directory"
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text("$sub/a.txt", "a\n")?
+        std.sys.write_text("$sub/b.txt", "b\n")?
+
+        let valid_grouped = "$sub/:\n  a.txt\n  b.txt\n"
+        assert btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(valid_grouped).view_of())
+
+        // Forged newline split (`$sub/bucket` does not exist on disk) must fail host verification.
+        let forged_grouped = "$sub/:\n  a.txt\n  bucket\n$root/ghost\n"
+        assert !btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(forged_grouped).view_of())
+    }
+}

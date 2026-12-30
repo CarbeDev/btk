@@ -329,29 +329,36 @@ check_bypass_status() {
 
 # --- M2 lossless reconstruction & semantic fact checkers ---
 
-# Extracts `<kind> <exact_name>` from raw GNU `ls -l` output (preserving leading filename spaces).
+# Extracts `<kind>\t<size>\t<exact_name>` from raw GNU `ls -l` output (preserving size and
+# exact leading/trailing filename spaces). Exits non-zero on any unrecognized row.
 extract_raw_ls_entries() {
     awk '
         /^total / { next }
         /^[-dlps][-rwxstST+.]*[ ]+[0-9]+[ ]+[^ ]+[ ]+[^ ]+[ ]+[^ ]+[ ]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ ]+[0-9]+[ ]+([0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9][0-9]) / {
             kind = substr($0, 1, 1)
+            size = $5
             line = $0
             sub(/^[-dlps][-rwxstST+.]*[ ]+[0-9]+[ ]+[^ ]+[ ]+[^ ]+[ ]+[^ ]+[ ]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ ]+[0-9]+[ ]+([0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9][0-9]) /, "", line)
-            print kind " " line
+            printf "%s\t%s\t%s\n", kind, size, line
             next
         }
         { exit 2 }
     ' "$1"
 }
 
-# Extracts `<kind> <exact_name>` from BTK compressed `ls -l` output (preserving leading filename spaces).
+# Extracts `<kind>\t<size>\t<exact_name>` from BTK compressed `ls -l` output (preserving size
+# and exact leading/trailing filename spaces). Exits non-zero on any unrecognized row.
 extract_btk_ls_entries() {
     awk '
         /^[-dlps] [^ ]+ / {
             kind = substr($0, 1, 1)
-            line = $0
-            sub(/^[-dlps] [^ ]+ /, "", line)
-            print kind " " line
+            rest = substr($0, 3)
+            sp = index(rest, " ")
+            if (sp <= 1) exit 2
+            size = substr(rest, 1, sp - 1)
+            name = substr(rest, sp + 1)
+            if (length(name) == 0) exit 2
+            printf "%s\t%s\t%s\n", kind, size, name
             next
         }
         { exit 2 }
@@ -359,56 +366,150 @@ extract_btk_ls_entries() {
 }
 
 # Reconstructs BTK directory-grouped `find` output back into flat full paths.
+# Exits non-zero on any malformed or dangling header/entry.
 reconstruct_btk_find() {
     awk '
-        BEGIN { prefix = "" }
+        BEGIN { prefix = ""; prefix_count = 0 }
         /^  / {
             if (prefix == "") exit 2
             print prefix substr($0, 3)
+            prefix_count++
             next
         }
         /\/:$/ {
+            if (prefix != "" && prefix_count == 0) exit 2
             prefix = substr($0, 1, length($0) - 1)
+            prefix_count = 0
             next
         }
         {
+            if (prefix != "" && prefix_count == 0) exit 2
             prefix = ""
+            prefix_count = 0
             print $0
+        }
+        END {
+            if (prefix != "" && prefix_count == 0) exit 2
         }
     ' "$1"
 }
 
-# Reconstructs BTK file-grouped line-numbered search output back into `path:line:text`.
-reconstruct_btk_search() {
+# Extracts unambiguous tab-delimited `<path>\t<line>\t<text>` records from raw line-numbered
+# search output (`path:line:text`). Exits non-zero on any malformed record.
+extract_raw_search_records() {
     awk '
-        BEGIN { header = "" }
+        {
+            c1 = index($0, ":")
+            if (c1 <= 1) exit 2
+            path = substr($0, 1, c1 - 1)
+            rest = substr($0, c1 + 1)
+            c2 = index(rest, ":")
+            if (c2 <= 1) exit 2
+            lno = substr(rest, 1, c2 - 1)
+            if (lno !~ /^[1-9][0-9]*$/) exit 2
+            txt = substr(rest, c2 + 1)
+            printf "%s\t%s\t%s\n", path, lno, txt
+        }
+    ' "$1"
+}
+
+# Extracts unambiguous tab-delimited `<path>\t<line>\t<text>` records from BTK grouped search
+# output (`path:\n  line:text`) WITHOUT re-joining with `:`. Exits non-zero on malformed lines
+# or headers with zero matches.
+extract_btk_search_records() {
+    awk '
+        BEGIN { header = ""; matches = 0 }
         /^  / {
             if (header == "") exit 2
-            print header ":" substr($0, 3)
+            body = substr($0, 3)
+            c = index(body, ":")
+            if (c <= 1) exit 2
+            lno = substr(body, 1, c - 1)
+            if (lno !~ /^[1-9][0-9]*$/) exit 2
+            txt = substr(body, c + 1)
+            printf "%s\t%s\t%s\n", header, lno, txt
+            matches++
             next
         }
         /:$/ {
+            if (header != "" && matches == 0) exit 2
             header = substr($0, 1, length($0) - 1)
+            if (length(header) == 0) exit 2
+            matches = 0
             next
         }
         { exit 2 }
+        END {
+            if (header == "" || matches == 0) exit 2
+        }
     ' "$1"
+}
+
+# Explicit-status temp-file comparators (never hide AWK exit codes inside `<(...)`).
+compare_sorted_lines() {
+    local a="$1" b="$2"
+    local sa sb
+    sa="$(mktemp "$WORK/cmp.XXXXXX")"
+    sb="$(mktemp "$WORK/cmp.XXXXXX")"
+    sort "$a" >"$sa" || return 1
+    sort "$b" >"$sb" || return 1
+    cmp -s "$sa" "$sb"
+}
+
+compare_ls_records() {
+    local raw_file="$1" btk_file="$2"
+    local r_rec b_rec r_s b_s
+    r_rec="$(mktemp "$WORK/ls_raw.XXXXXX")"
+    b_rec="$(mktemp "$WORK/ls_btk.XXXXXX")"
+    r_s="$(mktemp "$WORK/ls_raw_s.XXXXXX")"
+    b_s="$(mktemp "$WORK/ls_btk_s.XXXXXX")"
+    extract_raw_ls_entries "$raw_file" >"$r_rec" || return 1
+    extract_btk_ls_entries "$btk_file" >"$b_rec" || return 1
+    sort "$r_rec" >"$r_s" || return 1
+    sort "$b_rec" >"$b_s" || return 1
+    cmp -s "$r_s" "$b_s"
+}
+
+compare_find_records() {
+    local raw_file="$1" btk_file="$2"
+    local b_rec r_s b_s
+    b_rec="$(mktemp "$WORK/find_btk.XXXXXX")"
+    r_s="$(mktemp "$WORK/find_raw_s.XXXXXX")"
+    b_s="$(mktemp "$WORK/find_btk_s.XXXXXX")"
+    reconstruct_btk_find "$btk_file" >"$b_rec" || return 1
+    sort "$raw_file" >"$r_s" || return 1
+    sort "$b_rec" >"$b_s" || return 1
+    cmp -s "$r_s" "$b_s"
+}
+
+compare_search_records() {
+    local raw_file="$1" btk_file="$2"
+    local r_rec b_rec r_s b_s
+    r_rec="$(mktemp "$WORK/srch_raw.XXXXXX")"
+    b_rec="$(mktemp "$WORK/srch_btk.XXXXXX")"
+    r_s="$(mktemp "$WORK/srch_raw_s.XXXXXX")"
+    b_s="$(mktemp "$WORK/srch_btk_s.XXXXXX")"
+    extract_raw_search_records "$raw_file" >"$r_rec" || return 1
+    extract_btk_search_records "$btk_file" >"$b_rec" || return 1
+    sort "$r_rec" >"$r_s" || return 1
+    sort "$b_rec" >"$b_s" || return 1
+    cmp -s "$r_s" "$b_s"
 }
 
 check_ls_long() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(extract_raw_ls_entries "$raw_out" | sort) <(extract_btk_ls_entries "$out" | sort) >/dev/null || return 1
+        compare_ls_records "$raw_out" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     elif [[ "$impl" == "raw" ]]; then
         local entries
         entries="$(extract_raw_ls_entries "$out")" || return 1
-        grep -qxF -- "- a.txt" <<<"$entries" || return 1
-        grep -qxF -- "- extra.txt" <<<"$entries" || return 1
-        grep -qxF -- "- helper.txt" <<<"$entries" || return 1
-        grep -qxF -- "l link_a -> a.txt" <<<"$entries" || return 1
-        grep -qxF -- "d sub" <<<"$entries" || return 1
+        grep -qE $'^-\t[^\t]+\ta\.txt$' <<<"$entries" || return 1
+        grep -qE $'^-\t[^\t]+\textra\.txt$' <<<"$entries" || return 1
+        grep -qE $'^-\t[^\t]+\thelper\.txt$' <<<"$entries" || return 1
+        grep -qE $'^l\t[^\t]+\tlink_a -> a\.txt$' <<<"$entries" || return 1
+        grep -qE $'^d\t[^\t]+\tsub$' <<<"$entries" || return 1
     else
         # rtk-oss strips `.` and `..` and formats dirs with trailing `/`.
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 5 ]] || return 1
@@ -432,7 +533,7 @@ check_ls_unusual() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(extract_raw_ls_entries "$raw_out" | sort) <(extract_btk_ls_entries "$out" | sort) >/dev/null || return 1
+        compare_ls_records "$raw_out" "$out" || return 1
         # Verify leading space of ` lead.txt` sits strictly after `<kind> <size> `, not indentation.
         grep -qE '^- [0-9]+  lead\.txt$' "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
@@ -440,11 +541,11 @@ check_ls_unusual() {
         local entries
         entries="$(extract_raw_ls_entries "$out")" || return 1
         [[ "$(wc -l <<<"$entries" | tr -d ' ')" -eq 7 ]] || return 1
-        grep -qxF -- "-  lead.txt" <<<"$entries" || return 1
-        grep -qxF -- "- -dash.txt" <<<"$entries" || return 1
-        grep -qxF -- "- old file.txt" <<<"$entries" || return 1
-        grep -qxF -- "- café_日本語.txt" <<<"$entries" || return 1
-        grep -qxF -- "l link space -> old file.txt" <<<"$entries" || return 1
+        grep -qE $'^-\t[0-9]+\t lead\.txt$' <<<"$entries" || return 1
+        grep -qE $'^-\t[0-9]+\t-dash\.txt$' <<<"$entries" || return 1
+        grep -qE $'^-\t[0-9]+\told file\.txt$' <<<"$entries" || return 1
+        grep -qE $'^-\t[0-9]+\tcafé_日本語\.txt$' <<<"$entries" || return 1
+        grep -qE $'^l\t[0-9]+\tlink space -> old file\.txt$' <<<"$entries" || return 1
     else
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 5 ]] || return 1
         grep -qF "old file.txt" "$out" || return 1
@@ -459,7 +560,7 @@ check_ls_large() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(extract_raw_ls_entries "$raw_out" | sort) <(extract_btk_ls_entries "$out" | sort) >/dev/null || return 1
+        compare_ls_records "$raw_out" "$out" || return 1
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 30 ]] || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     elif [[ "$impl" == "raw" ]]; then
@@ -496,7 +597,7 @@ check_find_tree() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
+        compare_find_records "$raw_out" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     elif [[ "$impl" == "raw" ]]; then
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 10 ]] || return 1
@@ -519,7 +620,7 @@ check_find_type_f() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
+        compare_find_records "$raw_out" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     elif [[ "$impl" == "raw" ]]; then
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 4 ]] || return 1
@@ -553,7 +654,7 @@ check_find_unusual() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
+        compare_find_records "$raw_out" "$out" || return 1
         # Verify 2-space indent + 1-space leading filename = 3 leading spaces on ` lead.txt`.
         grep -qxF "   lead.txt" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
@@ -577,7 +678,7 @@ check_find_large() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_find "$out" | sort) >/dev/null || return 1
+        compare_find_records "$raw_out" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     else
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 120 ]] || return 1
@@ -606,11 +707,11 @@ check_search_matches() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_search "$out" | sort) >/dev/null || return 1
+        compare_search_records "$raw_out" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     else
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 6 ]] || return 1
-        diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
+        compare_sorted_lines "$raw_out" "$out" || return 1
     fi
 }
 
@@ -618,14 +719,14 @@ check_rg_no_line_num() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     [[ "$(wc -l <"$out" | tr -d ' ')" -eq 6 ]] || return 1
-    diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
+    compare_sorted_lines "$raw_out" "$out" || return 1
 }
 
 check_rg_colon_path() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     [[ "$(wc -l <"$out" | tr -d ' ')" -eq 2 ]] || return 1
-    diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
+    compare_sorted_lines "$raw_out" "$out" || return 1
 }
 
 check_search_nomatch() {
@@ -643,12 +744,12 @@ check_search_unusual() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_search "$out" | sort) >/dev/null || return 1
+        compare_search_records "$raw_out" "$out" || return 1
         grep -qxF "./sub/ lead.txt:" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     else
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 8 ]] || return 1
-        diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
+        compare_sorted_lines "$raw_out" "$out" || return 1
     fi
 }
 
@@ -656,11 +757,11 @@ check_search_large() {
     local impl="$1" _dir="$2" rc="$3" out="$4" err="$5" raw_out="$6"
     [[ "$rc" -eq 0 && ! -s "$err" ]] || return 1
     if [[ "$impl" == "btk" ]]; then
-        diff -u <(sort "$raw_out") <(reconstruct_btk_search "$out" | sort) >/dev/null || return 1
+        compare_search_records "$raw_out" "$out" || return 1
         [[ "$(byte_size "$out")" -lt "$(byte_size "$raw_out")" ]] || return 1
     else
         [[ "$(wc -l <"$out" | tr -d ' ')" -eq 240 ]] || return 1
-        diff -u <(sort "$raw_out") <(sort "$out") >/dev/null || return 1
+        compare_sorted_lines "$raw_out" "$out" || return 1
     fi
 }
 
@@ -679,11 +780,13 @@ check_rg_json() {
     grep -qF '"type":"match"' "$out" || return 1
     if [[ "$impl" == "btk" ]]; then
         # `rg --json` embeds per-run nanosecond timings and can traverse files across threads,
-        # so normalize elapsed timings and sort NDJSON records to verify exact passthrough.
-        diff -u \
-            <(sed -E 's/"nanos":[0-9]+/"nanos":0/g; s/"human":"[0-9.]+s"/"human":"0s"/g' "$raw_out" | sort) \
-            <(sed -E 's/"nanos":[0-9]+/"nanos":0/g; s/"human":"[0-9.]+s"/"human":"0s"/g' "$out" | sort) \
-            >/dev/null || return 1
+        # so normalize elapsed timings and sort NDJSON records via explicit temp files.
+        local rn bn
+        rn="$(mktemp "$WORK/rg_json_raw.XXXXXX")"
+        bn="$(mktemp "$WORK/rg_json_btk.XXXXXX")"
+        sed -E 's/"nanos":[0-9]+/"nanos":0/g; s/"human":"[0-9.]+s"/"human":"0s"/g' "$raw_out" | sort >"$rn" || return 1
+        sed -E 's/"nanos":[0-9]+/"nanos":0/g; s/"human":"[0-9.]+s"/"human":"0s"/g' "$out" | sort >"$bn" || return 1
+        cmp -s "$rn" "$bn" || return 1
     fi
 }
 
@@ -796,7 +899,60 @@ EOF
     printf "%-24s %-8s %-12s %-8s %s\n" "$id" "$raw_st" "$rtk_st" "$btk_st" "btk=$btk_counts"
 }
 
+# Negative self-tests verifying that conformance extractors reject altered ls sizes,
+# misattributed `report:7` search paths, and malformed trailing search records.
+run_checker_self_tests() {
+    local sdir="$WORK/checker_selftest"
+    mkdir -p "$sdir"
+
+    # 1. Altered `ls` file size (`123` -> `0`) must fail `compare_ls_records`.
+    printf 'total 8\n-rw-r--r-- 1 dev users 123 Dec 30 11:48 a.txt\n' >"$sdir/ls_raw"
+    printf -- '- 0 a.txt\n' >"$sdir/ls_bad_size"
+    if compare_ls_records "$sdir/ls_raw" "$sdir/ls_bad_size"; then
+        echo "SELFTEST FAIL: altered ls size unexpectedly passed" >&2
+        exit 1
+    fi
+
+    # 2. Misattributed `report:7` path (`./report:\n  7:1:hit\n`) must not match true `(./report:7, 1, hit)`.
+    printf './report:7\t1\thit\n' >"$sdir/srch_true_rec"
+    printf './report:\n  7:1:hit\n' >"$sdir/srch_misattr"
+    extract_btk_search_records "$sdir/srch_misattr" >"$sdir/srch_misattr_rec" || {
+        echo "SELFTEST FAIL: extractor rejected syntactically valid search block" >&2
+        exit 1
+    }
+    if cmp -s "$sdir/srch_true_rec" "$sdir/srch_misattr_rec"; then
+        echo "SELFTEST FAIL: misattributed report:7 path unexpectedly matched true record" >&2
+        exit 1
+    fi
+
+    # 3a. Malformed trailing search record (`garbage`) must fail extractor & comparator.
+    printf './a.txt:1:hit\n' >"$sdir/srch_raw"
+    printf './a.txt:\n  1:hit\ngarbage\n' >"$sdir/srch_trailing_bad"
+    if extract_btk_search_records "$sdir/srch_trailing_bad" >"$sdir/srch_bad_out"; then
+        echo "SELFTEST FAIL: malformed trailing search line unexpectedly passed extractor" >&2
+        exit 1
+    fi
+    if compare_search_records "$sdir/srch_raw" "$sdir/srch_trailing_bad"; then
+        echo "SELFTEST FAIL: malformed trailing search line unexpectedly passed comparator" >&2
+        exit 1
+    fi
+
+    # 3b. Dangling trailing header with zero matches must fail extractor & comparator.
+    printf './a.txt:\n  1:hit\n./b.txt:\n' >"$sdir/srch_dangling_hdr"
+    if extract_btk_search_records "$sdir/srch_dangling_hdr" >"$sdir/srch_bad_out2"; then
+        echo "SELFTEST FAIL: dangling search header unexpectedly passed extractor" >&2
+        exit 1
+    fi
+    if compare_search_records "$sdir/srch_raw" "$sdir/srch_dangling_hdr"; then
+        echo "SELFTEST FAIL: dangling search header unexpectedly passed comparator" >&2
+        exit 1
+    fi
+
+    echo "PASS checker negative self-tests (altered ls size, misattributed report:7, malformed trailing search record)"
+}
+
 print_header
+run_checker_self_tests
 
 # M1: git status cases
 run_case git-status "status-clean"     fixture_clean_repo         check_status_clean     RUN    git status

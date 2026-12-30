@@ -212,3 +212,42 @@ pub fn filter_find(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome 
 
     btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
 }
+
+/// Host-boundary post-validation for rewritten `find` output: reconstructs every emitted path
+/// and verifies it exists via `lstat`. Any forged embedded-newline split (e.g. a directory
+/// named `bucket\n.` producing `./long_directory/bucket` and `./a`) fails `lstat` and falls
+/// back to the exact original captured stdout bytes.
+pub fn verify_find_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    let text = std.text.from_utf8_slice(filtered_stdout) catch {
+        std.Malformed { .. } => return false,
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return false
+    }
+    let prefix = ""
+    let verified: u64 = 0u64
+    for line in lines {
+        if line.starts_with("  ") {
+            if prefix.len() == 0u64 {
+                return false
+            }
+            let full = "$prefix${line[2u64..line.len()]}"
+            let _st = std.sys.Fs.lstat(full) catch {
+                std.sys.IoError { .. } => return false,
+            }
+            verified += 1u64
+            continue
+        }
+        if line.len() >= 2u64 && line.ends_with("/:") {
+            prefix = line[0u64..line.len() - 1u64].clone()
+            continue
+        }
+        prefix = ""
+        let _st = std.sys.Fs.lstat(line) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        verified += 1u64
+    }
+    verified > 0u64
+}

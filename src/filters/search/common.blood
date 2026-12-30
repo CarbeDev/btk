@@ -88,30 +88,22 @@ priv fn parse_positive_line_prefix(rest: str) -> Option<(u64, u64)> {
     .Some((val, at + 1u64))
 }
 
-/// Conservative guard against single-match filenames containing `:<digits>:` (such as
-/// `./c:1:d.txt:1:hit` where splitting at the first `:` would leave `d.txt:1:hit` as the
-/// match text). Returns true when `text` starts with a non-whitespace segment followed by
-/// `:<positive-ascii-digits>:`.
-priv fn looks_like_colon_path_continuation(text: str) -> bool {
-    let colon: Option<u64> = .None
+/// Conservative guard against colon-containing filenames with numeric segments (such as
+/// `./report:7:1:hit`, `./report:7:old copy.txt:1:hit`, or `./c:1:d.txt:1:hit`) where splitting
+/// at the first `:` leaves another candidate `<positive-ascii-digits>:` boundary inside `text`.
+priv fn has_ambiguous_line_marker(text: str) -> bool {
+    if parse_positive_line_prefix(text) is .Some { .. } {
+        return true
+    }
     for i in 0u64..text.len() {
-        let b = text.byte(i)
-        if b == ' ' || b == '\t' {
-            return false
-        }
-        if b == ':' {
-            colon = .Some(i)
-            break
+        if text.byte(i) == ':' && i + 1u64 < text.len() {
+            // `text.byte(i)` is ASCII `':'`, so `i + 1u64` is always a UTF-8 char boundary.
+            if parse_positive_line_prefix(text[i + 1u64..text.len()].clone()) is .Some { .. } {
+                return true
+            }
         }
     }
-    let c = match colon {
-        .Some(idx) => idx,
-        .None => return false,
-    }
-    if c == 0u64 || c + 1u64 >= text.len() {
-        return false
-    }
-    parse_positive_line_prefix(text[c + 1u64..text.len()].clone()) is .Some { .. }
+    false
 }
 
 priv fn any_path_has_colon(paths: [str]) -> bool {
@@ -157,7 +149,7 @@ priv fn parse_line_oriented(lines: [str], cfg: SearchConfig) -> Option<std.Map<s
         let text_start = parsed_ln.1
         if text_start < rest.len() {
             let match_text = rest[text_start..rest.len()].clone()
-            if looks_like_colon_path_continuation(match_text) {
+            if has_ambiguous_line_marker(match_text) {
                 return .None
             }
         }
@@ -283,4 +275,44 @@ pub fn filter_search(input: btk.filters.FilterInput, cfg: SearchConfig) -> btk.f
         }
     }
     btk.filters.finalize_filtered(out.finish(), input.stdout.view_of(), input.stderr.view_of())
+}
+
+/// Host-boundary post-validation for rewritten search output: verifies via `lstat` that every
+/// emitted file header path exists on disk and is not a directory. Falls back to original bytes
+/// if any grouped path cannot be verified (e.g. a colon-split non-existent prefix like `./report`).
+pub fn verify_search_on_host(filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    let text = std.text.from_utf8_slice(filtered_stdout) catch {
+        std.Malformed { .. } => return false,
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return false
+    }
+    let saw_header = false
+    let header_matches: u64 = 0u64
+    for line in lines {
+        if line.starts_with("  ") {
+            if !saw_header {
+                return false
+            }
+            header_matches += 1u64
+            continue
+        }
+        if saw_header && header_matches == 0u64 {
+            return false
+        }
+        if line.len() <= 1u64 || !line.ends_with(":") {
+            return false
+        }
+        let path = line[0u64..line.len() - 1u64].clone()
+        let st = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if st.kind is .Dir {
+            return false
+        }
+        saw_header = true
+        header_matches = 0u64
+    }
+    saw_header && header_matches > 0u64
 }

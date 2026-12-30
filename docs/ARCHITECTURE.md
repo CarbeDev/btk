@@ -149,29 +149,34 @@ re-executing the child.
     selectors (`-l1`, `-1l`) and routes to passthrough whenever `TIME_STYLE` or
     `QUOTING_STYLE` is set and non-empty. Single-column listings group by
     parent directory only when every line contains `/`, has no duplicates, and
-    strictly shrinks output. Note: line-delimited `ls` output cannot distinguish
-    adversarial embedded-newline filenames that forge valid lines; callers
-    requiring newline-safe output should use `ls --zero`, which BTK passes
-    through untouched.
+    strictly shrinks output. Before committing a rewrite, host-boundary
+    post-validation (`verify_ls_on_host`) verifies every emitted entry exists
+    with matching file kind via `lstat`, falling back to original captured
+    bytes on forged newline rows. Callers requiring newline-safe path handling
+    should still use `ls --zero`, which BTK passes through untouched.
   - `find`: validates that every output line is non-empty, unique (failing
     closed on duplicate paths or repeated parent prefixes from embedded-newline
     replays), does not start with space or end with `/:`, and matches one of
     the invocation's explicit starting path operands (default `.`). Groups
     entries by parent directory (`dir/:\n  name`) per directory only when
-    grouping strictly saves bytes. Note: line-delimited `find` output cannot
-    distinguish an adversarial embedded-newline filename whose continuation
-    forges a unique valid sibling path; callers requiring newline-safe
-    traversal should use `find ... -print0`, which BTK passes through untouched.
+    grouping strictly saves bytes. Before committing a rewrite, host-boundary
+    post-validation (`verify_find_on_host`) reconstructs every emitted path and
+    verifies it via `lstat`, falling back to original captured bytes on forged
+    newline splits. Callers requiring newline-safe traversal should still use
+    `find ... -print0`, which BTK passes through untouched.
   - `grep` and `rg`: filter only line-numbered (`-n`/`--line-number`) searches
     whose filename prefixes are guaranteed (`-H`/`--with-filename`, 2+ path
     operands, or a single host-verified directory via `lstat`), never splitting
     non-numbered output. Every line must strictly validate as
-    `<path>:<positive-ascii-digits>:<text>` (rejecting colons followed by `/`
-    or non-digits such as `/sys/devices/virtual/bdi/7:1/read_ahead_kb:1:128`,
-    colon-path continuations in single-match files, colons in explicit path
-    operands, leading-space top-level paths, and non-increasing line numbers
-    within a file). Strictly validates line-numbered `rg --heading` blocks when
-    `--heading` is active.
+    `<path>:<positive-ascii-digits>:<text>` with no second candidate
+    `<positive-ascii-digits>:` boundary in `<text>` (rejecting colon-containing
+    paths such as `/sys/devices/virtual/bdi/7:1/read_ahead_kb:1:128`,
+    `./report:7:1:hit`, and `./report:7:old copy.txt:1:hit`), no colons in
+    explicit path operands, no leading-space top-level paths, and strictly
+    increasing line numbers within a file. Before committing a rewrite,
+    host-boundary post-validation (`verify_search_on_host`) verifies every
+    emitted file header exists as a non-directory via `lstat`. Strictly
+    validates line-numbered `rg --heading` blocks when `--heading` is active.
 - **No silent truncation**: every file, entry, path, hunk, commit, and match
   line is preserved verbatim; omitted diff context emits explicit
   `... (N unchanged)` markers and multi-line commit bodies emit

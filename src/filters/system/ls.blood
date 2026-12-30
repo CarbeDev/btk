@@ -1,9 +1,10 @@
 namespace btk.filters.system
 
-@derive(Copy)
 priv struct LsFlags {
     long_format: bool,
     human_readable: bool,
+    classify: bool,
+    operands: Vec<str>,
 }
 
 priv struct LongEntry {
@@ -36,10 +37,13 @@ priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
     let saw_long = false
     let saw_one = false
     let human_readable = false
+    let classify = false
     let after_sep = false
+    let operands: Vec<str> = Vec.new()
 
     for a in args {
         if after_sep {
+            operands.push(a.clone())
             continue
         }
         if a == "--" {
@@ -52,9 +56,10 @@ priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
         if a.starts_with("--") {
             if a == "--human-readable" {
                 human_readable = true
+            } else if a == "--classify" {
+                classify = true
             } else if a == "--all"
                 || a == "--almost-all"
-                || a == "--classify"
                 || a == "--reverse"
                 || a == "--color=never"
                 || a == "--color=none"
@@ -80,17 +85,25 @@ priv fn parse_ls_flags(args: [str]) -> Option<LsFlags> {
                     saw_one = true
                 } else if b == 'h' {
                     human_readable = true
+                } else if b == 'F' {
+                    classify = true
                 }
             }
             continue
         }
+        operands.push(a.clone())
     }
 
     // Reject conflicting format selectors (`-l` combined with `-1`) where GNU/BSD precedence differs.
     if saw_long && saw_one {
         return .None
     }
-    .Some(LsFlags { long_format: saw_long, human_readable })
+    .Some(LsFlags {
+        long_format: saw_long,
+        human_readable,
+        classify,
+        operands,
+    })
 }
 
 /// Returns true when every `ls` argument is within the conservative M2 allowlist.
@@ -636,4 +649,225 @@ pub fn filter_ls(input: btk.filters.FilterInput) -> btk.filters.FilterOutcome {
     } else {
         filter_ls_single_column(text, input.stdout.view_of(), input.stderr.view_of())
     }
+}
+
+priv fn join_dir_entry(dir: str, entry: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$entry"
+    } else {
+        "$dir/$entry"
+    }
+}
+
+priv fn matches_operand_header(line: str, operands: [str]) -> Option<str> {
+    if line.len() <= 1u64 || !line.ends_with(":") {
+        return .None
+    }
+    let candidate = line[0u64..line.len() - 1u64].clone()
+    for op in operands {
+        if op == candidate {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn lstat_kind_opt(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(st.kind)
+}
+
+priv fn kind_matches(expected: u8, actual: std.sys.FileKind) -> bool {
+    if expected == 'd' {
+        actual is .Dir
+    } else if expected == 'l' {
+        actual is .Symlink
+    } else if expected == '-' {
+        actual is .File
+    } else if expected == 'p' || expected == 's' {
+        actual is .Other
+    } else {
+        false
+    }
+}
+
+priv fn verify_ls_long_entry_on_host(full_path: str, kind: u8, classify: bool) -> bool needs { std.sys.Fs } {
+    if lstat_kind_opt(full_path) is .Some(actual) {
+        if kind_matches(kind, actual) {
+            return true
+        }
+    }
+    if !classify || full_path.len() <= 1u64 {
+        return false
+    }
+    let last = full_path.byte(full_path.len() - 1u64)
+    let stripped_ok = (kind == 'd' && last == '/')
+        || (kind == '-' && last == '*')
+        || (kind == 'p' && last == '|')
+        || (kind == 's' && last == '=')
+    if !stripped_ok {
+        return false
+    }
+    // `last` is ASCII, so `full_path.len() - 1` is always a UTF-8 char boundary.
+    let stripped = full_path[0u64..full_path.len() - 1u64].clone()
+    match lstat_kind_opt(stripped) {
+        .Some(actual) => kind_matches(kind, actual),
+        .None => false,
+    }
+}
+
+priv fn verify_ls_single_path_on_host(full_path: str, classify: bool) -> bool needs { std.sys.Fs } {
+    if lstat_kind_opt(full_path) is .Some { .. } {
+        return true
+    }
+    if !classify || full_path.len() <= 1u64 {
+        return false
+    }
+    let last = full_path.byte(full_path.len() - 1u64)
+    if last != '/' && last != '*' && last != '@' && last != '|' && last != '=' {
+        return false
+    }
+    let stripped = full_path[0u64..full_path.len() - 1u64].clone()
+    lstat_kind_opt(stripped) is .Some { .. }
+}
+
+priv fn parse_filtered_long_row(line: str) -> Option<(u8, str)> {
+    if line.len() < 5u64 || line.byte(1u64) != ' ' {
+        return .None
+    }
+    let kind = line.byte(0u64)
+    if kind != '-' && kind != 'd' && kind != 'l' && kind != 'p' && kind != 's' {
+        return .None
+    }
+    let pos: u64 = 2u64
+    while pos < line.len() && line.byte(pos) != ' ' {
+        pos += 1u64
+    }
+    if pos == 2u64 || pos + 1u64 >= line.len() {
+        return .None
+    }
+    // `line.byte(pos)` is ASCII `' '`, so `pos + 1` is always a UTF-8 char boundary.
+    let name = line[pos + 1u64..line.len()].clone()
+    if kind == 'l' {
+        let pair = std.text.split_once(name, " -> ") catch {
+            std.NotFound {} => return .None,
+        }
+        if pair.before.len() == 0u64 {
+            return .None
+        }
+        return .Some((kind, pair.before))
+    }
+    .Some((kind, name))
+}
+
+/// Host-boundary post-validation for rewritten `ls` output: verifies via `lstat` that every
+/// emitted entry exists on disk with matching file kind. Catches newline-forged `ls -l` rows
+/// with distinct names and falls back to exact original captured bytes.
+pub fn verify_ls_on_host(args: [str], filtered_stdout: [u8]) -> bool needs { std.sys.Fs } {
+    let flags = match parse_ls_flags(args) {
+        .Some(f) => f,
+        .None => return false,
+    }
+    let text = std.text.from_utf8_slice(filtered_stdout) catch {
+        std.Malformed { .. } => return false,
+    }
+    let lines = std.text.lines(text)
+    if lines.is_empty() {
+        return false
+    }
+
+    if !flags.long_format {
+        let prefix = ""
+        let verified: u64 = 0u64
+        for line in lines {
+            if line.starts_with("  ") {
+                if prefix.len() == 0u64 {
+                    return false
+                }
+                let full = "$prefix${line[2u64..line.len()]}"
+                if !verify_ls_single_path_on_host(full, flags.classify) {
+                    return false
+                }
+                verified += 1u64
+                continue
+            }
+            if line.len() >= 2u64 && line.ends_with("/:") {
+                prefix = line[0u64..line.len() - 1u64].clone()
+                continue
+            }
+            prefix = ""
+            if !verify_ls_single_path_on_host(line, flags.classify) {
+                return false
+            }
+            verified += 1u64
+        }
+        return verified > 0u64
+    }
+
+    let operands = flags.operands.view_of()
+    let base_dir: Option<str> = if operands.len == 0u64 {
+        .Some(".")
+    } else if operands.len == 1u64 {
+        let op = operands[0u64]
+        if op.ends_with("/") {
+            let st = std.sys.Fs.stat(op) catch {
+                std.sys.IoError { .. } => return false,
+            }
+            if st.kind is .Dir { .Some(op.clone()) } else { return false }
+        } else {
+            match lstat_kind_opt(op) {
+                .Some(k) => if k is .Dir { .Some(op.clone()) } else { .None },
+                .None => return false,
+            }
+        }
+    } else {
+        .None
+    }
+
+    let expect_header = false
+    let verified: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.len() == 0u64 {
+            expect_header = true
+            continue
+        }
+        if expect_header {
+            match matches_operand_header(line, operands) {
+                .Some(dir) => {
+                    base_dir = .Some(dir)
+                    expect_header = false
+                    continue
+                },
+                .None => return false,
+            }
+        }
+        if i == 0u64 && operands.len >= 2u64 {
+            if matches_operand_header(line, operands) is .Some(dir) {
+                base_dir = .Some(dir)
+                continue
+            }
+        }
+        if is_total_line(line, flags.human_readable) {
+            if base_dir is .None {
+                return false
+            }
+            continue
+        }
+        let parsed = match parse_filtered_long_row(line) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let full_path = match base_dir {
+            .Some(dir) => join_dir_entry(dir, parsed.1),
+            .None => parsed.1,
+        }
+        if !verify_ls_long_entry_on_host(full_path, parsed.0, flags.classify) {
+            return false
+        }
+        verified += 1u64
+    }
+    !expect_header && verified > 0u64
 }

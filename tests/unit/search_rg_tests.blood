@@ -65,6 +65,31 @@ test "rg handles --heading format safely and does not misparse single-file line-
     assert btk.filters.search.filter_rg(rg_input(sysfs_with_n, ["-n", "-g", "read_ahead_kb", ".", "/sys/devices/virtual/bdi"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
     let single_colon_file = "./a.txt:1:hit\n./a.txt:2:hit\n./7:1:k:1:128\n"
     assert btk.filters.search.filter_rg(rg_input(single_colon_file, ["-n", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
+    // Numeric colon suffixes (`./report:7:1:hit` and `./report:7:old copy.txt:1:hit`) in mixed output fail closed!
+    let report_num_mixed = "./src/a.txt:1:hit 1\n./src/a.txt:2:hit 2\n./report:7:1:hit\n"
+    assert btk.filters.search.filter_rg(rg_input(report_num_mixed, ["-n", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let report_space_mixed = "./src/a.txt:1:hit 1\n./src/a.txt:2:hit 2\n./report:7:old copy.txt:1:hit\n"
+    assert btk.filters.search.filter_rg(rg_input(report_space_mixed, ["-n", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+}
+
+test "search host verification accepts real file headers and rejects non-existent split prefixes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-search-host")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let real_file = "$root/a.txt"
+        std.sys.write_text(real_file, "hit\n")?
+        let colon_file = "$root/report:7"
+        std.sys.write_text(colon_file, "hit\n")?
+
+        let valid_out = "$real_file:\n  1:hit\n"
+        assert btk.filters.search.verify_search_on_host(btk.filters.str_to_bytes(valid_out).view_of())
+
+        // Misattributed prefix `$root/report` does not exist on disk -> host verification rejects.
+        let forged_out = "$root/report:\n  7:1:hit\n"
+        assert !btk.filters.search.verify_search_on_host(btk.filters.str_to_bytes(forged_out).view_of())
+    }
 }
 
 test "rg preserves Unicode, spaces, leading dashes, and supports -S, -g, -t, -e, --no-heading" {

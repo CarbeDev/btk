@@ -166,3 +166,20 @@ test "ls handles large 250-entry listing with bounded allocation and significant
         .Passthrough { .. } => assert false,
     }
 }
+
+test "ls host verification accepts real entries and rejects forged non-existent rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-ls-host")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        std.sys.write_text("$root/a.txt", "hello\n")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+
+        let valid = "- 6 a.txt\nd 4096 sub\n"
+        assert btk.filters.system.verify_ls_on_host(["-l", root.clone()], btk.filters.str_to_bytes(valid).view_of())
+
+        // Forged newline row (`fake.txt` does not exist on disk) must fail host verification.
+        let forged = "- 6 a.txt\n- 0 fake.txt\n"
+        assert !btk.filters.system.verify_ls_on_host(["-l", root.clone()], btk.filters.str_to_bytes(forged).view_of())
+    }
+}

@@ -112,6 +112,12 @@ test "grep fails closed on ambiguous colons, single-match expansion, CRLF, ANSI,
     let colon_single_mixed = "./src/a.txt:1:hit 1\n./src/a.txt:2:hit 2\n./sub/c:1:d.txt:1:hit\n"
     assert btk.filters.search.filter_grep(grep_input(colon_single_mixed, ["-rn", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
 
+    // Numeric colon suffixes (`./report:7:1:hit` and `./report:7:old copy.txt:1:hit`) in mixed output fail closed!
+    let report_num_mixed = "./src/a.txt:1:hit 1\n./src/a.txt:2:hit 2\n./report:7:1:hit\n"
+    assert btk.filters.search.filter_grep(grep_input(report_num_mixed, ["-rn", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+    let report_space_mixed = "./src/a.txt:1:hit 1\n./src/a.txt:2:hit 2\n./report:7:old copy.txt:1:hit\n"
+    assert btk.filters.search.filter_grep(grep_input(report_space_mixed, ["-rn", "hit", "."], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
+
     // Colon inside directory segment like `/sys/devices/virtual/bdi/7:1/read_ahead_kb` fails closed.
     let sysfs_with_n = "/sys/devices/virtual/bdi/7:1/read_ahead_kb:1:128\n/sys/devices/virtual/bdi/7:2/read_ahead_kb:1:128\n"
     assert btk.filters.search.filter_grep(grep_input(sysfs_with_n, ["-rn", ".", "/sys/devices/virtual/bdi"], .Code { code: 0u8 })) == .Passthrough { reason: .UnsupportedFormat }
