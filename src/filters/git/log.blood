@@ -129,14 +129,24 @@ priv fn is_valid_ymd(s: str) -> bool {
         && parse_bounded_u64(s[8u64..10u64].clone(), 1u64, 31u64)
 }
 
+priv fn is_all_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
 /// Strictly validates the entire Git `Date:` value with zero trailing tokens:
 /// - Default ctime: `<Dow> <Mon> <Day> <HH:MM:SS> <YYYY> <±HHMM>`
 /// - ISO-8601:      `<YYYY-MM-DD> <HH:MM:SS> <±HHMM>`
 /// - ISO-strict:    `<YYYY-MM-DD>T<HH:MM:SS>(Z|±HH:MM)`
 /// - Short ISO:     `<YYYY-MM-DD>`
+/// Rejects non-ASCII bytes up front so fixed-offset slices can never trap on `utf8_boundary`.
 priv fn format_compact_date(raw: str) -> Option<str> {
     let trimmed = raw.trim()
-    if trimmed.len() == 0u64 {
+    if trimmed.len() == 0u64 || !is_all_ascii(trimmed) {
         return .None
     }
     let parts = std.text.split_whitespace(trimmed)

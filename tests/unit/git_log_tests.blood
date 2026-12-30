@@ -75,6 +75,11 @@ test "git log fails closed on configured short, custom, duplicate-header, and no
     let ctime_trailing = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   Wed Dec 30 10:50:06 2026 +0000 | extra\n\n    Second commit\n"
     assert btk.filters.git.filter_log(log_input(ctime_trailing, [], .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFormat }
+
+    // Multi-byte UTF-8 inside ISO-length date must pass through cleanly without `utf8_boundary` trap.
+    let utf8_date = "commit d165f42c0054b7fe5ed0be7c21006c0773e8106c\nAuthor: Test User <test@example.com>\nDate:   2026-12-30T10:50:0é\n\n    Second commit\n"
+    assert btk.filters.git.filter_log(log_input(utf8_date, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
 }
 
 test "git log falls back on empty output, unsupported flags, patches, non-zero exit, and invalid UTF-8" {

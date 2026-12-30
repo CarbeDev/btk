@@ -143,6 +143,32 @@ test "git diff fails closed on combined conflicts, mixed formats, malformed or e
     let ctx_only = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n same line 1\n same line 2\n"
     assert btk.filters.git.filter_diff(diff_input(ctx_only, [], .Code { code: 0u8 }))
         == .Passthrough { reason: .UnsupportedFormat }
+
+    // Contradictory diff headers must fail closed rather than silently dropping paths.
+    let mismatched_paths = "diff --git a/x b/x\nindex 1111111..2222222 100644\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+    assert btk.filters.git.filter_diff(diff_input(mismatched_paths, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let contradictory_rename = "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to z\n"
+    assert btk.filters.git.filter_diff(diff_input(contradictory_rename, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let both_dev_null = "diff --git a/x b/x\nindex 1111111..2222222 100644\n--- /dev/null\n+++ /dev/null\n@@ -1 +1 @@\n-old\n+new\n"
+    assert btk.filters.git.filter_diff(diff_input(both_dev_null, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let new_and_renamed = "diff --git a/x b/y\nnew file mode 100644\nrename from x\nrename to y\n"
+    assert btk.filters.git.filter_diff(diff_input(new_and_renamed, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Multi-byte UTF-8 boundary regression inputs must pass through cleanly without trapping.
+    let utf8_binary_header = "diff --git a/abcé b/abc\nindex 1111111..2222222 100644\nBinary files a/abcé and b/abc differ\n"
+    assert btk.filters.git.filter_diff(diff_input(utf8_binary_header, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    let utf8_malformed_hunk = "diff --git a/x b/x\nindex 1111111..2222222 100644\n--- a/x\n+++ b/x\n@@ -1 中文 +1 @@\n-old\n+new\n"
+    assert btk.filters.git.filter_diff(diff_input(utf8_malformed_hunk, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
 }
 
 test "git diff falls back on binary patch, empty diff, unsupported flags, non-zero exit, and invalid UTF-8" {
