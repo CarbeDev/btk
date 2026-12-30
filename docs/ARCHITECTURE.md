@@ -161,12 +161,15 @@ re-executing the child.
     invocation's explicit starting path operands (default `.`). Groups entries
     by parent directory (`dir/:\n  name`) per directory only when grouping
     strictly saves bytes. Before committing a rewrite, host-boundary
-    post-validation (`verify_find_on_host`) checks every adjacent raw line pair
-    `raw_lines[i] + "\n" + raw_lines[i+1]` via `lstat` (catching embedded-newline
-    files even when both split halves also exist on disk) and verifies every
-    reconstructed path via `lstat`, falling back to original captured bytes on
-    any failure. Callers requiring newline-safe traversal should still use
-    `find ... -print0`, which BTK passes through untouched.
+    post-validation (`verify_find_on_host`) verifies every reconstructed path
+    via `lstat` and scans every unique parent directory (and every emitted
+    directory itself) with `std.sys.Fs.list_lossless` under the
+    `MAX_FILTER_LINES` total entry budget; if any entry contains `\n` or `\r`,
+    or if listing fails or exceeds the budget, BTK falls back to original
+    captured bytes (catching arbitrary `k`-fragment embedded-newline paths even
+    when every split fragment exists on disk). Callers requiring newline-safe
+    traversal should still use `find ... -print0`, which BTK passes through
+    untouched.
   - `grep` and `rg`: filter only line-numbered (`-n`/`--line-number`) searches
     whose filename prefixes are guaranteed (`-H`/`--with-filename`, 2+ path
     operands, or a single host-verified directory via `lstat`), never splitting

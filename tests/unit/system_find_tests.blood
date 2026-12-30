@@ -142,7 +142,7 @@ test "find handles large 250-path tree with bounded allocation and large shrinka
     }
 }
 
-test "find host verification accepts real grouped paths and rejects forged splits even when both halves exist" {
+test "find host verification accepts real grouped paths and rejects 2- and 3-fragment newline entries" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("btk-find-host")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
@@ -152,31 +152,22 @@ test "find host verification accepts real grouped paths and rejects forged split
         std.sys.write_text("$sub/a.txt", "a\n")?
         std.sys.write_text("$sub/b.txt", "b\n")?
 
-        let valid_raw = "$sub/a.txt\n$sub/b.txt\n"
         let valid_grouped = "$sub/:\n  a.txt\n  b.txt\n"
-        assert btk.filters.system.verify_find_on_host(
-            btk.filters.str_to_bytes(valid_raw).view_of(),
-            btk.filters.str_to_bytes(valid_grouped).view_of(),
-        )
+        assert btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(valid_grouped).view_of())
 
         // Forged newline split (`$sub/bucket` does not exist on disk) must fail host verification.
-        let forged_raw = "$sub/a.txt\n$sub/bucket\n$root/ghost\n"
         let forged_grouped = "$sub/:\n  a.txt\n  bucket\n$root/ghost\n"
-        assert !btk.filters.system.verify_find_on_host(
-            btk.filters.str_to_bytes(forged_raw).view_of(),
-            btk.filters.str_to_bytes(forged_grouped).view_of(),
-        )
+        assert !btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(forged_grouped).view_of())
 
-        // Adjacent raw lines whose newline-joined path exists on disk must fail even if BOTH halves exist!
-        std.sys.Fs.make_dir_all("$sub/exist_dir")?
-        std.sys.Fs.make_dir_all("$root/exist_file")?
-        std.sys.Fs.make_dir_all("$sub/exist_dir\n$root")?
-        std.sys.write_text("$sub/exist_dir\n$root/exist_file", "x\n")?
-        let both_exist_raw = "$sub/exist_dir\n$root/exist_file\n$sub/a.txt\n$sub/b.txt\n"
-        let both_exist_grouped = "$sub/:\n  exist_dir\n  a.txt\n  b.txt\n$root/exist_file\n"
-        assert !btk.filters.system.verify_find_on_host(
-            btk.filters.str_to_bytes(both_exist_raw).view_of(),
-            btk.filters.str_to_bytes(both_exist_grouped).view_of(),
-        )
+        // 3-fragment newline directory inside `$sub` (`a\n./folder/b\n./folder/c`) with real `a`, `b`, `c`
+        // existing alongside must fail directory-scan host verification.
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all("$folder/a")?
+        std.sys.Fs.make_dir_all("$folder/b")?
+        std.sys.Fs.make_dir_all("$folder/c")?
+        std.sys.Fs.make_dir_all("$folder/a\n./folder/b\n./folder")?
+        std.sys.write_text("$folder/a\n./folder/b\n./folder/c", "x\n")?
+        let three_frag_grouped = "$folder/:\n  a\n  b\n  c\n"
+        assert !btk.filters.system.verify_find_on_host(btk.filters.str_to_bytes(three_frag_grouped).view_of())
     }
 }

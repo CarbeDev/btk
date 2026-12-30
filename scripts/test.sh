@@ -254,6 +254,20 @@ printf 'c\n' >"$tmp/m2_forged_both/sub/r3.txt"
 (cd "$tmp/m2_forged_both" && "$btk_bin" find . -type f) >"$tmp/btk_forged_both"
 cmp -s "$tmp/raw_forged_both" "$tmp/btk_forged_both"
 
+# 3-fragment embedded-newline path (`$'./folder/a\n./folder/b\n./folder/c'`) alongside existing folder/{a,b,c}.
+mkdir -p \
+    "$tmp/m2_forged_tri/folder/a" \
+    "$tmp/m2_forged_tri/folder/b" \
+    "$tmp/m2_forged_tri/folder/c" \
+    "$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder"
+printf 'x\n' >"$tmp/m2_forged_tri/folder/a"$'\n'"./folder/b"$'\n'"./folder/c"
+printf '1\n' >"$tmp/m2_forged_tri/folder/r1.txt"
+printf '2\n' >"$tmp/m2_forged_tri/folder/r2.txt"
+printf '3\n' >"$tmp/m2_forged_tri/folder/r3.txt"
+(cd "$tmp/m2_forged_tri" && find . -type f) >"$tmp/raw_forged_tri"
+(cd "$tmp/m2_forged_tri" && "$btk_bin" find . -type f) >"$tmp/btk_forged_tri"
+cmp -s "$tmp/raw_forged_tri" "$tmp/btk_forged_tri"
+
 mkdir -p "$tmp/m2_forged_ls"
 printf 'ok\n' >"$tmp/m2_forged_ls/alpha.txt"
 printf 'ok\n' >"$tmp/m2_forged_ls/real.txt"$'\n'"-rw-r--r-- 1 developer users 0 Dec 30 11:48 fake.txt"
