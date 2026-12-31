@@ -12,11 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`btk stats [--since <duration|date>] [--json]` and `btk stats --reset`**:
   Local-only sanitized compression statistics stored as compact `< 512`-byte
   JSONL records under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl`
-  (`0700` directory, `0600` file, single `O_APPEND` write for concurrent-agent
-  safety, race-safe 5 MiB rotation to a single `stats.jsonl.1` archive, symlink
-  refusal, and silent non-interference on storage errors). Records UTC
-  timestamp, filter id, sanitized command shape (flag values, paths, patterns,
-  URLs, and credentials stripped; unknown commands store filter id only),
+  (`0700` directory, `0600` file, single `O_APPEND | O_NOFOLLOW` write for
+  concurrent-agent safety, strict 5 MiB rotation to a single `stats.jsonl.1`
+  archive that stops recording if rotation cannot safely reclaim space,
+  absolute-only XDG/HOME resolution and canonical `--reset` path checks,
+  symlink refusal, `SIGXFSZ`/`SIGPIPE`-safe writes with signal restoration, and
+  silent non-interference on storage errors). Records UTC timestamp, filter id,
+  strictly allowlisted sanitized command shape (flag values, paths, patterns,
+  URLs, and credentials stripped; unknown flags/commands store filter id only),
   captured/emitted bytes, approximate `ceil(bytes / 4)` tokens, outcome
   (`filtered`/`fallback`/`passthrough` + fallback reason category), exit code,
   and duration in ms. Reports totals, per-filter breakdown, fallback/passthrough

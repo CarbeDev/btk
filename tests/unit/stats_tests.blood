@@ -14,7 +14,7 @@ priv fn stats_argv(words: [str]) -> Vec<std.bytes.Bytes> {
     out
 }
 
-test "stats sanitization strips secrets, credentials, tokens, URLs, and paths" {
+test "stats sanitization uses strict per-family allowlists and prevents flag/value privacy leaks" {
     // Filtered git log with author email, grep secret, and pathspec.
     let log_argv = stats_argv([
         "git", "-C", "/home/alice/private-repo", "log",
@@ -72,18 +72,51 @@ test "stats sanitization strips secrets, credentials, tokens, URLs, and paths" {
     assert !std.text.contains(find_shape, "token")
     assert !std.text.contains(find_shape, "alice")
 
-    // Passthrough git push with credentialed URL and -c extraheader secret.
+    // Regression: unknown short/value flags `-I`, `-S`, `-G`, attached short values, and unknown
+    // long flags MUST NEVER leak the next token or flag name (drop to filter id).
+    let ls_i_canary = stats_argv(["ls", "-I", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, ls_i_canary.view_of()) == "passthrough"
+    assert btk.stats.sanitize_shape_passthrough(true, ls_i_canary.view_of()) == "bypass"
+
+    let ls_i_attached = stats_argv(["ls", "-Isecret_pattern"])
+    assert btk.stats.sanitize_shape_passthrough(false, ls_i_attached.view_of()) == "passthrough"
+
+    let git_log_s_canary = stats_argv(["git", "log", "-S", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, git_log_s_canary.view_of()) == "passthrough"
+
+    let git_log_s_attached = stats_argv(["git", "log", "-Ssecret_canary"])
+    assert btk.stats.sanitize_shape_passthrough(false, git_log_s_attached.view_of()) == "passthrough"
+
+    let git_log_g_canary = stats_argv(["git", "log", "-G", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, git_log_g_canary.view_of()) == "passthrough"
+
+    let unknown_long_status = stats_argv(["git", "status", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, unknown_long_status.view_of()) == "passthrough"
+
+    let unknown_long_rg = stats_argv(["rg", "-n", "--privatecanary", "src"])
+    assert btk.stats.sanitize_shape_passthrough(false, unknown_long_rg.view_of()) == "passthrough"
+
+    let unknown_long_eq = stats_argv(["git", "diff", "--privatecanary=123"])
+    assert btk.stats.sanitize_shape_passthrough(false, unknown_long_eq.view_of()) == "passthrough"
+
+    // Non-BTK git subcommands (e.g. git push, git clone) always drop to filter id.
     let push_argv = stats_argv([
         "git", "-c", "http.extraheader=Authorization: Bearer secret_jwt",
         "push", "--force", "https://user:superpass@github.com/org/private.git", "main",
     ])
-    let push_shape = btk.stats.sanitize_shape_passthrough(false, push_argv.view_of())
-    assert push_shape == "git -c <val> push --force <arg>"
-    assert !std.text.contains(push_shape, "superpass")
-    assert !std.text.contains(push_shape, "Bearer")
-    assert !std.text.contains(push_shape, "github.com")
+    assert btk.stats.sanitize_shape_passthrough(false, push_argv.view_of()) == "passthrough"
 
-    // Passthrough unknown command with password flag and credentialed URL -> only filter id!
+    let clone_argv = stats_argv(["git", "clone", "-pMySecretPass", "https://user:pass@example.com/r.git"])
+    assert btk.stats.sanitize_shape_passthrough(false, clone_argv.view_of()) == "passthrough"
+
+    // Allowlisted passthrough/bypass git subcommand keeps only allowlisted flags and placeholders.
+    let passthrough_status = stats_argv(["git", "-c", "color.ui=always", "status", "--porcelain=v2", "secret/file"])
+    assert btk.stats.sanitize_shape_passthrough(false, passthrough_status.view_of()) == "git -c <val> status --porcelain=<val> <arg>"
+
+    let bypass_ls = stats_argv(["ls", "-la", "/home/alice/private"])
+    assert btk.stats.sanitize_shape_passthrough(true, bypass_ls.view_of()) == "bypass ls -la <arg>"
+
+    // Passthrough unknown command with credentials/URL -> only filter id!
     let curl_argv = stats_argv([
         "curl", "-u", "admin:hunter2", "-H", "Authorization: Bearer sk-secret",
         "https://user:pass@api.internal/v1/keys?token=abc",
@@ -91,20 +124,12 @@ test "stats sanitization strips secrets, credentials, tokens, URLs, and paths" {
     assert btk.stats.sanitize_shape_passthrough(false, curl_argv.view_of()) == "passthrough"
     assert btk.stats.sanitize_shape_passthrough(true, curl_argv.view_of()) == "bypass"
 
-    // Attached short flag with embedded password on passthrough git -> uncertain, falls back to filter id!
-    let bad_short = stats_argv(["git", "clone", "-pMySecretPass", "https://user:pass@example.com/r.git"])
-    assert btk.stats.sanitize_shape_passthrough(false, bad_short.view_of()) == "passthrough"
+    // Test runner: allowlisted runner + allowlisted flags retain safe shape; unknown flags drop to "test".
+    let cargo_ok = stats_argv(["cargo", "test", "--package", "secret-svc", "--lib"])
+    assert btk.stats.sanitize_shape_test(cargo_ok.view_of()) == "test cargo test --package <val> --lib"
 
-    // Bypass known command preserves safe sanitized shape only.
-    let bypass_ls = stats_argv(["ls", "-la", "/home/alice/private"])
-    assert btk.stats.sanitize_shape_passthrough(true, bypass_ls.view_of()) == "bypass ls -la <arg>"
-
-    // Test runner: allowlisted runner keeps sanitized shape; custom script falls back to "test".
-    let cargo_argv = stats_argv(["cargo", "test", "--package", "secret-svc", "--token=ghp_123"])
-    let cargo_shape = btk.stats.sanitize_shape_test(cargo_argv.view_of())
-    assert cargo_shape == "test cargo test --package <val> --token=<val>"
-    assert !std.text.contains(cargo_shape, "secret-svc")
-    assert !std.text.contains(cargo_shape, "ghp_123")
+    let cargo_unknown_flag = stats_argv(["cargo", "test", "--token=ghp_123"])
+    assert btk.stats.sanitize_shape_test(cargo_unknown_flag.view_of()) == "test"
 
     let custom_test = stats_argv(["./scripts/run_secret_prod_tests.sh", "--key=sk-999"])
     assert btk.stats.sanitize_shape_test(custom_test.view_of()) == "test"
@@ -284,6 +309,45 @@ test "stats --since parsing covers durations, dates, RFC3339, and rejects invali
     assert btk.stats.parse_since("yesterday") is .None
 }
 
+test "stats ignores relative XDG_DATA_HOME, XDG_CONFIG_HOME, and HOME, and refuses non-absolute reset" {
+    assert btk.stats.is_safe_abs_path("/tmp/btk")
+    assert !btk.stats.is_safe_abs_path("")
+    assert !btk.stats.is_safe_abs_path(".")
+    assert !btk.stats.is_safe_abs_path("./btk")
+    assert !btk.stats.is_safe_abs_path("relative/path")
+    assert !btk.stats.is_safe_abs_path("/tmp/../etc")
+    assert !btk.stats.is_safe_abs_path("/tmp/..")
+
+    // Relative XDG_DATA_HOME falls back to absolute HOME.
+    let e1 = std.sys.EnvMap.from([
+        ("XDG_DATA_HOME", "."),
+        ("XDG_CONFIG_HOME", "./cfg"),
+        ("HOME", "/tmp/abs-home"),
+    ])?
+    provide { std.sys.Env.Fixed(move e1) } {
+        assert btk.stats.stats_dir_from_env() == .Some("/tmp/abs-home/.local/share/btk")
+        assert btk.stats.config_dir_from_env() == .Some("/tmp/abs-home/.config/btk")
+    }
+
+    // Relative XDG and relative HOME -> disabled (.None).
+    let e2 = std.sys.EnvMap.from([
+        ("XDG_DATA_HOME", "relative/data"),
+        ("XDG_CONFIG_HOME", "relative/cfg"),
+        ("HOME", "relative/home"),
+    ])?
+    provide { std.sys.Env.Fixed(move e2) } {
+        assert btk.stats.stats_dir_from_env() is .None
+        assert btk.stats.config_dir_from_env() is .None
+    }
+
+    // reset_stats_in_dir refuses relative and traversal paths.
+    provide { std.sys.Host } {
+        assert btk.stats.reset_stats_in_dir(".") is .Refused { .. }
+        assert btk.stats.reset_stats_in_dir("./btk") is .Refused { .. }
+        assert btk.stats.reset_stats_in_dir("/tmp/../tmp/btk") is .Refused { .. }
+    }
+}
+
 test "stats config parsing and BTK_NO_STATS opt-out" {
     assert btk.stats.parse_config_enabled("")
     assert btk.stats.parse_config_enabled("# comment\n  # indented\n\n")
@@ -293,7 +357,6 @@ test "stats config parsing and BTK_NO_STATS opt-out" {
     assert !btk.stats.parse_config_enabled("stats=0\n")
     assert !btk.stats.parse_config_enabled("stats = off\n")
     assert !btk.stats.parse_config_enabled("stats = no\n")
-    // Invalid config fails safe (disables recording without error).
     assert !btk.stats.parse_config_enabled("stats = maybe\n")
     assert !btk.stats.parse_config_enabled("unknown_key = true\n")
     assert !btk.stats.parse_config_enabled("garbage without equals\n")
@@ -305,13 +368,11 @@ test "stats config parsing and BTK_NO_STATS opt-out" {
         let cfg_home = "$root/cfg"
         std.sys.Fs.make_dir_all("$cfg_home/btk")?
 
-        // Missing config file -> enabled.
         let env1 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
         provide { std.sys.Env.Fixed(move env1) } {
             assert btk.stats.stats_enabled()
         }
 
-        // BTK_NO_STATS=1 -> disabled even with no config file.
         let env2 = std.sys.EnvMap.from([
             ("XDG_CONFIG_HOME", cfg_home.clone()),
             ("BTK_NO_STATS", "1"),
@@ -320,21 +381,18 @@ test "stats config parsing and BTK_NO_STATS opt-out" {
             assert !btk.stats.stats_enabled()
         }
 
-        // Config file `stats = false` -> disabled.
         std.sys.write_text("$cfg_home/btk/config", "# opt out\nstats = false\n")?
         let env3 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
         provide { std.sys.Env.Fixed(move env3) } {
             assert !btk.stats.stats_enabled()
         }
 
-        // Invalid config -> disabled safely.
         std.sys.write_text("$cfg_home/btk/config", "stats = invalid_value\n")?
         let env4 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
         provide { std.sys.Env.Fixed(move env4) } {
             assert !btk.stats.stats_enabled()
         }
 
-        // Symlinked config file -> disabled safely.
         std.sys.write_text("$root/real_cfg", "stats = true\n")?
         std.sys.Fs.remove("$cfg_home/btk/config")?
         std.sys.Fs.symlink("$root/real_cfg", "$cfg_home/btk/config")?
@@ -345,8 +403,8 @@ test "stats config parsing and BTK_NO_STATS opt-out" {
     }
 }
 
-test "stats storage appends with 0700/0600, rotates, filters --since, skips corrupt lines, and resets safely" {
-    provide { std.sys.Host } {
+test "stats storage appends with 0700/0600, rotates before exceeding bound, filters --since, skips corrupt lines, and resets safely" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
         let dir = std.r#test.TempDir.with_prefix("btk-stats-store")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
         let root = std.r#test.TempDir.path(dir)
@@ -362,29 +420,31 @@ test "stats storage appends with 0700/0600, rotates, filters --since, skips corr
         let l2 = btk.stats.format_record_jsonl(r2)
         let l3 = btk.stats.format_record_jsonl(r3)
 
-        // Small rotation threshold (300 bytes) forces rotation after r2.
-        assert btk.stats.append_line_in_dir(stats_dir, l1, 300u64)
+        // With max_bytes = 300, r1 fits (~185 B), r2 rotates r1 -> stats.jsonl.1 and writes r2 to fresh stats.jsonl,
+        // and r3 rotates r2 -> stats.jsonl.1 and writes r3 (so neither file ever exceeds 300 B).
+        // Use max_bytes = 420 so r1+r2 fit in stats.jsonl (~370 B), then r3 rotates r1+r2 -> stats.jsonl.1.
+        assert btk.stats.append_line_in_dir(stats_dir, l1, 420u64)
         let dst = std.sys.Fs.lstat(stats_dir)?
         assert (dst.mode & 511u16) == 448u16
         let fst = std.sys.Fs.lstat("$stats_dir/stats.jsonl")?
         assert (fst.mode & 511u16) == 384u16
 
-        assert btk.stats.append_line_in_dir(stats_dir, l2, 300u64)
-        // Rotated file should now exist; appending r3 creates fresh active file.
+        assert btk.stats.append_line_in_dir(stats_dir, l2, 420u64)
+        assert !std.sys.Fs.exists("$stats_dir/stats.jsonl.1")?
+        assert btk.stats.append_line_in_dir(stats_dir, l3, 420u64)
         assert std.sys.Fs.exists("$stats_dir/stats.jsonl.1")?
-        assert btk.stats.append_line_in_dir(stats_dir, l3, 300u64)
         assert std.sys.Fs.exists("$stats_dir/stats.jsonl")?
+        assert std.sys.Fs.lstat("$stats_dir/stats.jsonl.1")?.len <= 420u64
+        assert std.sys.Fs.lstat("$stats_dir/stats.jsonl")?.len <= 420u64
 
         // Inject a corrupt line into active file; valid records still parse and corrupt line is counted.
         assert btk.stats.append_line_in_dir(stats_dir, "{corrupt json line\n", 1048576u64)
 
-        // Reading all records returns all 3 across rotated + active, skipping 1 corrupt line.
         let all = btk.stats.read_records_from_dir(stats_dir, .None)
         assert !all.symlink_refused
         assert all.records.len() == 3u64
         assert all.corrupt_lines == 1u64
 
-        // Filtering with --since 2026-12-15 returns only the 2 recent records.
         let cutoff = std.time.parse_rfc3339("2026-12-15T00:00:00Z")?
         let recent = btk.stats.read_records_from_dir(stats_dir, .Some(cutoff.ns))
         assert recent.records.len() == 2u64
@@ -403,8 +463,8 @@ test "stats storage appends with 0700/0600, rotates, filters --since, skips corr
     }
 }
 
-test "stats refuses symlinked directory, symlinked active file, dangling symlink, and symlinked rotated file" {
-    provide { std.sys.Host } {
+test "stats refuses symlinks and stops recording when rotation cannot reclaim space" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
         let dir = std.r#test.TempDir.with_prefix("btk-stats-sym")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
         let root = std.r#test.TempDir.path(dir)
@@ -445,12 +505,21 @@ test "stats refuses symlinked directory, symlinked active file, dangling symlink
         assert !btk.stats.append_line_in_dir(dir3, line, 1048576u64)
         assert !std.sys.Fs.exists(dangling_target)?
 
-        // 4. Symlinked rotated file stats.jsonl.1 -> rotation refuses to overwrite victim; reset refuses.
+        // 4. Failed rotation (symlinked stats.jsonl.1): once active hits max_bytes, recording STOPS
+        // instead of growing unbounded past max_bytes, and victim is untouched.
         let dir4 = "$root/dir4"
         std.sys.Fs.make_dir_all(dir4)?
         std.sys.Fs.symlink(external_file, "$dir4/stats.jsonl.1")?
-        // Append succeeds to regular stats.jsonl, but rotation does NOT replace stats.jsonl.1 symlink.
-        assert btk.stats.append_line_in_dir(dir4, line, 10u64)
+        let bound = line.len() + 20u64
+        // First record fits within bound.
+        assert btk.stats.append_line_in_dir(dir4, line, bound)
+        let size_after_first = std.sys.Fs.lstat("$dir4/stats.jsonl")?.len
+        assert size_after_first == line.len()
+        // Subsequent records require rotation, which fails because stats.jsonl.1 is a symlink:
+        // recording MUST stop and active file MUST NOT grow past bound!
+        assert !btk.stats.append_line_in_dir(dir4, line, bound)
+        assert !btk.stats.append_line_in_dir(dir4, line, bound)
+        assert std.sys.Fs.lstat("$dir4/stats.jsonl")?.len == size_after_first
         assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
         assert btk.stats.reset_stats_in_dir(dir4) is .Refused { .. }
         assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"

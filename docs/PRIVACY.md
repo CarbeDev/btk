@@ -22,10 +22,11 @@ Fields:
 - `filter`: canonical filter or execution family (`git-status`, `git-diff`,
   `git-log`, `git-show`, `git-grep`, `ls`, `find`, `grep`, `rg`, `test`,
   `passthrough`, or `bypass`).
-- `shape`: sanitized command shape containing only known command/subcommand and
-  safe flag names, with all flag values (`<val>`), paths, patterns, URLs, and
-  positional arguments (`<arg>`) stripped. For unknown commands or any
-  ambiguous flag syntax, BTK stores only the `filter` id.
+- `shape`: sanitized command shape built strictly from explicit per-family
+  allowlists of known command/subcommand and safe flag names, with all flag
+  values (`<val>`), paths, patterns, URLs, and positional arguments (`<arg>`)
+  stripped. Any unknown flag, unrecognized short flag, non-allowlisted command,
+  or ambiguous token drops the shape down to the `filter` id only.
 - `outcome`: `filtered`, `passthrough`, or `fallback`.
 - `reason` (optional, fallback only): coarse category such as `non_zero_exit`,
   `empty_output`, `unsupported_format`, `output_too_large`, `output_expanded`,
@@ -49,23 +50,32 @@ Fields:
 ## Where it is stored & safety bounds
 
 - Directory: `${XDG_DATA_HOME:-$HOME/.local/share}/btk/` (created `0700`).
-  If neither `XDG_DATA_HOME` nor `HOME` is usable, recording is silently
+  Per the XDG Base Directory Specification, relative `XDG_DATA_HOME`,
+  `XDG_CONFIG_HOME`, or `HOME` paths are ignored (falling back only to an
+  absolute `HOME`). If neither is a valid absolute path, recording is silently
   disabled.
 - Files: `stats.jsonl` (active) and `stats.jsonl.1` (single rotated archive),
   created `0600`.
-- Bounded size: when `stats.jsonl` reaches **5 MiB** (`5,242,880` bytes), it is
-  rotated to `stats.jsonl.1` using a non-blocking exclusive `flock` plus inode
-  verification, keeping total storage bounded to roughly **10 MiB**.
+- Bounded size: before appending a record that would exceed **5 MiB**
+  (`5,242,880` bytes), BTK rotates `stats.jsonl` to `stats.jsonl.1` using a
+  non-blocking exclusive `flock` plus inode verification, strictly bounding
+  storage to **<= 10 MiB** total. If rotation cannot safely reclaim space (for
+  example, `stats.jsonl.1` is a symlink or rename fails), BTK stops recording
+  rather than appending past the 5 MiB bound.
 - Concurrency: every record is `< 512` bytes (below POSIX `PIPE_BUF`) and
-  appended with `O_APPEND` in a single write so concurrent agents do not
-  interleave lines.
+  appended with `O_APPEND | O_NOFOLLOW` in a single `write(2)` call so
+  concurrent agents do not interleave lines.
 - Symlink refusal: BTK checks `lstat` on the stats directory and both stats
-  files, and uses `O_CREAT | O_EXCL` on initial creation. If any stats path is
-  a symlink or non-regular file, recording is skipped silently and `btk stats`
-  / `btk stats --reset` refuse to follow or delete it.
-- Non-interference: any failure to record (permissions, disk full, read-only
-  filesystem, invalid config) is ignored silently and never alters command
-  `stdout`, `stderr`, or exit code.
+  files, opens `stats.jsonl` with `O_NOFOLLOW`, and verifies resolved canonical
+  paths in `btk stats --reset`. If any stats path is non-absolute, a symlink,
+  or a non-regular file, recording is skipped silently and `btk stats` /
+  `btk stats --reset` refuse to follow or delete it.
+- Non-interference: recording runs only after command output is emitted,
+  temporarily ignores `SIGXFSZ` and `SIGPIPE` around the stats write (restoring
+  prior dispositions immediately, never changing signal behavior seen by the
+  child), and silently swallows any storage failure (`EFBIG`, `ulimit -f 0`,
+  permissions, disk full, read-only filesystem, invalid config) without ever
+  altering command `stdout`, `stderr`, or exit code.
 
 ## How to disable recording
 

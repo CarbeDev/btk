@@ -17,7 +17,7 @@ priv fn write_raw_line(raw: std.bytes.Bytes) needs { std.sys.Stdio } fails { std
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
         match btk.cli.parse_with_host(std.os.args_bytes()) {
             .ShowHelp => {
                 std.sys.Stdio.write_out(btk.cli.HELP_TEXT)?

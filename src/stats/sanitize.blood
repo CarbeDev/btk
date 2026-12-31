@@ -33,6 +33,17 @@ pub fn passthrough_reason_name(reason: btk.filters.PassthroughReason) -> str {
     }
 }
 
+/// Classification of an explicitly allowlisted long flag for a specific command family.
+@derive(std.Eq, Copy)
+priv enum LongFlagKind {
+    /// Boolean flag only (no value permitted; `--flag=val` is rejected).
+    BoolOnly,
+    /// Optional `=val` flag (`--flag` does not consume next argv; `--flag=val` becomes `--flag=<val>`).
+    OptionalEqVal,
+    /// Value-taking flag (`--flag=val` becomes `--flag=<val>`; `--flag val` consumes next argv as `<val>`).
+    TakesVal,
+}
+
 priv fn decode_word(word: std.bytes.Bytes) -> Option<str> {
     let s = word.to_str() catch {
         std.Malformed { .. } => return .None,
@@ -51,28 +62,6 @@ priv fn basename_of(prog: str) -> str {
     prog.clone()
 }
 
-/// Strict long-flag name validator: lowercase ASCII letters, digits, and hyphens only,
-/// starting with a lowercase letter, max 28 bytes. Rejects anything that looks like a
-/// path, URL, email, token, or uppercase secret.
-priv fn is_safe_long_flag_name(name: str) -> bool {
-    let n = name.len()
-    if n == 0u64 || n > 28u64 {
-        return false
-    }
-    let b0 = name.byte(0u64)
-    if b0 < 'a' || b0 > 'z' {
-        return false
-    }
-    for i in 1u64..n {
-        let b = name.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
-        if !ok {
-            return false
-        }
-    }
-    true
-}
-
 priv fn find_byte(s: str, target: u8) -> Option<u64> {
     for i in 0u64..s.len() {
         if s.byte(i) == target {
@@ -82,105 +71,431 @@ priv fn find_byte(s: str, target: u8) -> Option<u64> {
     .None
 }
 
-priv fn sanitize_long_flag(tok: str) -> Option<(str, bool)> {
-    if !tok.starts_with("--") || tok.len() <= 2u64 {
+/// Explicit per-family allowlist for long flags (`--<name>`).
+/// Any flag NOT listed here is treated as unsafe and causes sanitization to drop to the filter id.
+priv fn classify_long_flag(family: str, name: str) -> Option<LongFlagKind> {
+    if family == "git-status" {
+        if name == "long"
+            || name == "short"
+            || name == "branch"
+            || name == "show-stash"
+            || name == "renames"
+            || name == "no-renames"
+            || name == "ahead-behind"
+            || name == "no-ahead-behind"
+            || name == "verbose"
+            || name == "no-color"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "porcelain" || name == "untracked-files" || name == "ignored" || name == "color" {
+            return .Some(.OptionalEqVal)
+        }
         return .None
     }
-    match find_byte(tok, '=') {
-        .Some(eq) => {
-            let name = tok[2u64..eq].clone()
-            if !is_safe_long_flag_name(name) {
-                return .None
-            }
-            .Some(("--$name=<val>", true))
-        },
-        .None => {
-            let name = tok[2u64..tok.len()].clone()
-            if !is_safe_long_flag_name(name) {
-                return .None
-            }
-            .Some(("--$name", false))
-        },
+
+    if family == "git-diff" {
+        if name == "cached"
+            || name == "staged"
+            || name == "ignore-all-space"
+            || name == "ignore-space-change"
+            || name == "ignore-space-at-eol"
+            || name == "ignore-blank-lines"
+            || name == "ignore-cr-at-eol"
+            || name == "patience"
+            || name == "minimal"
+            || name == "histogram"
+            || name == "no-renames"
+            || name == "no-color"
+            || name == "no-ext-diff"
+            || name == "raw"
+            || name == "numstat"
+            || name == "shortstat"
+            || name == "name-only"
+            || name == "name-status"
+            || name == "summary"
+            || name == "compact-summary"
+            || name == "check"
+            || name == "binary"
+            || name == "exit-code"
+            || name == "quiet"
+            || name == "color-words"
+            || name == "no-patch"
+            || name == "no-index"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "color"
+            || name == "stat"
+            || name == "dirstat"
+            || name == "word-diff"
+            || name == "find-renames"
+            || name == "find-copies"
+        {
+            return .Some(.OptionalEqVal)
+        }
+        if name == "unified" || name == "diff-algorithm" {
+            return .Some(.TakesVal)
+        }
+        return .None
     }
-}
 
-priv fn is_known_value_long_flag(name: str) -> bool {
-    name == "--max-count"
-        || name == "--skip"
-        || name == "--author"
-        || name == "--committer"
-        || name == "--grep"
-        || name == "--since"
-        || name == "--after"
-        || name == "--until"
-        || name == "--before"
-        || name == "--unified"
-        || name == "--regexp"
-        || name == "--exclude"
-        || name == "--exclude-dir"
-        || name == "--include"
-        || name == "--glob"
-        || name == "--type"
-        || name == "--type-not"
-        || name == "--max-depth"
-        || name == "--file"
-        || name == "--git-dir"
-        || name == "--work-tree"
-        || name == "--format"
-        || name == "--pretty"
-        || name == "--date"
-        || name == "--color"
-        || name == "--colour"
-        || name == "--sort"
-        || name == "--time-style"
-        || name == "--quoting-style"
-        || name == "--diff-algorithm"
-        || name == "--find-renames"
-        || name == "--find-copies"
-        || name == "--untracked-files"
-        || name == "--decorate"
-        || name == "--binary-files"
-        || name == "--package"
-        || name == "--bin"
-        || name == "--test"
-        || name == "--filter"
-        || name == "--run"
-        || name == "--output"
-        || name == "--config"
-}
-
-priv fn is_single_alpha_short_flag(tok: str) -> bool {
-    if tok.len() != 2u64 || tok.byte(0u64) != '-' {
-        return false
+    if family == "git-log" {
+        if name == "all"
+            || name == "branches"
+            || name == "tags"
+            || name == "remotes"
+            || name == "first-parent"
+            || name == "merges"
+            || name == "no-merges"
+            || name == "reverse"
+            || name == "follow"
+            || name == "no-decorate"
+            || name == "no-color"
+            || name == "oneline"
+            || name == "raw"
+            || name == "name-only"
+            || name == "name-status"
+            || name == "numstat"
+            || name == "shortstat"
+            || name == "patch"
+            || name == "graph"
+            || name == "stdin"
+            || name == "show-signature"
+            || name == "abbrev-commit"
+            || name == "no-abbrev-commit"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "decorate" || name == "color" || name == "stat" || name == "notes" {
+            return .Some(.OptionalEqVal)
+        }
+        if name == "max-count"
+            || name == "skip"
+            || name == "author"
+            || name == "committer"
+            || name == "grep"
+            || name == "since"
+            || name == "after"
+            || name == "until"
+            || name == "before"
+            || name == "format"
+            || name == "pretty"
+            || name == "date"
+        {
+            return .Some(.TakesVal)
+        }
+        return .None
     }
-    let c = tok.byte(1u64)
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+    if family == "git-show" {
+        if name == "ignore-all-space"
+            || name == "ignore-space-change"
+            || name == "ignore-space-at-eol"
+            || name == "ignore-blank-lines"
+            || name == "ignore-cr-at-eol"
+            || name == "patience"
+            || name == "minimal"
+            || name == "histogram"
+            || name == "no-renames"
+            || name == "no-color"
+            || name == "no-ext-diff"
+            || name == "no-decorate"
+            || name == "numstat"
+            || name == "shortstat"
+            || name == "name-only"
+            || name == "name-status"
+            || name == "oneline"
+            || name == "raw"
+            || name == "no-patch"
+            || name == "binary"
+            || name == "graph"
+            || name == "cc"
+            || name == "quiet"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "decorate"
+            || name == "color"
+            || name == "stat"
+            || name == "word-diff"
+            || name == "find-renames"
+            || name == "find-copies"
+        {
+            return .Some(.OptionalEqVal)
+        }
+        if name == "unified"
+            || name == "diff-algorithm"
+            || name == "format"
+            || name == "pretty"
+            || name == "date"
+        {
+            return .Some(.TakesVal)
+        }
+        return .None
+    }
+
+    if family == "git-grep" {
+        if name == "line-number"
+            || name == "ignore-case"
+            || name == "extended-regexp"
+            || name == "fixed-strings"
+            || name == "word-regexp"
+            || name == "invert-match"
+            || name == "no-color"
+            || name == "cached"
+            || name == "no-index"
+            || name == "count"
+            || name == "files-with-matches"
+            || name == "files-without-match"
+            || name == "break"
+            || name == "heading"
+            || name == "column"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "color" {
+            return .Some(.OptionalEqVal)
+        }
+        if name == "regexp" || name == "threads" {
+            return .Some(.TakesVal)
+        }
+        return .None
+    }
+
+    if family == "ls" {
+        if name == "all"
+            || name == "almost-all"
+            || name == "human-readable"
+            || name == "classify"
+            || name == "reverse"
+            || name == "zero"
+            || name == "dired"
+            || name == "escape"
+            || name == "quote-name"
+            || name == "inode"
+            || name == "size"
+            || name == "recursive"
+            || name == "directory"
+            || name == "full-time"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "color" {
+            return .Some(.OptionalEqVal)
+        }
+        if name == "sort" || name == "time-style" || name == "quoting-style" {
+            return .Some(.TakesVal)
+        }
+        return .None
+    }
+
+    if family == "grep" {
+        if name == "line-number"
+            || name == "with-filename"
+            || name == "recursive"
+            || name == "dereference-recursive"
+            || name == "ignore-case"
+            || name == "fixed-strings"
+            || name == "extended-regexp"
+            || name == "word-regexp"
+            || name == "invert-match"
+            || name == "files-with-matches"
+            || name == "files-without-match"
+            || name == "count"
+            || name == "only-matching"
+            || name == "null"
+            || name == "null-data"
+            || name == "byte-offset"
+            || name == "quiet"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "color" || name == "colour" {
+            return .Some(.OptionalEqVal)
+        }
+        if name == "regexp"
+            || name == "exclude-dir"
+            || name == "exclude"
+            || name == "include"
+            || name == "binary-files"
+            || name == "file"
+            || name == "max-count"
+            || name == "after-context"
+            || name == "before-context"
+            || name == "context"
+        {
+            return .Some(.TakesVal)
+        }
+        return .None
+    }
+
+    if family == "rg" {
+        if name == "line-number"
+            || name == "no-line-number"
+            || name == "with-filename"
+            || name == "ignore-case"
+            || name == "smart-case"
+            || name == "case-sensitive"
+            || name == "fixed-strings"
+            || name == "word-regexp"
+            || name == "invert-match"
+            || name == "hidden"
+            || name == "no-ignore"
+            || name == "no-ignore-vcs"
+            || name == "no-heading"
+            || name == "heading"
+            || name == "json"
+            || name == "null"
+            || name == "null-data"
+            || name == "vimgrep"
+            || name == "files-with-matches"
+            || name == "files-without-match"
+            || name == "follow"
+            || name == "count"
+            || name == "count-matches"
+            || name == "stats"
+            || name == "only-matching"
+            || name == "files"
+            || name == "type-list"
+            || name == "byte-offset"
+            || name == "quiet"
+            || name == "help"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "regexp"
+            || name == "glob"
+            || name == "type"
+            || name == "type-not"
+            || name == "max-depth"
+            || name == "color"
+            || name == "file"
+            || name == "max-count"
+            || name == "after-context"
+            || name == "before-context"
+            || name == "context"
+            || name == "threads"
+        {
+            return .Some(.TakesVal)
+        }
+        return .None
+    }
+
+    if family == "test" {
+        if name == "lib"
+            || name == "bins"
+            || name == "tests"
+            || name == "doc"
+            || name == "workspace"
+            || name == "all"
+            || name == "all-targets"
+            || name == "release"
+            || name == "quiet"
+            || name == "verbose"
+            || name == "nocapture"
+            || name == "no-fail-fast"
+            || name == "run"
+            || name == "watch"
+            || name == "coverage"
+            || name == "silent"
+            || name == "bail"
+            || name == "json"
+        {
+            return .Some(.BoolOnly)
+        }
+        if name == "package"
+            || name == "bin"
+            || name == "test"
+            || name == "filter"
+            || name == "color"
+            || name == "maxfail"
+            || name == "jobs"
+            || name == "threads"
+        {
+            return .Some(.TakesVal)
+        }
+        return .None
+    }
+
+    .None
 }
 
-priv fn is_known_safe_git_subcommand(sub: str) -> bool {
-    sub == "status"
-        || sub == "diff"
-        || sub == "log"
-        || sub == "show"
-        || sub == "grep"
-        || sub == "branch"
-        || sub == "fetch"
-        || sub == "pull"
-        || sub == "push"
-        || sub == "commit"
-        || sub == "checkout"
-        || sub == "switch"
-        || sub == "add"
-        || sub == "reset"
-        || sub == "rebase"
-        || sub == "merge"
-        || sub == "stash"
-        || sub == "tag"
-        || sub == "rev-parse"
-        || sub == "ls-files"
-        || sub == "blame"
-        || sub == "clone"
-        || sub == "init"
+/// Explicit per-family allowlist for boolean single-letter short flags.
+priv fn is_allowed_bool_short(family: str, c: u8) -> bool {
+    if family == "git-status" {
+        return c == 's' || c == 'b' || c == 'u' || c == 'v' || c == 'z' || c == 'h'
+    }
+    if family == "git-diff" {
+        return c == 'w' || c == 'b' || c == 'z' || c == 'q' || c == 's' || c == 'h'
+    }
+    if family == "git-log" {
+        return c == 'p' || c == 'u' || c == 'z' || c == 'h'
+    }
+    if family == "git-show" {
+        return c == 'w' || c == 'b' || c == 's' || c == 'z' || c == 'c' || c == 'm' || c == 'q' || c == 'h'
+    }
+    if family == "git-grep" {
+        return c == 'n' || c == 'i' || c == 'E' || c == 'F' || c == 'w' || c == 'v' || c == 'I'
+            || c == 'h' || c == 'c' || c == 'l' || c == 'L' || c == 'o' || c == 'p' || c == 'W' || c == 'z'
+    }
+    if family == "ls" {
+        return c == '1' || c == 'l' || c == 'a' || c == 'A' || c == 'h' || c == 'F' || c == 'r'
+            || c == 'i' || c == 's' || c == 'R' || c == 'm' || c == 'x' || c == 'C' || c == 'd'
+            || c == 'g' || c == 'o' || c == 'n' || c == 'S' || c == 't' || c == 'c' || c == 'u'
+            || c == 'v' || c == 'X' || c == 'Z' || c == 'b' || c == 'Q'
+    }
+    if family == "grep" {
+        return c == 'n' || c == 'H' || c == 'r' || c == 'R' || c == 'i' || c == 'F' || c == 'E'
+            || c == 'w' || c == 'v' || c == 'I' || c == 'l' || c == 'L' || c == 'c' || c == 'o'
+            || c == 'Z' || c == 'z' || c == 'b' || c == 'h' || c == 'q'
+    }
+    if family == "rg" {
+        return c == 'n' || c == 'N' || c == 'H' || c == 'i' || c == 'S' || c == 's' || c == 'F'
+            || c == 'w' || c == 'v' || c == '.' || c == '0' || c == 'l' || c == 'L' || c == 'c'
+            || c == 'o' || c == 'b' || c == 'h' || c == 'q'
+    }
+    if family == "test" {
+        return c == 'v' || c == 'q' || c == 'x' || c == 's'
+    }
+    false
+}
+
+/// Explicit per-family allowlist for value-taking short flags (consuming either the remainder
+/// of the short token or the next argv token as `<val>`).
+priv fn is_allowed_value_short(family: str, c: u8) -> bool {
+    if family == "git-log" {
+        return c == 'n'
+    }
+    if family == "git-diff" || family == "git-show" {
+        return c == 'U' || c == 'M' || c == 'C'
+    }
+    if family == "git-grep" {
+        return c == 'e' || c == 'f' || c == 'A' || c == 'B' || c == 'C'
+    }
+    if family == "grep" {
+        return c == 'e' || c == 'f' || c == 'm' || c == 'A' || c == 'B' || c == 'C'
+    }
+    if family == "rg" {
+        return c == 'e' || c == 'f' || c == 'g' || c == 't' || c == 'T' || c == 'm'
+            || c == 'A' || c == 'B' || c == 'C' || c == 'j'
+    }
+    if family == "test" {
+        return c == 'p' || c == 'k' || c == 'j'
+    }
+    false
+}
+
+/// Whether multi-character short flag bundles (e.g. `-la`, `-rn`, `-nEi`) are allowed for `family`.
+priv fn allows_short_bundle(family: str) -> bool {
+    family == "ls" || family == "grep" || family == "rg" || family == "git-grep"
 }
 
 priv fn is_known_test_runner(name: str) -> bool {
@@ -248,41 +563,6 @@ priv fn is_find_exec_pred(tok: str) -> bool {
     tok == "-exec" || tok == "-execdir" || tok == "-ok" || tok == "-okdir"
 }
 
-priv fn is_safe_ls_short_char(c: u8) -> bool {
-    c == '1' || c == 'l' || c == 'a' || c == 'A' || c == 'h' || c == 'F' || c == 'r'
-}
-
-priv fn is_safe_grep_short_char(c: u8) -> bool {
-    c == 'n' || c == 'H' || c == 'r' || c == 'i' || c == 'F' || c == 'E' || c == 'w' || c == 'v' || c == 'I'
-}
-
-priv fn is_safe_rg_short_char(c: u8) -> bool {
-    c == 'n' || c == 'H' || c == 'i' || c == 'S' || c == 's' || c == 'F' || c == 'w' || c == 'v' || c == '.'
-}
-
-priv fn is_safe_git_grep_short_char(c: u8) -> bool {
-    c == 'n' || c == 'i' || c == 'E' || c == 'F' || c == 'w' || c == 'v' || c == 'I'
-}
-
-priv fn is_short_value_flag_for_family(family: str, c: u8) -> bool {
-    if family == "git-log" {
-        return c == 'n'
-    }
-    if family == "git-diff" || family == "git-show" {
-        return c == 'U' || c == 'M' || c == 'C'
-    }
-    if family == "git-grep" || family == "grep" {
-        return c == 'e' || c == 'f' || c == 'm' || c == 'A' || c == 'B' || c == 'C'
-    }
-    if family == "rg" {
-        return c == 'e' || c == 'f' || c == 'g' || c == 't' || c == 'T' || c == 'm' || c == 'A' || c == 'B' || c == 'C' || c == 'j'
-    }
-    if family == "git" {
-        return c == 'C' || c == 'c' || c == 'n' || c == 'U' || c == 'M' || c == 'e' || c == 'f' || c == 'm'
-    }
-    false
-}
-
 priv fn append_part(mut parts: Vec<str>, part: str) {
     if part == "<arg>" && !parts.is_empty() && parts[parts.len() - 1u64] == "<arg>" {
         return
@@ -328,13 +608,12 @@ priv fn join_and_validate_shape(parts: [str], fallback: str) -> str {
     s
 }
 
-/// Sanitizes arguments for a known command family into flag names and placeholders.
-/// Returns `.None` if any flag token is ambiguous or unrecognized so callers fall back
-/// safely to the filter id.
+/// Sanitizes arguments for a known command family using strict per-family flag allowlists.
+/// Returns `false` on ANY unknown flag or ambiguous short option so callers drop the shape
+/// down to the filter id.
 priv fn sanitize_family_args(
     family: str,
     args: [str],
-    strict_known_short: bool,
     mut parts: Vec<str>,
 ) -> bool {
     let after_dd = false
@@ -382,17 +661,39 @@ priv fn sanitize_family_args(
         }
 
         if tok.starts_with("--") {
-            match sanitize_long_flag(tok) {
-                .Some((clean, has_eq)) => {
-                    append_part(mut parts, clean)
-                    if !has_eq && is_known_value_long_flag(clean) && i + 1u64 < args.len {
-                        append_part(mut parts, "<val>")
-                        i += 2u64
-                    } else {
-                        i += 1u64
+            if tok.len() <= 2u64 {
+                return false
+            }
+            match find_byte(tok, '=') {
+                .Some(eq) => {
+                    let name = tok[2u64..eq].clone()
+                    match classify_long_flag(family, name) {
+                        .Some(.OptionalEqVal) | .Some(.TakesVal) => {
+                            append_part(mut parts, "--$name=<val>")
+                            i += 1u64
+                        },
+                        _ => return false,
                     }
                 },
-                .None => return false,
+                .None => {
+                    let name = tok[2u64..tok.len()].clone()
+                    match classify_long_flag(family, name) {
+                        .Some(.BoolOnly) | .Some(.OptionalEqVal) => {
+                            append_part(mut parts, "--$name")
+                            i += 1u64
+                        },
+                        .Some(.TakesVal) => {
+                            append_part(mut parts, "--$name")
+                            if i + 1u64 < args.len {
+                                append_part(mut parts, "<val>")
+                                i += 2u64
+                            } else {
+                                i += 1u64
+                            }
+                        },
+                        .None => return false,
+                    }
+                },
             }
             continue
         }
@@ -405,53 +706,52 @@ priv fn sanitize_family_args(
                 continue
             }
             // `git status -uno` / `-unormal` / `-uall`
-            if (family == "git-status" || family == "git") && (tok == "-uno" || tok == "-unormal" || tok == "-uall") {
+            if family == "git-status" && (tok == "-uno" || tok == "-unormal" || tok == "-uall") {
                 append_part(mut parts, tok)
                 i += 1u64
                 continue
             }
-            // Single-char short flag: `-x`
-            if is_single_alpha_short_flag(tok) || (family == "ls" && tok == "-1") || (family == "rg" && tok == "-.") {
+            // Single-char short flag: MUST be explicitly allowlisted for this family.
+            if tok.len() == 2u64 {
                 let c = tok.byte(1u64)
-                append_part(mut parts, tok)
-                if is_short_value_flag_for_family(family, c) && i + 1u64 < args.len {
-                    append_part(mut parts, "<val>")
-                    i += 2u64
-                } else {
+                if is_allowed_bool_short(family, c) {
+                    append_part(mut parts, tok)
                     i += 1u64
+                    continue
                 }
-                continue
+                if is_allowed_value_short(family, c) {
+                    append_part(mut parts, tok)
+                    if i + 1u64 < args.len {
+                        append_part(mut parts, "<val>")
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                    continue
+                }
+                return false
             }
-            // Attached value short flag for known families (e.g. `-n5`, `-U3`, `-g*.rs`, `-eSECRET`).
+            // Attached value short flag: e.g. `-n5`, `-U3`, `-g*.rs`, `-eSECRET`.
             let c1 = tok.byte(1u64)
-            if is_short_value_flag_for_family(family, c1) {
+            if is_allowed_value_short(family, c1) {
                 let flag_only = tok[0u64..2u64].clone()
                 append_part(mut parts, flag_only)
                 append_part(mut parts, "<val>")
                 i += 1u64
                 continue
             }
-            // Multi-char short flag bundles are ONLY accepted for known boolean allowlists
-            // so arbitrary `-pSecret` or `-uuser:pass` tokens can never leak secrets.
-            if strict_known_short && (family == "ls" || family == "grep" || family == "rg" || family == "git-grep") {
+            // Multi-char short flag bundles are ONLY accepted for allowlisted families and
+            // allowlisted short characters.
+            if allows_short_bundle(family) {
                 let bundle = std.bytes.Bytes.new()
                 bundle.push_byte('-')
                 let val_flag: Option<u8> = .None
                 let valid = true
                 for k in 1u64..tok.len() {
                     let ch = tok.byte(k)
-                    let is_bool = if family == "ls" {
-                        is_safe_ls_short_char(ch)
-                    } else if family == "grep" {
-                        is_safe_grep_short_char(ch)
-                    } else if family == "rg" {
-                        is_safe_rg_short_char(ch)
-                    } else {
-                        is_safe_git_grep_short_char(ch)
-                    }
-                    if is_bool {
+                    if is_allowed_bool_short(family, ch) {
                         bundle.push_byte(ch)
-                    } else if is_short_value_flag_for_family(family, ch) {
+                    } else if is_allowed_value_short(family, ch) {
                         val_flag = .Some(ch)
                         break
                     } else {
@@ -478,7 +778,6 @@ priv fn sanitize_family_args(
                         }
                         append_part(mut parts, vf_str)
                         append_part(mut parts, "<val>")
-                        // If value flag was last char in bundle, value is the next argv token.
                         if tok.byte(tok.len() - 1u64) == vf && i + 1u64 < args.len {
                             i += 2u64
                         } else {
@@ -491,7 +790,7 @@ priv fn sanitize_family_args(
                 }
                 continue
             }
-            // Any other multi-char `-...` token is uncertain -> fail closed to filter id.
+            // Any other short flag is unknown/unsafe -> fail closed to filter id.
             return false
         }
 
@@ -514,7 +813,8 @@ priv fn decode_argv_all(argv: [std.bytes.Bytes]) -> Option<Vec<str>> {
 }
 
 /// Sanitizes a `btk test <cmd...>` invocation into a safe shape string.
-/// Only standard allowlisted test runner basenames are retained; arbitrary scripts fall back to `"test"`.
+/// Only allowlisted test runners and allowlisted flags are kept; any unknown flag or script
+/// drops down to `"test"`.
 pub fn sanitize_shape_test(argv: [std.bytes.Bytes]) -> str {
     let words = match decode_argv_all(argv) {
         .Some(w) => w,
@@ -539,7 +839,7 @@ pub fn sanitize_shape_test(argv: [std.bytes.Bytes]) -> str {
     for i in start..words.len() {
         tail.push(words[i].clone())
     }
-    if !sanitize_family_args("test", tail.view_of(), false, mut parts) {
+    if !sanitize_family_args("test", tail.view_of(), mut parts) {
         return "test"
     }
     join_and_validate_shape(parts.view_of(), "test")
@@ -561,7 +861,6 @@ pub fn sanitize_shape_filtered(
     match filter {
         .GitStatus | .GitDiff | .GitLog | .GitShow | .GitGrep => {
             parts.push("git")
-            // Check safe global git flags before subcommand (`-C <val>`, `--no-pager`) from argv.
             let words = match decode_argv_all(argv) {
                 .Some(w) => w,
                 .None => return fid,
@@ -588,16 +887,32 @@ pub fn sanitize_shape_filtered(
             parts.push(fid.clone())
         },
     }
-    if !sanitize_family_args(fid, subcommand_args, true, mut parts) {
+    if !sanitize_family_args(fid, subcommand_args, mut parts) {
         return fid
     }
     join_and_validate_shape(parts.view_of(), fid)
 }
 
+priv fn git_subcommand_family(sub: str) -> Option<str> {
+    if sub == "status" {
+        .Some("git-status")
+    } else if sub == "diff" {
+        .Some("git-diff")
+    } else if sub == "log" {
+        .Some("git-log")
+    } else if sub == "show" {
+        .Some("git-show")
+    } else if sub == "grep" {
+        .Some("git-grep")
+    } else {
+        .None
+    }
+}
+
 /// Sanitizes a direct passthrough or `btk bypass` invocation.
-/// Only known BTK command families (`git <safe-sub>`, `ls`, `find`, `grep`, `rg`) retain
-/// sanitized command/flag shape; all other commands or uncertain flags fall back to
-/// `"passthrough"` or `"bypass"`.
+/// Only known BTK command families (`git status|diff|log|show|grep`, `ls`, `find`, `grep`, `rg`)
+/// with strictly allowlisted flags retain sanitized shape; all other commands or unknown flags
+/// drop down to `"passthrough"` or `"bypass"`.
 pub fn sanitize_shape_passthrough(is_bypass: bool, argv: [std.bytes.Bytes]) -> str {
     let fallback = if is_bypass { "bypass" } else { "passthrough" }
     let words = match decode_argv_all(argv) {
@@ -623,39 +938,39 @@ pub fn sanitize_shape_passthrough(is_bypass: bool, argv: [std.bytes.Bytes]) -> s
                 i += if i + 1u64 < words.len() { 2u64 } else { 1u64 }
                 continue
             }
-            if tok.starts_with("--") {
-                match sanitize_long_flag(tok) {
-                    .Some((clean, _)) => {
-                        parts.push(clean)
-                        i += 1u64
-                    },
-                    .None => return fallback,
-                }
+            if tok.starts_with("--git-dir=") {
+                parts.push("--git-dir=<val>")
+                i += 1u64
+                continue
+            }
+            if tok.starts_with("--work-tree=") {
+                parts.push("--work-tree=<val>")
+                i += 1u64
+                continue
+            }
+            if tok == "--no-pager" || tok == "-p" || tok == "--paginate" {
+                parts.push(tok.clone())
+                i += 1u64
                 continue
             }
             if tok.starts_with("-") {
-                if is_single_alpha_short_flag(tok) {
-                    parts.push(tok.clone())
-                    i += 1u64
-                    continue
-                }
                 return fallback
             }
-            // Found git subcommand
-            if !is_known_safe_git_subcommand(tok) {
-                return fallback
+            let sub_family = match git_subcommand_family(tok) {
+                .Some(f) => f,
+                .None => return fallback,
             }
             parts.push(tok.clone())
             let rest: Vec<str> = Vec.with_capacity(words.len() - (i + 1u64))
             for k in (i + 1u64)..words.len() {
                 rest.push(words[k].clone())
             }
-            if !sanitize_family_args("git", rest.view_of(), false, mut parts) {
+            if !sanitize_family_args(sub_family, rest.view_of(), mut parts) {
                 return fallback
             }
             return join_and_validate_shape(parts.view_of(), fallback)
         }
-        return join_and_validate_shape(parts.view_of(), fallback)
+        return fallback
     }
     if base == "ls" || base == "find" || base == "grep" || base == "rg" {
         parts.push(base.clone())
@@ -663,8 +978,7 @@ pub fn sanitize_shape_passthrough(is_bypass: bool, argv: [std.bytes.Bytes]) -> s
         for k in 1u64..words.len() {
             rest.push(words[k].clone())
         }
-        let allow_bundle = base == "ls"
-        if !sanitize_family_args(base, rest.view_of(), allow_bundle, mut parts) {
+        if !sanitize_family_args(base, rest.view_of(), mut parts) {
             return fallback
         }
         return join_and_validate_shape(parts.view_of(), fallback)

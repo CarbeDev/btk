@@ -119,17 +119,22 @@ columns, passing-test lines, or boilerplate:
   caveats in [BENCHMARKS.md](BENCHMARKS.md).
 - **Local sanitized stats and tiny opt-out config**: BTK stores no raw output
   or full argument history. By default, target command executions append one
-  local sanitized JSONL metadata record (`< 512` bytes, `O_APPEND`) to
-  `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl` (`0700` dir, `0600`
-  file, rotated at 5 MiB to one archive `stats.jsonl.1` using non-blocking
-  `flock` + inode verification; if a concurrent writer holds the rotation lock,
-  rotation defers cleanly to the next write, and in-flight writers finish on
-  the rotated inode without interleaving). Token counts in `btk stats` are
-  byte-based `ceil(bytes / 4)` approximations, not a model tokenizer. Direct
-  passthrough and `btk bypass` inherit `stdout`/`stderr` unbuffered (Invariant
-  9), so their captured/emitted byte counts are recorded as `0`. Symlinked
-  stats directories or files are never followed. Recording can be disabled via
-  `BTK_NO_STATS=1` or `stats = false` in
+  local sanitized JSONL metadata record (`< 512` bytes, `O_APPEND | O_NOFOLLOW`)
+  to `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl` (`0700` dir, `0600`
+  file; relative `XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`HOME` paths are ignored per
+  XDG spec, and `btk stats --reset` verifies resolved absolute stats paths).
+  Before exceeding 5 MiB, `stats.jsonl` rotates to `stats.jsonl.1` using
+  non-blocking `flock` + inode verification; if rotation cannot safely reclaim
+  space (e.g. symlinked `stats.jsonl.1`, permission error, or lock contention),
+  BTK stops recording rather than growing past the 5 MiB bound. Stats writes
+  temporarily ignore `SIGXFSZ` and `SIGPIPE` (restoring prior dispositions
+  immediately and never altering signal behavior seen by the child) so limits
+  like `ulimit -f 0` never terminate `btk` or alter exit codes. Token counts in
+  `btk stats` are byte-based `ceil(bytes / 4)` approximations, not a model
+  tokenizer. Direct passthrough and `btk bypass` inherit `stdout`/`stderr`
+  unbuffered (Invariant 9), so their captured/emitted byte counts are recorded
+  as `0`. Symlinked stats directories or files are never followed. Recording
+  can be disabled via `BTK_NO_STATS=1` or `stats = false` in
   `${XDG_CONFIG_HOME:-$HOME/.config}/btk/config` (missing config means enabled;
   invalid, unreadable, oversized > 4 KiB, or symlinked config fails safe by
   disabling recording without affecting commands). See [PRIVACY.md](PRIVACY.md).

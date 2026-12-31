@@ -1085,7 +1085,66 @@ rc=0
 BTK_NO_REWRITE=1 BTK_NO_STATS=1 "$btk_bin" git -C "$stats_repo" status >"$tmp/out" 2>"$tmp/err" || rc=$?
 [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
 grep -q '^branch: main$' "$tmp/out" || fail_line "$LINENO"
-echo 'PASS btk stats (recording, 0700/0600, opt-out, config, symlinks, concurrency, --since, --json, expansion, --reset) and BTK_NO_REWRITE=1'
+
+# 11. Privacy regression: unknown short/value flags (-I, -S) and unknown long flags never leak into stats.jsonl.
+priv_data="$tmp/stats_priv"
+mkdir -p "$priv_data"
+XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" ls -I --privatecanary "$stats_repo" >/dev/null 2>&1 || true
+XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" log -S --privatecanary >/dev/null 2>&1 || true
+XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" status --privatecanary >/dev/null 2>&1 || true
+[[ -f "$priv_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+! grep -qF 'privatecanary' "$priv_data/btk/stats.jsonl" || fail_line "$LINENO"
+
+# 12. SIGXFSZ regression (`ulimit -f 0`): recording failure must NEVER kill btk or change exit code.
+# Capture via pipe (command substitution) so stdout/stderr are pipes (not subject to RLIMIT_FSIZE),
+# while BTK's regular stats.jsonl write hits RLIMIT_FSIZE=0 and must survive SIGXFSZ cleanly.
+xfsz_data="$tmp/stats_xfsz"
+mkdir -p "$xfsz_data"
+rc=0
+xfsz_out="$(ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" sh -c 'echo hello; exit 17')" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 17 ]] || fail_line "$LINENO"
+[[ "$xfsz_out" == "hello" ]] || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+rc=0
+xfsz_ls="$(ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" ls -la "$stats_repo")" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '%s\n' "$xfsz_ls" | grep -qF 'a.txt' || fail_line "$LINENO"
+
+# 13. Bounded growth regression: 5 MiB active file + symlinked stats.jsonl.1 stops recording instead of growing past 5 MiB.
+bound_data="$tmp/stats_bound"
+mkdir -p "$bound_data/btk"
+bound_victim="$tmp/stats_bound_victim.txt"
+printf 'VICTIM\n' >"$bound_victim"
+dd if=/dev/zero bs=1048576 count=5 of="$bound_data/btk/stats.jsonl" 2>/dev/null
+ln -s "$bound_victim" "$bound_data/btk/stats.jsonl.1"
+before_bound_sz="$(byte_size "$bound_data/btk/stats.jsonl")"
+[[ "$before_bound_sz" -eq 5242880 ]] || fail_line "$LINENO"
+for _i in 1 2 3; do
+    XDG_DATA_HOME="$bound_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'bounded\n' >"$tmp/out" 2>"$tmp/err"
+    printf 'bounded\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+    [[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+done
+after_bound_sz="$(byte_size "$bound_data/btk/stats.jsonl")"
+[[ "$after_bound_sz" -eq "$before_bound_sz" ]] || fail_line "$LINENO"
+printf 'VICTIM\n' | cmp - "$bound_victim" || fail_line "$LINENO"
+
+# 14. Relative XDG_DATA_HOME regression: `XDG_DATA_HOME=. btk stats --reset` must NOT delete ./btk/stats.jsonl.
+rel_proj="$tmp/rel_proj"
+rel_home="$tmp/rel_home"
+mkdir -p "$rel_proj/btk" "$rel_home"
+printf 'PROJECT_DATA\n' >"$rel_proj/btk/stats.jsonl"
+(cd "$rel_proj" && HOME="$rel_home" XDG_DATA_HOME=. "$btk_bin" stats --reset) >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
+(cd "$rel_proj" && env -u HOME XDG_DATA_HOME=. "$btk_bin" stats --reset) >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
+(cd "$rel_proj" && HOME="$rel_home" XDG_DATA_HOME=. "$btk_bin" printf 'rel-ok\n') >"$tmp/out" 2>"$tmp/err"
+printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
+[[ -f "$rel_home/.local/share/btk/stats.jsonl" ]] || fail_line "$LINENO"
+
+echo 'PASS btk stats (recording, 0700/0600, opt-out, config, symlinks, concurrency, --since, --json, expansion, --reset, privacy allowlists, SIGXFSZ, bounded rotation, relative XDG) and BTK_NO_REWRITE=1'
 
 tests/differential/run_conformance.sh
 

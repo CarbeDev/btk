@@ -178,14 +178,18 @@ btk stats --reset           # remove only stats.jsonl and stats.jsonl.1
 
 For each executed target command (filtered, fallback, direct passthrough, and
 `btk bypass`), BTK records one sanitized JSONL line (`< 512` bytes, single
-`O_APPEND` write) under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl`
-(`0700` directory, `0600` file, rotated at 5 MiB to one archive `stats.jsonl.1`,
-never following symlinks). Token counts use the documented byte-based
-`ceil(bytes / 4)` approximation (not a tokenizer), expansion (`emitted > raw`)
-is reported separately from savings, and `btk rewrite`, `btk hook`, `btk init`,
-`btk stats`, `--help`, and `--version` are never recorded. Recording never
-alters command output, `stderr`, or exit codes. Disable recording via
-`BTK_NO_STATS=1` or `stats = false` in
+`O_APPEND | O_NOFOLLOW` write) under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl`
+(`0700` directory, `0600` file, strict 5 MiB bound rotating to one archive
+`stats.jsonl.1`—stopping recording if rotation cannot safely reclaim space—
+ignoring relative XDG/HOME paths, and never following symlinks). Command shapes
+use strict per-family flag allowlists and drop to the filter id on any unknown
+or ambiguous flag. Token counts use the documented byte-based `ceil(bytes / 4)`
+approximation (not a tokenizer), expansion (`emitted > raw`) is reported
+separately from savings, and `btk rewrite`, `btk hook`, `btk init`, `btk stats`,
+`--help`, and `--version` are never recorded. Recording temporarily ignores
+`SIGXFSZ`/`SIGPIPE` (restoring prior dispositions immediately without affecting
+child signal behavior) and never alters command output, `stderr`, or exit codes.
+Disable recording via `BTK_NO_STATS=1` or `stats = false` in
 `${XDG_CONFIG_HOME:-$HOME/.config}/btk/config` (missing config means enabled;
 invalid/unreadable/symlinked config fails safe by disabling recording). See
 [docs/PRIVACY.md](docs/PRIVACY.md) for the exact record format and privacy
