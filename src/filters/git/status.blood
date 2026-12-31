@@ -191,7 +191,7 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
             out.push_line("clean")
             continue
         }
-        if line == "nothing to commit (create/copy files and use \"git add\" to track)" {
+        if line == "nothing to commit (create/copy files and use \"git add\" to track)" || line == "nothing to commit" {
             recognized = true
             out.push_line("clean (no commits yet)")
             continue
@@ -201,14 +201,14 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
             out.push_line("clean (untracked hidden)")
             continue
         }
-        if line == "no changes added to commit (use \"git add\" and/or \"git commit -a\")" {
+        if line == "no changes added to commit (use \"git add\" and/or \"git commit -a\")" || line == "no changes added to commit" {
             recognized = true
             if !has_entries {
                 out.push_line("no staged changes")
             }
             continue
         }
-        if line == "nothing added to commit but untracked files present (use \"git add\" to track)" {
+        if line == "nothing added to commit but untracked files present (use \"git add\" to track)" || line == "nothing added to commit but untracked files present" {
             recognized = true
             if !has_entries {
                 out.push_line("untracked files present")

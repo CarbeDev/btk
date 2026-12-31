@@ -33,6 +33,25 @@ test "git status filters clean repository with and without upstream" {
         },
         .Passthrough { .. } => assert false,
     }
+
+    // Hint-free footers when `advice.statusHints = false` (e.g. macOS CI / user global gitconfig).
+    let no_hints_untracked = "On branch main\nUntracked files:\n\tsecret_filename_xyz.txt\n\nnothing added to commit but untracked files present\n"
+    match btk.filters.git.filter_status(status_input(no_hints_untracked, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "branch: main\nuntracked:\n  secret_filename_xyz.txt\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let no_hints_unstaged = "On branch main\nChanges not staged for commit:\n\tmodified:   app.blood\n\nno changes added to commit\n"
+    match btk.filters.git.filter_status(status_input(no_hints_unstaged, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "branch: main\nunstaged:\n  M app.blood\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
 }
 
 test "git status preserves exact leading whitespace in filenames and rename destinations" {

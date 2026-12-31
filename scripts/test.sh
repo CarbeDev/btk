@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
 unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE CLICOLOR_FORCE
 scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
@@ -910,7 +912,11 @@ printf 'untracked\n' >"$stats_repo/secret_filename_xyz.txt"
 rc=0
 XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" status >"$tmp/out" 2>"$tmp/err" || rc=$?
 [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
-grep -qF 'branch: main' "$tmp/out" || fail_line "$LINENO"
+if ! grep -qF 'branch: main' "$tmp/out"; then
+    echo "Unexpected btk git status output:" >&2
+    cat "$tmp/out" >&2
+    fail_line "$LINENO"
+fi
 
 rc=0
 XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" bypass printf 'bypass-ok\n' >"$tmp/out" 2>"$tmp/err" || rc=$?
@@ -1101,14 +1107,13 @@ XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stat
 xfsz_data="$tmp/stats_xfsz"
 mkdir -p "$xfsz_data"
 rc=0
-xfsz_out="$(ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" sh -c 'echo hello; exit 17')" 2>"$tmp/err" || rc=$?
+xfsz_out="$( (ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" sh -c 'echo hello; exit 17') 2>&1 )" || rc=$?
 [[ "$rc" -eq 17 ]] || fail_line "$LINENO"
 [[ "$xfsz_out" == "hello" ]] || fail_line "$LINENO"
-[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
 
 rc=0
-xfsz_ls="$(ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" ls -la "$stats_repo")" 2>"$tmp/err" || rc=$?
-[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+xfsz_ls="$( (ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" ls -la "$stats_repo") 2>&1 )" || rc=$?
+[[ "$rc" -eq 0 ]] || fail_line "$LINENO"
 printf '%s\n' "$xfsz_ls" | grep -qF 'a.txt' || fail_line "$LINENO"
 
 # 13. Bounded growth regression: 5 MiB active file + symlinked stats.jsonl.1 stops recording instead of growing past 5 MiB.
@@ -1166,7 +1171,7 @@ fifo_data="$tmp/stats_fifo"
 mkdir -p "$fifo_data/btk"
 mkfifo "$fifo_data/btk/stats.jsonl"
 rc=0
-XDG_DATA_HOME="$fifo_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo hello; exit 17' >"$tmp/out" 2>"$tmp/err" || rc=$?
+(XDG_DATA_HOME="$fifo_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo hello; exit 17') >"$tmp/out" 2>"$tmp/err" || rc=$?
 [[ "$rc" -eq 17 ]] || fail_line "$LINENO"
 printf 'hello\n' | cmp - "$tmp/out" || fail_line "$LINENO"
 [[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
@@ -1175,7 +1180,7 @@ fifo_lock_data="$tmp/stats_fifo_lock"
 mkdir -p "$fifo_lock_data/btk"
 mkfifo "$fifo_lock_data/btk/stats.lock"
 rc=0
-XDG_DATA_HOME="$fifo_lock_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo lockfifo; exit 19' >"$tmp/out" 2>"$tmp/err" || rc=$?
+(XDG_DATA_HOME="$fifo_lock_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo lockfifo; exit 19') >"$tmp/out" 2>"$tmp/err" || rc=$?
 [[ "$rc" -eq 19 ]] || fail_line "$LINENO"
 printf 'lockfifo\n' | cmp - "$tmp/out" || fail_line "$LINENO"
 [[ ! -s "$tmp/err" && ! -e "$fifo_lock_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
@@ -1183,7 +1188,7 @@ printf 'lockfifo\n' | cmp - "$tmp/out" || fail_line "$LINENO"
 dir_as_file_data="$tmp/stats_dir_as_file"
 mkdir -p "$dir_as_file_data/btk/stats.jsonl"
 rc=0
-XDG_DATA_HOME="$dir_as_file_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo dirfile; exit 23' >"$tmp/out" 2>"$tmp/err" || rc=$?
+(XDG_DATA_HOME="$dir_as_file_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo dirfile; exit 23') >"$tmp/out" 2>"$tmp/err" || rc=$?
 [[ "$rc" -eq 23 ]] || fail_line "$LINENO"
 printf 'dirfile\n' | cmp - "$tmp/out" || fail_line "$LINENO"
 [[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
