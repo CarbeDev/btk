@@ -27,15 +27,15 @@ required):
 
 ## Option 1: Install from GitHub Release Artifacts
 
-Prebuilt archives (`btk-0.2.0-linux-x86_64.tar.gz`,
-`btk-0.2.0-linux-aarch64.tar.gz`, `btk-0.2.0-darwin-arm64.tar.gz`) and
+Prebuilt archives (`btk-0.3.0-linux-x86_64.tar.gz`,
+`btk-0.3.0-linux-aarch64.tar.gz`, `btk-0.3.0-darwin-arm64.tar.gz`) and
 `SHA256SUMS` are published on the
-[v0.2.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.2.0).
+[v0.3.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.3.0).
 
 1. Download the tarball for your platform and `SHA256SUMS`:
 
    ```sh
-   VERSION="0.2.0"
+   VERSION="0.3.0"
    TARGET="linux-x86_64"   # or: linux-aarch64, darwin-arm64
    BASE="https://github.com/CarbeDev/btk/releases/download/v${VERSION}"
 
@@ -173,7 +173,15 @@ btk init
 btk init --agent claude --uninstall
 ```
 
-When updating an existing JSON config file, `btk init` writes a timestamped
-backup (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`) before modifying the file, and
-refuses to touch files with invalid JSON. For Codex CLI, review and trust the
-hook via `/hooks` (and trust the project workspace for project-level hooks).
+When updating an existing JSON config file, `btk init` is idempotent (skipping
+duplicate installs), writes a timestamped `0600` backup
+(`<path>.btk-backup.<YYYYMMDD-HHMMSS>`) before modifying the file, preserves
+unrelated settings and hooks, and refuses to touch symlinks or files with
+invalid JSON. Installed hooks invoke `btk hook claude|codex|antigravity`
+(Claude omits `permissionDecision`; Antigravity omits `decision`), and you can
+preview how any single command is rewritten with `btk rewrite "<command>"`
+(pipes, redirections, process/command substitution, `$VAR` expansions, unquoted
+globs, chains, heredocs, and leading env assignments stay unchanged). For Codex
+CLI, Codex skips untrusted non-managed hooks until you review and trust them
+via `/hooks`, and project-level hooks (`.codex/hooks.json`) load only in
+trusted projects.

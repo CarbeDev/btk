@@ -21,7 +21,7 @@ dependency.
 ## Documentation
 
 - [Installation](docs/INSTALL.md) — GitHub Release artifacts
-  ([v0.2.0](https://github.com/CarbeDev/btk/releases/tag/v0.2.0)), Homebrew
+  ([v0.3.0](https://github.com/CarbeDev/btk/releases/tag/v0.3.0)), Homebrew
   (`brew install carbedev/tap/btk`), source builds, prerequisites, and platform
   validation status.
 - [Changelog](CHANGELOG.md) — release history and notable changes.
@@ -46,9 +46,9 @@ Install via Homebrew (`CarbeDev/homebrew-tap`, macOS Apple Silicon and Linux):
 brew install carbedev/tap/btk
 ```
 
-Or download prebuilt tarballs (`btk-0.2.0-linux-x86_64.tar.gz`,
-`btk-0.2.0-linux-aarch64.tar.gz`, `btk-0.2.0-darwin-arm64.tar.gz`) and
-`SHA256SUMS` from the [v0.2.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.2.0).
+Or download prebuilt tarballs (`btk-0.3.0-linux-x86_64.tar.gz`,
+`btk-0.3.0-linux-aarch64.tar.gz`, `btk-0.3.0-darwin-arm64.tar.gz`) and
+`SHA256SUMS` from the [v0.3.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.3.0).
 See [docs/INSTALL.md](docs/INSTALL.md) for checksum verification and source builds.
 
 ## Build, test, benchmark, and local validation
@@ -138,17 +138,24 @@ btk init --agent claude --uninstall        # remove only BTK's hook entry (with 
 - **`btk rewrite "<command>"`**: Pure Blood POSIX-like shell lexer that
   conservatively prepends `btk ` only when the command is a single simple
   command matching an active BTK filter. Pipes, redirections, process/command
-  substitution, compound chains, subshells, heredocs, leading environment
-  assignments, unsupported flags, and malformed quotes return the original
-  command byte-for-byte unchanged.
+  substitution, active `$VAR` parameter expansions, unquoted globs (`*`, `?`,
+  `[`), compound chains, subshells, heredocs, leading environment assignments,
+  unsupported flags, and malformed quotes return the original command
+  byte-for-byte unchanged.
 - **`btk hook <claude|codex|antigravity>`**: Built-in `PreToolUse` JSON hook
   handler reading up to 8 MiB on `stdin`. Always fails closed and exits `0`
   (empty stdout for Claude/Codex, `{}` for Antigravity) on unchanged commands,
-  malformed JSON, or oversized input so hooks never block an agent.
-- **`btk init`**: Idempotent JSON config updater that preserves all unrelated
-  settings and hooks, writes timestamped backups (`<file>.btk-backup.<YYYYMMDD-HHMMSS>`)
-  before modifying existing files, and refuses to touch files containing
-  invalid JSON or non-object roots.
+  malformed JSON, or oversized input so hooks never block an agent. The Claude
+  hook omits `permissionDecision` (preserving normal user approval prompts),
+  and the Antigravity hook omits `decision`.
+- **`btk init`**: Idempotent JSON config updater supporting `claude`, `codex`,
+  and `antigravity` in project or global (`-g`/`--global`) scope with
+  `--dry-run` and `--uninstall`. It preserves all unrelated settings and hooks,
+  writes timestamped backups (`<file>.btk-backup.<YYYYMMDD-HHMMSS>`) before
+  modifying existing files, and refuses to touch symlinks or files containing
+  invalid JSON or non-object roots. For Codex CLI, Codex skips untrusted
+  non-managed hooks until reviewed via `/hooks`, and project hooks
+  (`.codex/hooks.json`) load only in trusted projects.
 
 Missing command input, bare `btk bypass` / `btk test` / `btk rewrite` /
 `btk hook`, or invalid `btk init` flags return `2`, a missing executable

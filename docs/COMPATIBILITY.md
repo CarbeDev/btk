@@ -311,7 +311,7 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
   `/dev/stdin`/`/dev/fd/0`/`/proc/self/fd/0`, `-R`, `GREP_OPTIONS`, colon
   paths, single-file preservation, 60k-line `ulimit -v 262144` budget fallback,
   exit `1` / permission denied), and conformance cases `grep-recursive`,
-  `grep-recursive`, `grep-exclude-dir`, `grep-nomatch`, `grep-unusual`,
+  `grep-exclude-dir`, `grep-nomatch`, `grep-unusual`,
   `grep-large`, `grep-count`, `grep-error-denied`, `m2-exactly-once`.
 
 ### 7. `rg` (ripgrep)
@@ -452,11 +452,15 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
     `agy`); prints guided instructions and exits `0` if none are detected.
   - Preserves existing unrelated keys and hooks, matches BTK hook entries
     strictly by matcher (`Bash` / `run_command`), `type: "command"`, and
-    command (`btk hook <agent>`), skips duplicate installs, refuses symlinked
-    config directories/files and non-regular targets, creates exclusive
-    `0600` non-clobbering UTC backups (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`),
-    replaces config files atomically while preserving existing file permissions,
-    and refuses invalid JSON or wrong root types with exit `1`.
+    command (`btk hook <agent>`), skips duplicate installs (idempotent),
+    refuses symlinked config directories/files and non-regular targets, creates
+    exclusive `0600` non-clobbering UTC backups
+    (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`), replaces config files atomically
+    while preserving existing file permissions, and refuses invalid JSON or
+    wrong root types with exit `1`.
+  - **Codex CLI trust requirement**: Codex skips untrusted non-managed hooks
+    until reviewed and trusted via `/hooks`; project-level `.codex/hooks.json`
+    hooks load only in trusted projects.
 - **Test coverage**: `tests/unit/json_tests.blood`,
   `tests/unit/rewrite_tests.blood`, `tests/unit/hook_tests.blood`,
   `tests/unit/init_tests.blood`, `tests/unit/cli_tests.blood`, `scripts/test.sh`,
