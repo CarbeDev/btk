@@ -5,7 +5,7 @@ All notable changes to BTK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-31
 
 ### Added
 
@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Privacy documentation (`docs/PRIVACY.md`)**: Documents the exact JSONL
   record schema, storage paths, rotation/concurrency assumptions, opt-out
   controls, and `btk stats --reset` scope.
+- **Refreshed 0.4.0 benchmark suite (`scripts/bench.py`, `docs/BENCHMARKS.md`)**:
+  Expanded the reproducible synthetic suite to cover all supported commands
+  including 0.2/0.3 additions (`git show`, `git grep`, expanded `grep`/`rg`
+  flag allowlists, and `btk test` pass/fail cases), added a dedicated local
+  stats-recording overhead comparison (`btk git status` enabled vs.
+  `BTK_NO_STATS=1` in isolated `XDG_DATA_HOME`), and documented Foundry
+  (`Linux x86_64`) real-session A/B benchmark results and caveats.
 
 ### Changed
 
@@ -117,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   benchmark harness, release packaging with SHA-256 checksums, and Homebrew
   formula template.
 
+[0.4.0]: https://github.com/CarbeDev/btk/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CarbeDev/btk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CarbeDev/btk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CarbeDev/btk/releases/tag/v0.1.0

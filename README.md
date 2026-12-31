@@ -409,11 +409,15 @@ re-executing the child.
 
 ## Benchmarks & cross-platform validation
 
-See [benchmarks](docs/BENCHMARKS.md) for the full M3 Foundry (`Linux x86_64`)
-benchmark results across all 7 commands (bytes, `ceil(chars/4)` estimated
-tokens, `tiktoken o200k_base` tokens, latency median/p95, wrapper vs. filter
-overhead breakdown, peak RSS, binary sizes, and `rtk-oss` truncation/behavior
-audit), along with the macOS BSD filter compression vs. passthrough matrix.
+See [benchmarks](docs/BENCHMARKS.md) for the full BTK 0.4.0 Foundry
+(`Linux x86_64`) synthetic benchmark results across all supported command
+families (13 cases covering `git status`, `git diff`, `git log`, `git show`,
+`git grep`, `ls`, `find`, `grep`, `rg`, expanded `grep`/`rg` flags, and
+`btk test` pass/fail, plus local stats-recording overhead, bytes,
+`ceil(chars/4)` estimated tokens, `tiktoken o200k_base` tokens, latency
+median/p95, wrapper vs. filter overhead breakdown, peak RSS, binary sizes, and
+`rtk-oss` truncation/behavior audit), Foundry real-session A/B benchmark
+results, and the macOS BSD filter compression vs. passthrough matrix.
 
 Build, unit tests, black-box CLI tests, 3-way differential conformance, and
 release packaging passed in GitHub Actions CI across **Linux `x86_64`**

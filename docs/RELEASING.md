@@ -8,7 +8,7 @@ publication steps.
 Run these checks on the release commit before tagging:
 
 1. Confirm `VERSION_LINE` in `src/cli/args.blood` matches the intended release
-   version (e.g. `btk 0.3.0\n` for tag `v0.3.0`).
+   version (e.g. `btk 0.4.0\n` for tag `v0.4.0`).
 2. Run build, tests, and local validation:
    - NixOS:
      ```sh
@@ -24,7 +24,7 @@ Run these checks on the release commit before tagging:
      ```
 3. Build and smoke-test the local release archive and checksums:
    ```sh
-   nix-shell --run "scripts/package_release.sh 0.3.0"
+   nix-shell --run "scripts/package_release.sh 0.4.0"
    ```
    Verify `SHA256SUMS`, inspect ELF portability (`INTERP`, `NEEDED`, `RUNPATH`,
    glibc versions), and smoke-test the extracted binary.
@@ -52,8 +52,8 @@ Run these checks on the release commit before tagging:
    ```sh
    git checkout main
    git pull --ff-only origin main
-   git tag -a v0.3.0 -m "BTK v0.3.0"
-   git push origin refs/tags/v0.3.0
+   git tag -a v0.4.0 -m "BTK v0.4.0"
+   git push origin refs/tags/v0.4.0
    ```
    Pushing `v*` triggers `.github/workflows/release.yml` to run the full test
    suite and build release tarballs across `linux-x86_64` (`ubuntu-24.04`),
@@ -70,7 +70,7 @@ Run these checks on the release commit before tagging:
 4. **Update the Homebrew tap (`CarbeDev/homebrew-tap`)**:
    - Render `Formula/btk.rb` from the release `SHA256SUMS`:
      ```sh
-     scripts/render_homebrew_formula.sh --from-sha256sums 0.3.0 SHA256SUMS -o Formula/btk.rb
+     scripts/render_homebrew_formula.sh --from-sha256sums 0.4.0 SHA256SUMS -o Formula/btk.rb
      ```
    - Verify with `ruby -c Formula/btk.rb` and (where Homebrew is installed)
      `brew audit --strict Formula/btk.rb` and `brew install carbedev/tap/btk` /
