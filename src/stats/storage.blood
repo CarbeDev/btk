@@ -489,7 +489,7 @@ pub fn append_line_in_dir(dir: str, line: str, max_bytes: u64) -> bool needs { s
             let _r1 = std.sys.ProcSys.signal(SIGXFSZ, prev_xfsz)
         }
         if prev_pipe != SIG_ERR {
-            let _r2 = std.sys.ProcSys.signal(SIGXFSZ, prev_pipe)
+            let _r2 = std.sys.ProcSys.signal(std.os.SIGPIPE, prev_pipe)
         }
     }
 

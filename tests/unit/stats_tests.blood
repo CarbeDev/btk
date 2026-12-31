@@ -538,3 +538,44 @@ test "stats refuses symlinks and stops recording when rotation cannot reclaim sp
         assert !btk.stats.append_line_in_dir(dir6, line, 1048576u64)
     }
 }
+
+test "stats append restores distinct SIGXFSZ and SIGPIPE dispositions accurately" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("btk-stats-sig")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let stats_dir = "$root/btk"
+        let sig_xfsz: i32 = 25i32
+        let sig_err: u64 = 18446744073709551615u64
+
+        let orig_xfsz = std.sys.ProcSys.signal(sig_xfsz, std.os.SIG_DFL)
+        let orig_pipe = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+        defer {
+            if orig_xfsz != sig_err {
+                let _rx = std.sys.ProcSys.signal(sig_xfsz, orig_xfsz)
+            }
+            if orig_pipe != sig_err {
+                let _rp = std.sys.ProcSys.signal(std.os.SIGPIPE, orig_pipe)
+            }
+        }
+
+        let ts = std.time.parse_rfc3339("2026-12-31T00:00:00Z")?
+        let line = btk.stats.format_record_jsonl(
+            btk.stats.make_record(ts, "git-status", "git status", .Filtered, .None, 200u64, 50u64, 0u8, 1u64),
+        )
+
+        // Case 1: SIGXFSZ=SIG_DFL, SIGPIPE=SIG_IGN -> both must retain their exact dispositions after append.
+        assert btk.stats.append_line_in_dir(stats_dir, line, 1048576u64)
+        let got_xfsz_1 = std.sys.ProcSys.signal(sig_xfsz, std.os.SIG_IGN)
+        let got_pipe_1 = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+        assert got_xfsz_1 == std.os.SIG_DFL
+        assert got_pipe_1 == std.os.SIG_IGN
+
+        // Case 2: SIGXFSZ=SIG_IGN, SIGPIPE=SIG_DFL -> both must retain their exact dispositions after append.
+        assert btk.stats.append_line_in_dir(stats_dir, line, 1048576u64)
+        let got_xfsz_2 = std.sys.ProcSys.signal(sig_xfsz, std.os.SIG_DFL)
+        let got_pipe_2 = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+        assert got_xfsz_2 == std.os.SIG_IGN
+        assert got_pipe_2 == std.os.SIG_DFL
+    }
+}
