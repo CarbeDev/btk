@@ -14,6 +14,7 @@ if [[ ! -x "$ROOT/.toolchain/rtk-oss/rtk" ]]; then
 fi
 
 export PYTHONDONTWRITEBYTECODE=1
+unset BTK_NO_STATS BTK_NO_REWRITE
 export TIKTOKEN_CACHE_DIR="$ROOT/.toolchain/tiktoken-cache"
 mkdir -p "$TIKTOKEN_CACHE_DIR"
 

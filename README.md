@@ -22,7 +22,7 @@ optional local sanitized compression stats under XDG data dir; see
 ## Documentation
 
 - [Installation](docs/INSTALL.md) — GitHub Release artifacts
-  ([v0.3.0](https://github.com/CarbeDev/btk/releases/tag/v0.3.0)), Homebrew
+  ([v0.4.0](https://github.com/CarbeDev/btk/releases/tag/v0.4.0)), Homebrew
   (`brew install carbedev/tap/btk`), source builds, prerequisites, and platform
   validation status.
 - [Changelog](CHANGELOG.md) — release history and notable changes.
@@ -49,9 +49,9 @@ Install via Homebrew (`CarbeDev/homebrew-tap`, macOS Apple Silicon and Linux):
 brew install carbedev/tap/btk
 ```
 
-Or download prebuilt tarballs (`btk-0.3.0-linux-x86_64.tar.gz`,
-`btk-0.3.0-linux-aarch64.tar.gz`, `btk-0.3.0-darwin-arm64.tar.gz`) and
-`SHA256SUMS` from the [v0.3.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.3.0).
+Or download prebuilt tarballs (`btk-0.4.0-linux-x86_64.tar.gz`,
+`btk-0.4.0-linux-aarch64.tar.gz`, `btk-0.4.0-darwin-arm64.tar.gz`) and
+`SHA256SUMS` from the [v0.4.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.4.0).
 See [docs/INSTALL.md](docs/INSTALL.md) for checksum verification and source builds.
 
 ## Build, test, benchmark, and local validation
@@ -409,11 +409,15 @@ re-executing the child.
 
 ## Benchmarks & cross-platform validation
 
-See [benchmarks](docs/BENCHMARKS.md) for the full M3 Foundry (`Linux x86_64`)
-benchmark results across all 7 commands (bytes, `ceil(chars/4)` estimated
-tokens, `tiktoken o200k_base` tokens, latency median/p95, wrapper vs. filter
-overhead breakdown, peak RSS, binary sizes, and `rtk-oss` truncation/behavior
-audit), along with the macOS BSD filter compression vs. passthrough matrix.
+See [benchmarks](docs/BENCHMARKS.md) for the full BTK 0.4.0 Foundry
+(`Linux x86_64`) synthetic benchmark results across all supported command
+families (13 cases covering `git status`, `git diff`, `git log`, `git show`,
+`git grep`, `ls`, `find`, `grep`, `rg`, expanded `grep`/`rg` flags, and
+`btk test` pass/fail, plus local stats-recording overhead, bytes,
+`ceil(chars/4)` estimated tokens, `tiktoken o200k_base` tokens, latency
+median/p95, wrapper vs. filter overhead breakdown, peak RSS, binary sizes, and
+`rtk-oss` truncation/behavior audit), Foundry real-session A/B benchmark
+results, and the macOS BSD filter compression vs. passthrough matrix.
 
 Build, unit tests, black-box CLI tests, 3-way differential conformance, and
 release packaging passed in GitHub Actions CI across **Linux `x86_64`**
