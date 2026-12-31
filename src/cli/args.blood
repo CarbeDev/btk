@@ -1,6 +1,6 @@
 namespace btk.cli
 
-pub const VERSION_LINE: str = "btk 0.1.0\n"
+pub const VERSION_LINE: str = "btk 0.2.0\n"
 
 pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass | test] <command> [args...]\n"
 

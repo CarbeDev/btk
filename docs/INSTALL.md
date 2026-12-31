@@ -27,15 +27,15 @@ required):
 
 ## Option 1: Install from GitHub Release Artifacts
 
-Prebuilt archives (`btk-0.1.0-linux-x86_64.tar.gz`,
-`btk-0.1.0-linux-aarch64.tar.gz`, `btk-0.1.0-darwin-arm64.tar.gz`) and
+Prebuilt archives (`btk-0.2.0-linux-x86_64.tar.gz`,
+`btk-0.2.0-linux-aarch64.tar.gz`, `btk-0.2.0-darwin-arm64.tar.gz`) and
 `SHA256SUMS` are published on the
-[v0.1.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.1.0).
+[v0.2.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.2.0).
 
 1. Download the tarball for your platform and `SHA256SUMS`:
 
    ```sh
-   VERSION="0.1.0"
+   VERSION="0.2.0"
    TARGET="linux-x86_64"   # or: linux-aarch64, darwin-arm64
    BASE="https://github.com/CarbeDev/btk/releases/download/v${VERSION}"
 

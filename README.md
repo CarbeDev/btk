@@ -21,9 +21,10 @@ dependency.
 ## Documentation
 
 - [Installation](docs/INSTALL.md) — GitHub Release artifacts
-  ([v0.1.0](https://github.com/CarbeDev/btk/releases/tag/v0.1.0)), Homebrew
+  ([v0.2.0](https://github.com/CarbeDev/btk/releases/tag/v0.2.0)), Homebrew
   (`brew install carbedev/tap/btk`), source builds, prerequisites, and platform
   validation status.
+- [Changelog](CHANGELOG.md) — release history and notable changes.
 - [Compatibility Matrix](docs/COMPATIBILITY.md) — per-command compression vs.
   passthrough rules and test coverage.
 - [Known Limitations](docs/LIMITATIONS.md) — capture ceiling, filter budgets,
@@ -45,9 +46,9 @@ Install via Homebrew (`CarbeDev/homebrew-tap`, macOS Apple Silicon and Linux):
 brew install carbedev/tap/btk
 ```
 
-Or download prebuilt tarballs (`btk-0.1.0-linux-x86_64.tar.gz`,
-`btk-0.1.0-linux-aarch64.tar.gz`, `btk-0.1.0-darwin-arm64.tar.gz`) and
-`SHA256SUMS` from the [v0.1.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.1.0).
+Or download prebuilt tarballs (`btk-0.2.0-linux-x86_64.tar.gz`,
+`btk-0.2.0-linux-aarch64.tar.gz`, `btk-0.2.0-darwin-arm64.tar.gz`) and
+`SHA256SUMS` from the [v0.2.0 GitHub Release](https://github.com/CarbeDev/btk/releases/tag/v0.2.0).
 See [docs/INSTALL.md](docs/INSTALL.md) for checksum verification and source builds.
 
 ## Build, test, benchmark, and local validation
