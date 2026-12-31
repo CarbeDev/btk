@@ -15,12 +15,12 @@ priv fn git_grep_input(stdout: str, args: [str], exit: std.sys.Exit) -> btk.filt
 }
 
 test "git grep groups multi-file and single-file -n output under file headers" {
-    let multi = "src/cli/args.blood:3:pub const VERSION_LINE: str = \"btk 0.1.0\\n\"\nsrc/cli/args.blood:11:pub const HELP_TEXT: str = \"BTK\"\nsrc/filters/git/show.blood:9:pub fn filter_show(input: FilterInput)\nsrc/filters/git/show.blood:42:    commit_count += 1u64\n"
+    let multi = "src/cli/args.blood:3:pub const VERSION_LINE: str = \"btk 0.2.0\\n\"\nsrc/cli/args.blood:11:pub const HELP_TEXT: str = \"BTK\"\nsrc/filters/git/show.blood:9:pub fn filter_show(input: FilterInput)\nsrc/filters/git/show.blood:42:    commit_count += 1u64\n"
     match btk.filters.git.filter_grep(git_grep_input(multi, ["-n", "pub"], .Code { code: 0u8 })) {
         .Filtered { stdout, .. } => {
             let s = std.text.from_utf8_slice(stdout.view_of())?
             assert s.len() < multi.len()
-            assert s == "src/cli/args.blood:\n  3:pub const VERSION_LINE: str = \"btk 0.1.0\\n\"\n  11:pub const HELP_TEXT: str = \"BTK\"\nsrc/filters/git/show.blood:\n  9:pub fn filter_show(input: FilterInput)\n  42:    commit_count += 1u64\n"
+            assert s == "src/cli/args.blood:\n  3:pub const VERSION_LINE: str = \"btk 0.2.0\\n\"\n  11:pub const HELP_TEXT: str = \"BTK\"\nsrc/filters/git/show.blood:\n  9:pub fn filter_show(input: FilterInput)\n  42:    commit_count += 1u64\n"
         },
         .Passthrough { .. } => assert false,
     }
