@@ -54,22 +54,28 @@ Fields:
   `XDG_CONFIG_HOME`, or `HOME` paths are ignored (falling back only to an
   absolute `HOME`). If neither is a valid absolute path, recording is silently
   disabled.
-- Files: `stats.jsonl` (active) and `stats.jsonl.1` (single rotated archive),
-  created `0600`.
-- Bounded size: before appending a record that would exceed **5 MiB**
-  (`5,242,880` bytes), BTK rotates `stats.jsonl` to `stats.jsonl.1` using a
-  non-blocking exclusive `flock` plus inode verification, strictly bounding
-  storage to **<= 10 MiB** total. If rotation cannot safely reclaim space (for
-  example, `stats.jsonl.1` is a symlink or rename fails), BTK stops recording
-  rather than appending past the 5 MiB bound.
-- Concurrency: every record is `< 512` bytes (below POSIX `PIPE_BUF`) and
-  appended with `O_APPEND | O_NOFOLLOW` in a single `write(2)` call so
-  concurrent agents do not interleave lines.
-- Symlink refusal: BTK checks `lstat` on the stats directory and both stats
-  files, opens `stats.jsonl` with `O_NOFOLLOW`, and verifies resolved canonical
-  paths in `btk stats --reset`. If any stats path is non-absolute, a symlink,
-  or a non-regular file, recording is skipped silently and `btk stats` /
-  `btk stats --reset` refuse to follow or delete it.
+- Files: `stats.jsonl` (active), `stats.jsonl.1` (single rotated archive), and
+  `stats.lock` (advisory lock file inside the same stats directory), created
+  `0600`.
+- Bounded size: the size check, rotation decision, and append are serialized
+  under a non-blocking exclusive `flock` on `stats.lock` (with a short bounded
+  retry so commands never block indefinitely). Before appending a record that
+  would exceed **5 MiB** (`5,242,880` bytes), BTK rotates `stats.jsonl` to
+  `stats.jsonl.1`, strictly bounding storage to **<= 10 MiB** total even under
+  concurrent writers. If the lock cannot be acquired promptly or rotation
+  cannot safely reclaim space (for example, `stats.jsonl.1` is a symlink or
+  rename fails), BTK skips recording rather than blocking or appending past the
+  5 MiB bound.
+- Concurrency & non-blocking open: every record is `< 512` bytes (below POSIX
+  `PIPE_BUF`) and appended with `O_APPEND | O_NONBLOCK | O_NOFOLLOW` in a
+  single `write(2)` call after verifying `fstat` reports a regular file, so
+  FIFOs, devices, sockets, directories, and symlinks never hang or get
+  followed.
+- Symlink refusal: BTK checks `lstat` on the stats directory and stats files,
+  opens `stats.lock` and `stats.jsonl` with `O_NONBLOCK | O_NOFOLLOW`, and
+  verifies resolved canonical paths in `btk stats --reset`. If any stats path
+  is non-absolute, a symlink, or a non-regular file, recording is skipped
+  silently and `btk stats` / `btk stats --reset` refuse to follow or delete it.
 - Non-interference: recording runs only after command output is emitted,
   temporarily ignores `SIGXFSZ` and `SIGPIPE` around the stats write (restoring
   prior dispositions immediately, never changing signal behavior seen by the

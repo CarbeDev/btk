@@ -1144,7 +1144,74 @@ printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINEN
 printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
 [[ -f "$rel_home/.local/share/btk/stats.jsonl" ]] || fail_line "$LINENO"
 
-echo 'PASS btk stats (recording, 0700/0600, opt-out, config, symlinks, concurrency, --since, --json, expansion, --reset, privacy allowlists, SIGXFSZ, bounded rotation, relative XDG) and BTK_NO_REWRITE=1'
+# 15. FIFO / non-regular stats.jsonl & stats.lock regression: must NEVER hang or alter exit code.
+run_with_timeout_2s() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 2 "$@"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import subprocess, sys
+try:
+    p = subprocess.run(sys.argv[1:], timeout=2.0)
+    sys.exit(p.returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+' "$@"
+    else
+        "$@"
+    fi
+}
+
+fifo_data="$tmp/stats_fifo"
+mkdir -p "$fifo_data/btk"
+mkfifo "$fifo_data/btk/stats.jsonl"
+rc=0
+XDG_DATA_HOME="$fifo_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo hello; exit 17' >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 17 ]] || fail_line "$LINENO"
+printf 'hello\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+fifo_lock_data="$tmp/stats_fifo_lock"
+mkdir -p "$fifo_lock_data/btk"
+mkfifo "$fifo_lock_data/btk/stats.lock"
+rc=0
+XDG_DATA_HOME="$fifo_lock_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo lockfifo; exit 19' >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 19 ]] || fail_line "$LINENO"
+printf 'lockfifo\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" && ! -e "$fifo_lock_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+
+dir_as_file_data="$tmp/stats_dir_as_file"
+mkdir -p "$dir_as_file_data/btk/stats.jsonl"
+rc=0
+XDG_DATA_HOME="$dir_as_file_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo dirfile; exit 23' >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 23 ]] || fail_line "$LINENO"
+printf 'dirfile\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+# 16. Concurrent 20-writer rotation bound regression: with 200 bytes remaining before 5 MiB and a
+# symlinked stats.jsonl.1, synchronized concurrent writers must NEVER push stats.jsonl past 5 MiB.
+conc_bound_data="$tmp/stats_conc_bound"
+mkdir -p "$conc_bound_data/btk"
+conc_victim="$tmp/stats_conc_victim.txt"
+printf 'CONC_VICTIM\n' >"$conc_victim"
+dd if=/dev/zero bs=1024 count=5119 of="$conc_bound_data/btk/stats.jsonl" 2>/dev/null
+dd if=/dev/zero bs=1 count=824 >>"$conc_bound_data/btk/stats.jsonl" 2>/dev/null
+# Exact size: 5119*1024 + 824 = 5,242,680 bytes (200 bytes remaining before 5,242,880).
+[[ "$(byte_size "$conc_bound_data/btk/stats.jsonl")" -eq 5242680 ]] || fail_line "$LINENO"
+ln -s "$conc_victim" "$conc_bound_data/btk/stats.jsonl.1"
+cb_pids=()
+for idx in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    XDG_DATA_HOME="$conc_bound_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'cb\n' >/dev/null 2>"$tmp/cb_err_$idx" &
+    cb_pids+=($!)
+done
+for pid in "${cb_pids[@]}"; do
+    wait "$pid" || fail_line "$LINENO"
+done
+final_conc_sz="$(byte_size "$conc_bound_data/btk/stats.jsonl")"
+[[ "$final_conc_sz" -le 5242880 ]] || fail_line "$LINENO"
+printf 'CONC_VICTIM\n' | cmp - "$conc_victim" || fail_line "$LINENO"
+
+echo 'PASS btk stats (recording, 0700/0600, opt-out, config, symlinks, concurrency, --since, --json, expansion, --reset, privacy allowlists, SIGXFSZ, bounded rotation, relative XDG, FIFO non-blocking, concurrent 5MiB bound) and BTK_NO_REWRITE=1'
 
 tests/differential/run_conformance.sh
 

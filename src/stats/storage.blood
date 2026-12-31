@@ -1,12 +1,18 @@
 namespace btk.stats
 
-/// Active and rotated stats filenames under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/`.
+/// Active, rotated, and advisory lock filenames under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/`.
 pub const STATS_FILE_NAME: str = "stats.jsonl"
 pub const STATS_ROTATED_NAME: str = "stats.jsonl.1"
+pub const STATS_LOCK_NAME: str = "stats.lock"
 
 /// Default rotation threshold for the active stats file (5 MiB).
 /// Keeping one active file and one rotated file strictly bounds disk usage to <= 10 MiB.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 5u64 * 1024u64 * 1024u64
+
+/// Maximum bounded retries when acquiring `stats.lock` non-blockingly so recording never hangs
+/// a command if another process holds the lock indefinitely.
+priv const LOCK_FAST_SPINS: u64 = 5u64
+priv const LOCK_SLEEP_ATTEMPTS: u64 = 40u64
 
 /// Safety cap when reading a single stats file (16 MiB).
 pub const MAX_READ_STATS_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
@@ -316,11 +322,15 @@ priv fn ensure_stats_dir_safe(dir: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Opens `active` with kernel-atomic `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (mode `0600`).
-priv fn open_active_append_nofollow(active: str) -> Option<std.os.Fd> needs { std.os.Libc } {
-    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow()
+/// Opens `path` non-blockingly without following symlinks (`O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW`,
+/// optional `O_APPEND`, mode `0600`). A FIFO with no reader returns `ENXIO` immediately instead of
+/// blocking; symlinks fail with `ELOOP`; directories fail with `EISDIR`. Callers MUST still verify
+/// `stat_regular_fd(fd)` before using the descriptor.
+priv fn open_regular_write_nonblock_nofollow(path: str, append: bool) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let base_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let flags = if append { base_flags | std.os.O_APPEND } else { base_flags }
     let open_res: std.Result<std.os.Fd, std.os.Errno> = try {
-        .Ok(std.os.open(active, flags, 384u32)?)
+        .Ok(std.os.open(path, flags, 384u32)?)
     } catch {
         std.os.Errno { code } => .Err(std.os.Errno { code }),
     }
@@ -348,27 +358,43 @@ priv fn stat_regular_fd(fd: std.os.Fd) -> Option<std.sys.Stat> needs { std.sys.F
     }
 }
 
-/// Attempts a race-safe rotation of `active` -> `rotated` while holding a non-blocking exclusive
-/// `flock` on `fd`.
-/// Returns `true` ONLY if rotation succeeded OR another process already rotated `active` to a
-/// different/missing file so space can be reclaimed safely.
-/// Returns `false` if rotation could not safely reclaim space (e.g. `rotated` is a symlink or
-/// non-regular file, rename failed, or lock contention).
-priv fn try_rotate_locked(
-    fd: std.os.Fd,
+/// Acquires an exclusive non-blocking `flock` on `lock_fd` with a short bounded retry budget.
+/// Returns `false` promptly rather than blocking the command if the lock cannot be taken.
+priv fn acquire_lock_promptly(lock_fd: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _i in 0u64..LOCK_FAST_SPINS {
+        let ok: bool = try {
+            std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return true
+        }
+    }
+    for _i in 0u64..LOCK_SLEEP_ATTEMPTS {
+        std.time.sleep(std.time.millis(1i64))
+        let ok: bool = try {
+            std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Rotates `active` -> `rotated` while the caller holds `stats.lock` exclusively.
+/// Verifies `active` matches `fd_stat` and `rotated` is missing or a regular file (never a symlink).
+/// Returns `true` ONLY if rotation succeeded so a fresh active file can be opened.
+priv fn rotate_under_stats_lock(
     fd_stat: std.sys.Stat,
     active: str,
     rotated: str,
 ) -> bool needs { std.sys.Fs } {
-    let locked: bool = try {
-        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !locked {
-        return false
-    }
     let path_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
         .Ok(std.sys.Fs.lstat(active)?)
     } catch {
@@ -376,18 +402,11 @@ priv fn try_rotate_locked(
     }
     match path_st {
         .Ok(ps) => {
-            if !(ps.kind is .File) {
+            if !(ps.kind is .File) || ps.dev != fd_stat.dev || ps.inode != fd_stat.inode {
                 return false
             }
-            if ps.dev != fd_stat.dev || ps.inode != fd_stat.inode {
-                // Another process already rotated `active` to a fresh file.
-                return true
-            }
         },
-        .Err(err) => {
-            // Another process just renamed `active` away; fresh open will recreate it.
-            return err.kind is .NotFound
-        },
+        .Err(_) => return false,
     }
     let rot_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
         .Ok(std.sys.Fs.lstat(rotated)?)
@@ -441,15 +460,18 @@ priv fn write_single_atomic_append(raw_fd: i32, bytes: [u8]) -> bool needs { std
     false
 }
 
-/// Appends one JSONL line to `dir/stats.jsonl` using a single `O_APPEND | O_NOFOLLOW` write
-/// (creating the directory `0700` and file `0600` when needed).
+/// Appends one JSONL line to `dir/stats.jsonl` under `dir/stats.lock`:
+/// - Opens both `stats.lock` and `stats.jsonl` with `O_NONBLOCK | O_NOFOLLOW` (mode `0600`)
+///   and checks `fstat` is a regular file so FIFOs, symlinks, directories, devices, and sockets
+///   never block or get followed.
+/// - Serializes size check, rotation decision, and append under a single non-blocking `flock`
+///   with a short bounded retry (skipping recording promptly rather than blocking commands).
 /// - Ignores `SIGXFSZ` and `SIGPIPE` around recording and restores their prior dispositions
 ///   before returning so `ulimit -f 0` or broken pipes can never terminate `btk` or alter exit codes.
-/// - Enforces a strict `max_bytes` bound: rotates `stats.jsonl` -> `stats.jsonl.1` before exceeding
-///   `max_bytes`; if rotation cannot safely reclaim space (e.g. symlinked `stats.jsonl.1`), stops
-///   recording instead of appending past the bound.
+/// - Enforces a strict `max_bytes` bound even under concurrent writers: if rotation cannot safely
+///   reclaim space (e.g. symlinked `stats.jsonl.1`), stops recording instead of appending past bound.
 /// Never fails loudly or emits stderr output; returns `true` if the line was appended.
-pub fn append_line_in_dir(dir: str, line: str, max_bytes: u64) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs } {
+pub fn append_line_in_dir(dir: str, line: str, max_bytes: u64) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
     if !ensure_stats_dir_safe(dir) {
         return false
     }
@@ -467,60 +489,86 @@ pub fn append_line_in_dir(dir: str, line: str, max_bytes: u64) -> bool needs { s
             let _r1 = std.sys.ProcSys.signal(SIGXFSZ, prev_xfsz)
         }
         if prev_pipe != SIG_ERR {
-            let _r2 = std.sys.ProcSys.signal(std.os.SIGPIPE, prev_pipe)
+            let _r2 = std.sys.ProcSys.signal(SIGXFSZ, prev_pipe)
         }
     }
 
+    let lock_path = join_path(dir, STATS_LOCK_NAME)
     let active = join_path(dir, STATS_FILE_NAME)
     let rotated = join_path(dir, STATS_ROTATED_NAME)
 
-    let fd = match open_active_append_nofollow(active) {
+    // Acquire per-stats-dir lock (never following symlinks or blocking on FIFOs/other non-regular files).
+    let lock_fd = match open_regular_write_nonblock_nofollow(lock_path, false) {
         .Some(f) => f,
         .None => return false,
+    }
+    if stat_regular_fd(lock_fd) is .None {
+        std.sys.Fs.close_quiet(move lock_fd)
+        return false
+    }
+    if !acquire_lock_promptly(lock_fd) {
+        std.sys.Fs.close_quiet(move lock_fd)
+        return false
+    }
+
+    // Re-verify active file size, rotation, and append atomically while holding `stats.lock`.
+    let fd = match open_regular_write_nonblock_nofollow(active, true) {
+        .Some(f) => f,
+        .None => {
+            std.sys.Fs.close_quiet(move lock_fd)
+            return false
+        },
     }
     let fd_stat = match stat_regular_fd(fd) {
         .Some(st) => st,
         .None => {
             std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.close_quiet(move lock_fd)
             return false
         },
     }
 
-    // Strict pre-write size bound: if appending would exceed `max_bytes`, rotate BEFORE writing.
-    // If rotation fails (e.g. symlinked `stats.jsonl.1`), stop recording rather than growing past bound.
     if max_bytes > 0u64 && fd_stat.len + payload.len() > max_bytes {
-        let rotated_ok = try_rotate_locked(fd, fd_stat, active, rotated)
+        let rotated_ok = rotate_under_stats_lock(fd_stat, active, rotated)
         std.sys.Fs.close_quiet(move fd)
         if !rotated_ok {
+            std.sys.Fs.close_quiet(move lock_fd)
             return false
         }
-        let fresh_fd = match open_active_append_nofollow(active) {
+        let fresh_fd = match open_regular_write_nonblock_nofollow(active, true) {
             .Some(f) => f,
-            .None => return false,
+            .None => {
+                std.sys.Fs.close_quiet(move lock_fd)
+                return false
+            },
         }
         let fresh_stat = match stat_regular_fd(fresh_fd) {
             .Some(st) => st,
             .None => {
                 std.sys.Fs.close_quiet(move fresh_fd)
+                std.sys.Fs.close_quiet(move lock_fd)
                 return false
             },
         }
         if fresh_stat.len + payload.len() > max_bytes {
             std.sys.Fs.close_quiet(move fresh_fd)
+            std.sys.Fs.close_quiet(move lock_fd)
             return false
         }
         let wrote = write_single_atomic_append(fresh_fd.borrow().raw_fd(), payload.view_of())
         std.sys.Fs.close_quiet(move fresh_fd)
+        std.sys.Fs.close_quiet(move lock_fd)
         return wrote
     }
 
     let wrote = write_single_atomic_append(fd.borrow().raw_fd(), payload.view_of())
     std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.close_quiet(move lock_fd)
     wrote
 }
 
 /// Records `rec` to the XDG stats directory silently. Any error is swallowed without output.
-pub fn record_prepared(rec: StatsRecord) needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
+pub fn record_prepared(rec: StatsRecord) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let dir = match stats_dir_from_env() {
         .Some(d) => d,
         .None => return,

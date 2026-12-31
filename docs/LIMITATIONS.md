@@ -119,14 +119,17 @@ columns, passing-test lines, or boilerplate:
   caveats in [BENCHMARKS.md](BENCHMARKS.md).
 - **Local sanitized stats and tiny opt-out config**: BTK stores no raw output
   or full argument history. By default, target command executions append one
-  local sanitized JSONL metadata record (`< 512` bytes, `O_APPEND | O_NOFOLLOW`)
-  to `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl` (`0700` dir, `0600`
-  file; relative `XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`HOME` paths are ignored per
-  XDG spec, and `btk stats --reset` verifies resolved absolute stats paths).
-  Before exceeding 5 MiB, `stats.jsonl` rotates to `stats.jsonl.1` using
-  non-blocking `flock` + inode verification; if rotation cannot safely reclaim
-  space (e.g. symlinked `stats.jsonl.1`, permission error, or lock contention),
-  BTK stops recording rather than growing past the 5 MiB bound. Stats writes
+  local sanitized JSONL metadata record (`< 512` bytes,
+  `O_APPEND | O_NONBLOCK | O_NOFOLLOW`, `fstat`-verified regular file) to
+  `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl` (`0700` dir, `0600`
+  files; relative `XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`HOME` paths are ignored
+  per XDG spec, and `btk stats --reset` verifies resolved absolute stats paths).
+  The size check, 5 MiB rotation (`stats.jsonl` -> `stats.jsonl.1`), and append
+  are serialized under a non-blocking `flock` on `stats.lock` inside the same
+  stats directory (opened `O_NONBLOCK | O_NOFOLLOW`, short bounded retry). If
+  the lock cannot be acquired promptly, if any stats path is a FIFO/symlink/
+  non-regular file, or if rotation cannot safely reclaim space, BTK skips
+  recording rather than blocking or growing past the 5 MiB bound. Stats writes
   temporarily ignore `SIGXFSZ` and `SIGPIPE` (restoring prior dispositions
   immediately and never altering signal behavior seen by the child) so limits
   like `ulimit -f 0` never terminate `btk` or alter exit codes. Token counts in

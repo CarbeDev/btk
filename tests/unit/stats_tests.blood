@@ -523,5 +523,18 @@ test "stats refuses symlinks and stops recording when rotation cannot reclaim sp
         assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
         assert btk.stats.reset_stats_in_dir(dir4) is .Refused { .. }
         assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+
+        // 5. Symlinked stats.lock -> append skipped, external target untouched.
+        let dir5 = "$root/dir5"
+        std.sys.Fs.make_dir_all(dir5)?
+        std.sys.Fs.symlink(external_file, "$dir5/stats.lock")?
+        assert !btk.stats.append_line_in_dir(dir5, line, 1048576u64)
+        assert !std.sys.Fs.exists("$dir5/stats.jsonl")?
+        assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+
+        // 6. Directory at stats.jsonl -> append skipped cleanly without error.
+        let dir6 = "$root/dir6"
+        std.sys.Fs.make_dir_all("$dir6/stats.jsonl")?
+        assert !btk.stats.append_line_in_dir(dir6, line, 1048576u64)
     }
 }
