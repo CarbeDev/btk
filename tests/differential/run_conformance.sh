@@ -1204,10 +1204,52 @@ run_case test       "test-go-fail"     fixture_m2_empty_dir       check_test_go_
 run_case test       "test-tap-fail"    fixture_m2_empty_dir       check_test_tap_fail    TEST   sh -c 'printf "TAP version 13\nok 1 - adds positive integers\nok 2 - subtracts positive integers\nok 3 - multiplies positive integers\nnot ok 4 - divides by zero\n1..4\n# tests 4\n# pass 3\n# fail 1\n"; exit 1'
 run_case test       "test-unrecognized" fixture_m2_empty_dir      check_exact_passthrough TEST  sh -c 'printf "{\"passed\":4}\nplain line\n"'
 
+# BTK rewrite / hook / init conformance cases (isolated temp dir; RTK-OSS has no equivalent).
+run_rewrite_hook_init_cases() {
+    local id="rewrite-hook-init"
+    local cdir="$WORK/$id"
+    local proj="$cdir/proj"
+    local fake_home="$cdir/home"
+    mkdir -p "$proj" "$fake_home"
+
+    local btk_st="PASS"
+    local out
+    # 1. btk rewrite positive + eval regressions
+    out="$("$BTK" rewrite 'git status')" || btk_st="FAIL"
+    [[ "$out" == "btk git status" ]] || btk_st="FAIL"
+    out="$("$BTK" rewrite 'rg -n "foo|bar" src')" || btk_st="FAIL"
+    [[ "$out" == 'btk rg -n "foo|bar" src' ]] || btk_st="FAIL"
+    local eval_cmd="find tests -type f -name '*.test.js' | wc -l"
+    out="$("$BTK" rewrite "$eval_cmd")" || btk_st="FAIL"
+    [[ "$out" == "$eval_cmd" ]] || btk_st="FAIL"
+
+    # 2. btk hook claude / codex / antigravity
+    out="$(printf '{"tool_name":"Bash","tool_input":{"command":"git status","timeout":1000}}' | "$BTK" hook claude)" || btk_st="FAIL"
+    [[ "$out" == '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git status","timeout":1000}}}' ]] || btk_st="FAIL"
+    out="$(printf '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | "$BTK" hook codex)" || btk_st="FAIL"
+    [[ "$out" == '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git status"}}}' ]] || btk_st="FAIL"
+    out="$(printf '{"toolCall":{"name":"run_command","args":{"command":"git status"}}}' | "$BTK" hook antigravity)" || btk_st="FAIL"
+    [[ "$out" == '{"overwrite":{"command":"btk git status"}}' ]] || btk_st="FAIL"
+    out="$(printf '{"toolCall":{"name":"run_command","args":{"command":"ls -la | wc -l"}}}' | "$BTK" hook antigravity)" || btk_st="FAIL"
+    [[ "$out" == '{}' ]] || btk_st="FAIL"
+
+    # 3. btk init install + idempotency + uninstall in isolated temp dir
+    (cd "$proj" && HOME="$fake_home" "$BTK" init --agent claude >/dev/null) || btk_st="FAIL"
+    grep -qF '"btk hook claude"' "$proj/.claude/settings.json" || btk_st="FAIL"
+    (cd "$proj" && HOME="$fake_home" "$BTK" init --agent claude --uninstall >/dev/null) || btk_st="FAIL"
+    ! grep -qF '"btk hook claude"' "$proj/.claude/settings.json" || btk_st="FAIL"
+
+    record_status meta raw "PASS"
+    record_status meta rtk "UNSUPPORTED"
+    record_status meta btk "$btk_st"
+    printf "%-24s %-8s %-12s %-8s %s\n" "$id" "PASS" "UNSUPPORTED" "$btk_st" "rewrite+hook+init"
+}
+
 # bypass & exactly-once cases
 run_case meta       "bypass-git-status" fixture_dirty_repo        check_bypass_status    BYPASS git status
 run_exactly_once_git_case
 run_exactly_once_m2_case
+run_rewrite_hook_init_cases
 
 echo ""
 echo "PER-COMMAND SUMMARY:"

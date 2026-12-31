@@ -1,0 +1,198 @@
+namespace btk.hook
+
+/// Maximum stdin payload read by `btk hook` (8 MiB). Oversized payloads fail closed.
+pub const MAX_HOOK_STDIN_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Supported agent hook protocols.
+@derive(std.Eq, std.Show, Copy)
+pub enum HookAgent {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+/// Parses an agent identifier string into a `HookAgent`.
+pub fn parse_agent(name: str) -> Option<HookAgent> {
+    if name == "claude" {
+        .Some(.Claude)
+    } else if name == "codex" {
+        .Some(.Codex)
+    } else if name == "antigravity" {
+        .Some(.Antigravity)
+    } else {
+        .None
+    }
+}
+
+/// Canonical CLI name of an agent.
+pub fn agent_name(agent: HookAgent) -> str {
+    match agent {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Antigravity => "antigravity",
+    }
+}
+
+/// Fail-closed no-op stdout payload for each agent hook protocol.
+pub fn empty_response(agent: HookAgent) -> str {
+    match agent {
+        .Claude => "",
+        .Codex => "",
+        .Antigravity => "{}\n",
+    }
+}
+
+priv fn make_pretooluse_response(move updated_input: btk.json.JsonValue) -> str {
+    let inner: Vec<btk.json.JsonField> = Vec.with_capacity(3u64)
+    inner.push(btk.json.JsonField {
+        key: "hookEventName",
+        value: btk.json.str_val("PreToolUse"),
+    })
+    inner.push(btk.json.JsonField {
+        key: "permissionDecision",
+        value: btk.json.str_val("allow"),
+    })
+    inner.push(btk.json.JsonField {
+        key: "updatedInput",
+        value: updated_input,
+    })
+    let outer: Vec<btk.json.JsonField> = Vec.with_capacity(1u64)
+    outer.push(btk.json.JsonField {
+        key: "hookSpecificOutput",
+        value: btk.json.object_val(move inner),
+    })
+    let encoded = btk.json.to_compact(btk.json.object_val(move outer))
+    "$encoded\n"
+}
+
+priv fn process_claude_or_codex(fields: [btk.json.JsonField], preserve_tool_input: bool) -> str {
+    if btk.json.obj_has(fields, "tool_name") {
+        match btk.json.obj_get_str(fields, "tool_name") {
+            .Some(name) => {
+                if name != "Bash" {
+                    return ""
+                }
+            },
+            .None => return "",
+        }
+    }
+    let tool_input = match btk.json.obj_get(fields, "tool_input") {
+        .Some(.Object { fields: ti_fields }) => ti_fields,
+        _ => return "",
+    }
+    let cmd = match btk.json.obj_get_str(tool_input.view_of(), "command") {
+        .Some(c) => c,
+        .None => return "",
+    }
+    let res = btk.rewrite.rewrite_command(cmd)
+    if !res.rewritten {
+        return ""
+    }
+    if preserve_tool_input {
+        let updated = tool_input
+        btk.json.obj_set(mut updated, "command", btk.json.str_val(res.command))
+        make_pretooluse_response(btk.json.object_val(move updated))
+    } else {
+        let updated: Vec<btk.json.JsonField> = Vec.with_capacity(1u64)
+        updated.push(btk.json.JsonField {
+            key: "command",
+            value: btk.json.str_val(res.command),
+        })
+        make_pretooluse_response(btk.json.object_val(move updated))
+    }
+}
+
+priv fn process_antigravity(fields: [btk.json.JsonField]) -> str {
+    let tc_fields = match btk.json.obj_get(fields, "toolCall") {
+        .Some(.Object { fields: f }) => f,
+        _ => return "{}\n",
+    }
+    if btk.json.obj_has(tc_fields.view_of(), "name") {
+        match btk.json.obj_get_str(tc_fields.view_of(), "name") {
+            .Some(name) => {
+                if name != "run_command" {
+                    return "{}\n"
+                }
+            },
+            .None => return "{}\n",
+        }
+    }
+    let args_fields = match btk.json.obj_get(tc_fields.view_of(), "args") {
+        .Some(.Object { fields: f }) => f,
+        _ => return "{}\n",
+    }
+    let matched_key = ""
+    let cmd = ""
+    match btk.json.obj_get_str(args_fields.view_of(), "command") {
+        .Some(c) => {
+            matched_key = "command"
+            cmd = c
+        },
+        .None => {
+            match btk.json.obj_get_str(args_fields.view_of(), "CommandLine") {
+                .Some(c) => {
+                    matched_key = "CommandLine"
+                    cmd = c
+                },
+                .None => return "{}\n",
+            }
+        },
+    }
+    let res = btk.rewrite.rewrite_command(cmd)
+    if !res.rewritten {
+        return "{}\n"
+    }
+    let ow: Vec<btk.json.JsonField> = Vec.with_capacity(1u64)
+    ow.push(btk.json.JsonField {
+        key: matched_key,
+        value: btk.json.str_val(res.command),
+    })
+    let outer: Vec<btk.json.JsonField> = Vec.with_capacity(1u64)
+    outer.push(btk.json.JsonField {
+        key: "overwrite",
+        value: btk.json.object_val(move ow),
+    })
+    let encoded = btk.json.to_compact(btk.json.object_val(move outer))
+    "$encoded\n"
+}
+
+/// Pure hook payload processor: parses JSON payload, applies `btk.rewrite.rewrite_command`,
+/// and returns the exact stdout string to emit. Always fails closed on invalid input.
+pub fn process_payload(agent: HookAgent, payload: [u8]) -> str {
+    if payload.len == 0u64 || payload.len > MAX_HOOK_STDIN_BYTES {
+        return empty_response(agent)
+    }
+    let root = match btk.json.parse_bytes(payload) {
+        .Ok(v) => v,
+        .Err(_) => return empty_response(agent),
+    }
+    match root {
+        .Object { fields } => {
+            match agent {
+                .Claude => process_claude_or_codex(fields.view_of(), true),
+                .Codex => process_claude_or_codex(fields.view_of(), false),
+                .Antigravity => process_antigravity(fields.view_of()),
+            }
+        },
+        _ => empty_response(agent),
+    }
+}
+
+/// Reads bounded stdin (up to 8 MiB), processes the hook payload, writes stdout, and exits `0`.
+/// Never fails or blocks the calling agent on malformed or oversized input.
+pub fn run_hook(agent: HookAgent) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(MAX_HOOK_STDIN_BYTES) catch {
+        std.sys.IoError { .. } => {
+            let fallback = empty_response(agent)
+            if fallback.len() > 0u64 {
+                std.sys.Stdio.write_out(fallback)?
+            }
+            return 0u8
+        },
+    }
+    let out = process_payload(agent, raw.view_of())
+    if out.len() > 0u64 {
+        std.sys.Stdio.write_out(out)?
+    }
+    0u8
+}

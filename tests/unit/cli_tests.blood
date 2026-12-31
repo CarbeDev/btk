@@ -377,3 +377,58 @@ test "cli host guards pass through on RIPGREP_CONFIG_PATH, GREP_OPTIONS, TIME_ST
         }
     }
 }
+
+test "cli dispatches rewrite, hook, and init subcommands and rejects invalid usage" {
+    // rewrite
+    assert btk.cli.parse(make_argv(["rewrite"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["rewrite", "git status", "extra"])) is .UsageError { .. }
+    match btk.cli.parse(make_argv(["rewrite", "git status"])) {
+        .Rewrite { raw_command } => assert raw_command.to_str()? == "git status",
+        _ => assert false,
+    }
+
+    // hook
+    assert btk.cli.parse(make_argv(["hook"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["hook", "unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["hook", "claude", "extra"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["hook", "claude"])) is .Hook { agent: .Claude }
+    assert btk.cli.parse(make_argv(["hook", "codex"])) is .Hook { agent: .Codex }
+    assert btk.cli.parse(make_argv(["hook", "antigravity"])) is .Hook { agent: .Antigravity }
+
+    // init
+    assert btk.cli.parse(make_argv(["init", "--help"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "-h"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--agent"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--agent", "nope"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--agent=nope"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--agent", "claude", "--agent", "codex"])) is .UsageError { .. }
+
+    match btk.cli.parse(make_argv(["init"])) {
+        .Init { options } => {
+            assert options.agent == .None
+            assert !options.global
+            assert !options.dry_run
+            assert !options.uninstall
+        },
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["init", "--agent", "claude", "-g", "--dry-run"])) {
+        .Init { options } => {
+            assert options.agent == .Some(.Claude)
+            assert options.global
+            assert options.dry_run
+            assert !options.uninstall
+        },
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["init", "--agent=antigravity", "--global", "--uninstall"])) {
+        .Init { options } => {
+            assert options.agent == .Some(.Antigravity)
+            assert options.global
+            assert !options.dry_run
+            assert options.uninstall
+        },
+        _ => assert false,
+    }
+}

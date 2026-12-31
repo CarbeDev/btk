@@ -5,6 +5,33 @@ All notable changes to BTK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pure Blood RFC 8259 JSON parser and serializer (`src/json/json.blood`)**:
+  Strict parser supporting `null`, booleans, exact raw numbers, strings with
+  full escape and Unicode surrogate-pair handling, arrays, and key-order-preserving
+  objects, plus compact and 2-space pretty serialization.
+- **`btk rewrite "<command string>"`**: Conservative POSIX-like shell lexer
+  that prepends `btk ` only to single simple commands matching an active BTK
+  filter while failing closed (returning exact original input) on pipes,
+  redirections, process/command substitution, compound chains, subshells,
+  braces, heredocs, newlines, leading environment assignments, comments,
+  control keywords, shell `test`, unsupported flags, malformed quotes, and
+  existing `btk` invocations.
+- **`btk hook <claude|codex|antigravity>`**: Built-in fail-closed `PreToolUse`
+  hook handler reading bounded `stdin` (8 MiB max) and emitting native rewrite
+  responses for Claude Code (preserving extra `tool_input` fields), Codex CLI,
+  and Antigravity (`command` and `CommandLine` overwrite without `decision`),
+  always exiting `0` on unchanged, invalid, or oversized input.
+- **`btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]`**:
+  Opt-in, idempotent agent hook configurator with project/global scopes,
+  `$CODEX_HOME` support, guided auto-detection (`.claude`, `.codex`, `.agents`,
+  or `claude`/`codex`/`agy` on `PATH`), strict JSON validation, preservation of
+  unrelated settings and hooks, and non-clobbering UTC timestamped backups
+  (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`).
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

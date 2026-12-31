@@ -72,3 +72,16 @@ Run `btk bypass <cmd> [args...]` (or call `<cmd>` directly) for:
   runner failure codes like `1` or `101`).
 - Signaled children exit with `128 + signal`; missing executable exits `127`;
   usage errors exit `2`; capture/process errors exit `125`.
+
+## Optional Hook Integration (`btk init`, `btk hook`, `btk rewrite`)
+
+To enable automatic, fail-closed `PreToolUse` command rewriting in supported
+agents (opt-in; never modified automatically during installation):
+
+- Preview or install hooks with `btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]`.
+- Test how a command will be handled with `btk rewrite "<command>"` (pipes,
+  redirections, chains, process/command substitution, env prefixes, and
+  unsupported flags remain unchanged).
+- Built-in hook handler `btk hook <claude|codex|antigravity>` reads bounded
+  JSON on `stdin` and always fails closed with exit `0` on unchanged or invalid
+  payloads.

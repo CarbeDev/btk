@@ -656,6 +656,164 @@ expect_status 0 test printf '\033[32mtest a::one ... ok\033[0m\n\033[32mtest a::
 printf '\033[32mtest a::one ... ok\033[0m\n\033[32mtest a::two ... ok\033[0m\n' | cmp - "$tmp/out" || fail_line "$LINENO"
 echo 'PASS btk test compression (exit 0 & 101), stderr/exit preservation, fallbacks, and exactly-once'
 
+# --- btk rewrite, btk hook, and btk init black-box CLI suites ---
+expect_status 2 rewrite
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 rewrite "git status" extra
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 hook
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 hook unknown
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 hook claude extra
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 init --help
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 init -h
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 init --unknown-flag
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 init --agent bogus
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+
+# 1. btk rewrite positive cases and fail-closed eval regressions.
+expect_status 0 rewrite 'git status'
+printf 'btk git status\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s $tmp/err ]] || fail_line "$LINENO"
+
+expect_status 0 rewrite 'rg -n "foo|bar" src'
+printf 'btk rg -n "foo|bar" src\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+expect_status 0 rewrite "find src -type f -name '*.blood'"
+printf "btk find src -type f -name '*.blood'\n" | cmp - "$tmp/out" || fail_line "$LINENO"
+
+for unchanged_cmd in \
+    "find tests -type f -name '*.test.js' | wc -l" \
+    "grep -rn 'combineFlagAndOptionalValue' lib | wc -l" \
+    "ls -la | wc -l" \
+    "awk 'END {print NR}' < <(find tests -type f -name '*.test.js')" \
+    "CLICOLOR_FORCE=1 ls -l" \
+    "git diff > out.patch" \
+    "btk git status" \
+    'git status "'
+do
+    expect_status 0 rewrite "$unchanged_cmd"
+    printf '%s\n' "$unchanged_cmd" | cmp - "$tmp/out" || fail_line "$LINENO"
+    [[ ! -s $tmp/err ]] || fail_line "$LINENO"
+done
+echo 'PASS btk rewrite positive rewrites, quoted pipes, and fail-closed regressions'
+
+# 2. btk hook claude / codex / antigravity.
+rc=0
+printf '{"tool_name":"Bash","tool_input":{"command":"git status","description":"status"}}\n' \
+    | build/btk hook claude >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git status","description":"status"}}}\n' \
+    | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+printf '{"tool_name":"Bash","tool_input":{"command":"find tests -type f -name '\''*.test.js'\'' | wc -l"}}\n' \
+    | build/btk hook claude >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+rc=0
+printf '{not valid json' | build/btk hook claude >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+rc=0
+printf '{"tool_name":"Bash","tool_input":{"command":"git diff --cached","timeout":5000}}\n' \
+    | build/btk hook codex >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git diff --cached"}}}\n' \
+    | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+printf '{"toolCall":{"name":"run_command","args":{"command":"git status"}}}\n' \
+    | build/btk hook antigravity >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{"overwrite":{"command":"btk git status"}}\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+printf '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}}}\n' \
+    | build/btk hook antigravity >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{"overwrite":{"CommandLine":"btk ls -la"}}\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+printf '{"toolCall":{"name":"run_command","args":{"command":"ls -la | wc -l"}}}\n' \
+    | build/btk hook antigravity >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{}\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+printf '{broken' | build/btk hook antigravity >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{}\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+echo 'PASS btk hook claude, codex, and antigravity (rewrite, passthrough, invalid JSON fail-closed)'
+
+# 3. btk init in isolated scratch HOME & project directory.
+init_proj="$tmp/init_proj"
+init_home="$tmp/init_home"
+init_fake_bin="$tmp/init_fake_bin"
+mkdir -p "$init_proj" "$init_home" "$init_fake_bin"
+
+# Guided default when nothing detected (empty PATH, no agent dirs).
+rc=0
+(cd "$init_proj" && HOME="$init_home" PATH="" "$btk_bin" init) >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF 'btk init --agent claude' "$tmp/out" || fail_line "$LINENO"
+
+# Dry-run creates nothing.
+rc=0
+(cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent claude --dry-run) >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -e "$init_proj/.claude" ]] || fail_line "$LINENO"
+
+# Install + idempotency + custom settings preservation + backup + uninstall.
+mkdir -p "$init_proj/.claude"
+printf '{\n  "customKey": 123,\n  "hooks": {\n    "PreToolUse": [\n      {"matcher": "Read", "hooks": [{"type": "command", "command": "echo keep"}]}\n    ]\n  }\n}\n' \
+    >"$init_proj/.claude/settings.json"
+(cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent claude) >"$tmp/out" 2>"$tmp/err"
+grep -qF '"btk hook claude"' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
+grep -qF '"customKey": 123' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
+grep -qF '"echo keep"' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
+[[ "$(find "$init_proj/.claude" -maxdepth 1 -name 'settings.json.btk-backup.*' | wc -l | tr -d ' ')" -eq 1 ]] || fail_line "$LINENO"
+
+(cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent claude) >"$tmp/out" 2>"$tmp/err"
+grep -qF 'already configured' "$tmp/out" || fail_line "$LINENO"
+[[ "$(find "$init_proj/.claude" -maxdepth 1 -name 'settings.json.btk-backup.*' | wc -l | tr -d ' ')" -eq 1 ]] || fail_line "$LINENO"
+
+(cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent claude --uninstall) >"$tmp/out" 2>"$tmp/err"
+! grep -qF 'btk hook claude' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
+grep -qF '"customKey": 123' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
+grep -qF '"echo keep"' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
+[[ "$(find "$init_proj/.claude" -maxdepth 1 -name 'settings.json.btk-backup.*' | wc -l | tr -d ' ')" -eq 2 ]] || fail_line "$LINENO"
+
+# Global install for codex (with CODEX_HOME) and antigravity.
+(cd "$init_proj" && HOME="$init_home" CODEX_HOME="$init_home/my-codex" "$btk_bin" init --agent=codex -g) >"$tmp/out" 2>"$tmp/err"
+grep -qF '"btk hook codex"' "$init_home/my-codex/hooks.json" || fail_line "$LINENO"
+grep -qF '/hooks' "$tmp/out" || fail_line "$LINENO"
+
+(cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent=antigravity --global) >"$tmp/out" 2>"$tmp/err"
+grep -qF '"btk hook antigravity"' "$init_home/.gemini/config/hooks.json" || fail_line "$LINENO"
+
+# Invalid JSON refusal leaves file untouched and exits 1.
+printf '{broken json' >"$init_proj/.codex_bad"
+mkdir -p "$init_proj/.codex"
+cp "$init_proj/.codex_bad" "$init_proj/.codex/hooks.json"
+rc=0
+(cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent codex) >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 1 && -s "$tmp/err" ]] || fail_line "$LINENO"
+cmp -s "$init_proj/.codex_bad" "$init_proj/.codex/hooks.json" || fail_line "$LINENO"
+
+# PATH auto-detection finds fake executable `claude`.
+printf '#!/bin/sh\nexit 0\n' >"$init_fake_bin/claude"
+chmod +x "$init_fake_bin/claude"
+init_path_proj="$tmp/init_path_proj"
+mkdir -p "$init_path_proj"
+(cd "$init_path_proj" && HOME="$init_home" PATH="$init_fake_bin" "$btk_bin" init --dry-run) >"$tmp/out" 2>"$tmp/err"
+grep -qF 'Detected agents: claude (PATH: claude)' "$tmp/out" || fail_line "$LINENO"
+echo 'PASS btk init (guided default, dry-run, install, idempotency, backups, uninstall, global/CODEX_HOME, invalid JSON refusal, PATH detection)'
+
 tests/differential/run_conformance.sh
 
 if command -v python3 >/dev/null 2>&1; then

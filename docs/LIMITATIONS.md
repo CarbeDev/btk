@@ -117,8 +117,17 @@ columns, passing-test lines, or boilerplate:
 
 - **Output-token reduction is not API cost reduction**: See the methodology
   caveats in [BENCHMARKS.md](BENCHMARKS.md).
-- **No persistence or configuration file**: BTK stores no raw command or output
-  history and exposes no configuration file in M0–M4.
+- **No raw history persistence or BTK-specific config file**: BTK stores no raw
+  command or output history and has no BTK-specific configuration file. Opt-in
+  agent hook integration (`btk init`) edits only the explicit agent config file
+  requested (with timestamped backups and strict JSON validation) and never
+  runs automatically during installation.
+- **Conservative shell rewriting (`btk rewrite` / `btk hook`)**: `btk rewrite`
+  intentionally fails closed on pipes, redirections, process/command
+  substitution, compound chains, subshells, leading environment assignments,
+  multiline commands, and shell `test`, leaving them verbatim so shell
+  semantics are never altered. `btk hook` caps `stdin` reads at 8 MiB and fails
+  closed with exit `0` on invalid or oversized payloads.
 - **Narrow command scope**: Only `git status`, `git diff`, `git log`,
   `git show`, `git grep`, `ls`, `find`, `grep`, `rg`, and explicit
   `btk test <cmd...>` have filters; all other commands pass through directly.

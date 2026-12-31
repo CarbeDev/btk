@@ -24,6 +24,26 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Stdio.write_err_bytes(message)?
                 2u8
             },
+            .Rewrite { raw_command } => {
+                let decoded = raw_command.to_str() catch {
+                    std.Malformed { .. } => {
+                        let out = std.bytes.Bytes.with_capacity(raw_command.len() + 1u64)
+                        out.push_bytes(raw_command.view_of())
+                        out.push_byte(10u8)
+                        std.sys.Stdio.write_out(out.view_of())?
+                        return 0u8
+                    },
+                }
+                let res = btk.rewrite.rewrite_command(decoded)
+                std.sys.Stdio.write_out("${res.command}\n")?
+                0u8
+            },
+            .Hook { agent } => {
+                btk.hook.run_hook(agent)?
+            },
+            .Init { options } => {
+                btk.init.run_init(options)?
+            },
             .Passthrough { argv } => {
                 let exit = btk.execution.run_passthrough(move argv) catch {
                     std.sys.IoError { kind, path } => {

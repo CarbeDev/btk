@@ -1,0 +1,77 @@
+namespace btk.tests
+
+priv fn hook_bytes(s: str) -> Vec<u8> {
+    btk.filters.str_to_bytes(s)
+}
+
+test "hook claude rewrites Bash command and preserves extra tool_input fields" {
+    let payload = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\",\"description\":\"Check repo status\",\"timeout\":30000}}"
+    let out = btk.hook.process_payload(.Claude, hook_bytes(payload).view_of())
+    assert out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"btk git status\",\"description\":\"Check repo status\",\"timeout\":30000}}}\n"
+
+    // Missing tool_name still inspects tool_input.command.
+    let no_name = "{\"tool_input\":{\"command\":\"ls -la\"}}"
+    assert btk.hook.process_payload(.Claude, hook_bytes(no_name).view_of()) == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"btk ls -la\"}}}\n"
+
+    // Non-Bash tool_name passes through with empty stdout.
+    let other_tool = "{\"tool_name\":\"Read\",\"tool_input\":{\"command\":\"git status\"}}"
+    assert btk.hook.process_payload(.Claude, hook_bytes(other_tool).view_of()) == ""
+
+    // Eval regression pipe command stays empty (unchanged).
+    let piped = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"find tests -type f -name '*.test.js' | wc -l\"}}"
+    assert btk.hook.process_payload(.Claude, hook_bytes(piped).view_of()) == ""
+
+    // Invalid JSON or empty input fails closed with empty stdout.
+    assert btk.hook.process_payload(.Claude, hook_bytes("{bad json").view_of()) == ""
+    assert btk.hook.process_payload(.Claude, hook_bytes("").view_of()) == ""
+    assert btk.hook.process_payload(.Claude, hook_bytes("[]").view_of()) == ""
+}
+
+test "hook codex rewrites Bash command with minimal updatedInput and fails closed" {
+    let payload = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git diff --cached\",\"timeout\":5000}}"
+    let out = btk.hook.process_payload(.Codex, hook_bytes(payload).view_of())
+    assert out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"btk git diff --cached\"}}}\n"
+
+    let piped = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -la | wc -l\"}}"
+    assert btk.hook.process_payload(.Codex, hook_bytes(piped).view_of()) == ""
+
+    let other_tool = "{\"tool_name\":\"Edit\",\"tool_input\":{\"command\":\"git status\"}}"
+    assert btk.hook.process_payload(.Codex, hook_bytes(other_tool).view_of()) == ""
+
+    assert btk.hook.process_payload(.Codex, hook_bytes("not json").view_of()) == ""
+}
+
+test "hook antigravity rewrites command and CommandLine, omits decision, and returns {} on no-op or error" {
+    let payload = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"command\":\"git status\"}}}"
+    let out = btk.hook.process_payload(.Antigravity, hook_bytes(payload).view_of())
+    assert out == "{\"overwrite\":{\"command\":\"btk git status\"}}\n"
+    assert !std.text.contains(out, "decision")
+
+    let fallback = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rg -n \\\"foo|bar\\\" src\"}}}"
+    let out_fb = btk.hook.process_payload(.Antigravity, hook_bytes(fallback).view_of())
+    assert out_fb == "{\"overwrite\":{\"CommandLine\":\"btk rg -n \\\"foo|bar\\\" src\"}}\n"
+
+    let piped = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"command\":\"grep -rn 'combineFlagAndOptionalValue' lib | wc -l\"}}}"
+    assert btk.hook.process_payload(.Antigravity, hook_bytes(piped).view_of()) == "{}\n"
+
+    let other_tool = "{\"toolCall\":{\"name\":\"read_file\",\"args\":{\"command\":\"git status\"}}}"
+    assert btk.hook.process_payload(.Antigravity, hook_bytes(other_tool).view_of()) == "{}\n"
+
+    assert btk.hook.process_payload(.Antigravity, hook_bytes("{broken").view_of()) == "{}\n"
+    assert btk.hook.process_payload(.Antigravity, hook_bytes("").view_of()) == "{}\n"
+}
+
+test "hook run_hook reads stdin via Stdio layer and always exits 0" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}")
+        let rc = btk.hook.run_hook(.Claude)?
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"btk git status\"}}}\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{malformed")
+        let rc = btk.hook.run_hook(.Antigravity)?
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+    }
+}
