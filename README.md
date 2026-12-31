@@ -15,8 +15,9 @@ limitations, an agent usage skill, portable release packaging with SHA-256
 checksums, a Homebrew formula template, CI and release workflows, and
 contribution/release checklists. All other commands, stdin-reading searches,
 side-effect actions, and machine-readable or unrecognized flags pass through
-directly unchanged. There is no raw history persistence and zero RTK runtime
-dependency.
+directly unchanged. BTK stores no raw output or full argument history (only
+optional local sanitized compression stats under XDG data dir; see
+[Privacy & Local Stats](docs/PRIVACY.md)) and has zero RTK runtime dependency.
 
 ## Documentation
 
@@ -29,6 +30,8 @@ dependency.
   passthrough rules and test coverage.
 - [Known Limitations](docs/LIMITATIONS.md) — capture ceiling, filter budgets,
   locale/newline/signal boundaries, and platform limits.
+- [Privacy & Local Stats](docs/PRIVACY.md) — what `btk stats` stores locally,
+  where it lives, rotation/concurrency bounds, and how to disable or delete it.
 - [Agent Usage Skill](skills/btk/SKILL.md) — concise instructions for AI coding
   agents.
 - [Benchmarks](docs/BENCHMARKS.md) — Foundry (`Linux x86_64`) token, latency,
@@ -108,6 +111,9 @@ build/btk bypass git status
 build/btk rewrite 'git status'
 build/btk hook claude < payload.json
 build/btk init --agent claude --dry-run
+build/btk stats
+build/btk stats --since 7d --json
+build/btk stats --reset
 build/btk --help
 build/btk --version
 build/btk printf '%s\n' 'two words; echo INJECTED'
@@ -156,9 +162,37 @@ btk init --agent claude --uninstall        # remove only BTK's hook entry (with 
   invalid JSON or non-object roots. For Codex CLI, Codex skips untrusted
   non-managed hooks until reviewed via `/hooks`, and project hooks
   (`.codex/hooks.json`) load only in trusted projects.
+- **Per-session hook bypass (`BTK_NO_REWRITE=1`)**: Setting `BTK_NO_REWRITE=1`
+  makes `btk rewrite` and `btk hook <claude|codex|antigravity>` return commands
+  unchanged without modifying hook configurations or system files. Explicit
+  `btk <command>` invocations still filter normally.
+
+### Local compression statistics (`btk stats`)
+
+```sh
+btk stats                   # human-readable summary & per-filter breakdown
+btk stats --since 24h       # filter window: <N>m, <N>h, <N>d, <N>w, or YYYY-MM-DD
+btk stats --since 2026-12-01 --json   # machine-readable JSON output
+btk stats --reset           # remove only stats.jsonl and stats.jsonl.1
+```
+
+For each executed target command (filtered, fallback, direct passthrough, and
+`btk bypass`), BTK records one sanitized JSONL line (`< 512` bytes, single
+`O_APPEND` write) under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl`
+(`0700` directory, `0600` file, rotated at 5 MiB to one archive `stats.jsonl.1`,
+never following symlinks). Token counts use the documented byte-based
+`ceil(bytes / 4)` approximation (not a tokenizer), expansion (`emitted > raw`)
+is reported separately from savings, and `btk rewrite`, `btk hook`, `btk init`,
+`btk stats`, `--help`, and `--version` are never recorded. Recording never
+alters command output, `stderr`, or exit codes. Disable recording via
+`BTK_NO_STATS=1` or `stats = false` in
+`${XDG_CONFIG_HOME:-$HOME/.config}/btk/config` (missing config means enabled;
+invalid/unreadable/symlinked config fails safe by disabling recording). See
+[docs/PRIVACY.md](docs/PRIVACY.md) for the exact record format and privacy
+guarantees.
 
 Missing command input, bare `btk bypass` / `btk test` / `btk rewrite` /
-`btk hook`, or invalid `btk init` flags return `2`, a missing executable
+`btk hook`, or invalid `btk init` / `btk stats` flags return `2`, a missing executable
 returns `127`, and other process errors or unknown status return `125`. A
 signaled child yields `128` plus its signal number. BTK does not proxy
 signals sent solely to its PID on passthrough runs.

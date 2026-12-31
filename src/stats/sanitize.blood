@@ -1,0 +1,673 @@
+namespace btk.stats
+
+/// Hard upper bound on sanitized command shape length so every JSONL record stays well below 512 bytes.
+pub const MAX_SHAPE_BYTES: u64 = 96u64
+
+/// Canonical filter identifier recorded in stats history and displayed in `btk stats`.
+pub fn filter_id_name(id: btk.registry.FilterId) -> str {
+    match id {
+        .GitStatus => "git-status",
+        .GitDiff => "git-diff",
+        .GitLog => "git-log",
+        .GitShow => "git-show",
+        .GitGrep => "git-grep",
+        .SystemLs => "ls",
+        .SystemFind => "find",
+        .SearchGrep => "grep",
+        .SearchRg => "rg",
+        .TestRunner => "test",
+    }
+}
+
+/// Canonical snake_case fallback reason category derived from `PassthroughReason`.
+pub fn passthrough_reason_name(reason: btk.filters.PassthroughReason) -> str {
+    match reason {
+        .UnsupportedFlags => "unsupported_flags",
+        .NonZeroExit => "non_zero_exit",
+        .EmptyOutput => "empty_output",
+        .InvalidUtf8 => "invalid_utf8",
+        .BinaryOrControl => "binary_or_control",
+        .UnsupportedFormat => "unsupported_format",
+        .OutputTooLarge => "output_too_large",
+        .OutputExpanded => "output_expanded",
+    }
+}
+
+priv fn decode_word(word: std.bytes.Bytes) -> Option<str> {
+    let s = word.to_str() catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn basename_of(prog: str) -> str {
+    let i = prog.len()
+    while i > 0u64 {
+        if prog.byte(i - 1u64) == '/' {
+            return prog[i..prog.len()].clone()
+        }
+        i -= 1u64
+    }
+    prog.clone()
+}
+
+/// Strict long-flag name validator: lowercase ASCII letters, digits, and hyphens only,
+/// starting with a lowercase letter, max 28 bytes. Rejects anything that looks like a
+/// path, URL, email, token, or uppercase secret.
+priv fn is_safe_long_flag_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 28u64 {
+        return false
+    }
+    let b0 = name.byte(0u64)
+    if b0 < 'a' || b0 > 'z' {
+        return false
+    }
+    for i in 1u64..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sanitize_long_flag(tok: str) -> Option<(str, bool)> {
+    if !tok.starts_with("--") || tok.len() <= 2u64 {
+        return .None
+    }
+    match find_byte(tok, '=') {
+        .Some(eq) => {
+            let name = tok[2u64..eq].clone()
+            if !is_safe_long_flag_name(name) {
+                return .None
+            }
+            .Some(("--$name=<val>", true))
+        },
+        .None => {
+            let name = tok[2u64..tok.len()].clone()
+            if !is_safe_long_flag_name(name) {
+                return .None
+            }
+            .Some(("--$name", false))
+        },
+    }
+}
+
+priv fn is_known_value_long_flag(name: str) -> bool {
+    name == "--max-count"
+        || name == "--skip"
+        || name == "--author"
+        || name == "--committer"
+        || name == "--grep"
+        || name == "--since"
+        || name == "--after"
+        || name == "--until"
+        || name == "--before"
+        || name == "--unified"
+        || name == "--regexp"
+        || name == "--exclude"
+        || name == "--exclude-dir"
+        || name == "--include"
+        || name == "--glob"
+        || name == "--type"
+        || name == "--type-not"
+        || name == "--max-depth"
+        || name == "--file"
+        || name == "--git-dir"
+        || name == "--work-tree"
+        || name == "--format"
+        || name == "--pretty"
+        || name == "--date"
+        || name == "--color"
+        || name == "--colour"
+        || name == "--sort"
+        || name == "--time-style"
+        || name == "--quoting-style"
+        || name == "--diff-algorithm"
+        || name == "--find-renames"
+        || name == "--find-copies"
+        || name == "--untracked-files"
+        || name == "--decorate"
+        || name == "--binary-files"
+        || name == "--package"
+        || name == "--bin"
+        || name == "--test"
+        || name == "--filter"
+        || name == "--run"
+        || name == "--output"
+        || name == "--config"
+}
+
+priv fn is_single_alpha_short_flag(tok: str) -> bool {
+    if tok.len() != 2u64 || tok.byte(0u64) != '-' {
+        return false
+    }
+    let c = tok.byte(1u64)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_known_safe_git_subcommand(sub: str) -> bool {
+    sub == "status"
+        || sub == "diff"
+        || sub == "log"
+        || sub == "show"
+        || sub == "grep"
+        || sub == "branch"
+        || sub == "fetch"
+        || sub == "pull"
+        || sub == "push"
+        || sub == "commit"
+        || sub == "checkout"
+        || sub == "switch"
+        || sub == "add"
+        || sub == "reset"
+        || sub == "rebase"
+        || sub == "merge"
+        || sub == "stash"
+        || sub == "tag"
+        || sub == "rev-parse"
+        || sub == "ls-files"
+        || sub == "blame"
+        || sub == "clone"
+        || sub == "init"
+}
+
+priv fn is_known_test_runner(name: str) -> bool {
+    name == "cargo"
+        || name == "go"
+        || name == "pytest"
+        || name == "npm"
+        || name == "pnpm"
+        || name == "yarn"
+        || name == "bun"
+        || name == "node"
+        || name == "vitest"
+        || name == "jest"
+        || name == "blood"
+        || name == "make"
+        || name == "ctest"
+}
+
+priv fn is_find_bool_pred(tok: str) -> bool {
+    tok == "-H"
+        || tok == "-L"
+        || tok == "-P"
+        || tok == "-a"
+        || tok == "-and"
+        || tok == "-o"
+        || tok == "-or"
+        || tok == "-not"
+        || tok == "-print"
+        || tok == "-print0"
+        || tok == "-ls"
+        || tok == "-delete"
+        || tok == "-quit"
+        || tok == "-depth"
+        || tok == "-empty"
+        || tok == "-xdev"
+        || tok == "-mount"
+}
+
+priv fn is_find_value_pred(tok: str) -> bool {
+    tok == "-maxdepth"
+        || tok == "-mindepth"
+        || tok == "-type"
+        || tok == "-name"
+        || tok == "-iname"
+        || tok == "-path"
+        || tok == "-ipath"
+        || tok == "-regex"
+        || tok == "-iregex"
+        || tok == "-size"
+        || tok == "-mtime"
+        || tok == "-atime"
+        || tok == "-ctime"
+        || tok == "-user"
+        || tok == "-group"
+        || tok == "-perm"
+        || tok == "-newer"
+        || tok == "-printf"
+        || tok == "-fprint"
+        || tok == "-fprint0"
+        || tok == "-fprintf"
+        || tok == "-fls"
+}
+
+priv fn is_find_exec_pred(tok: str) -> bool {
+    tok == "-exec" || tok == "-execdir" || tok == "-ok" || tok == "-okdir"
+}
+
+priv fn is_safe_ls_short_char(c: u8) -> bool {
+    c == '1' || c == 'l' || c == 'a' || c == 'A' || c == 'h' || c == 'F' || c == 'r'
+}
+
+priv fn is_safe_grep_short_char(c: u8) -> bool {
+    c == 'n' || c == 'H' || c == 'r' || c == 'i' || c == 'F' || c == 'E' || c == 'w' || c == 'v' || c == 'I'
+}
+
+priv fn is_safe_rg_short_char(c: u8) -> bool {
+    c == 'n' || c == 'H' || c == 'i' || c == 'S' || c == 's' || c == 'F' || c == 'w' || c == 'v' || c == '.'
+}
+
+priv fn is_safe_git_grep_short_char(c: u8) -> bool {
+    c == 'n' || c == 'i' || c == 'E' || c == 'F' || c == 'w' || c == 'v' || c == 'I'
+}
+
+priv fn is_short_value_flag_for_family(family: str, c: u8) -> bool {
+    if family == "git-log" {
+        return c == 'n'
+    }
+    if family == "git-diff" || family == "git-show" {
+        return c == 'U' || c == 'M' || c == 'C'
+    }
+    if family == "git-grep" || family == "grep" {
+        return c == 'e' || c == 'f' || c == 'm' || c == 'A' || c == 'B' || c == 'C'
+    }
+    if family == "rg" {
+        return c == 'e' || c == 'f' || c == 'g' || c == 't' || c == 'T' || c == 'm' || c == 'A' || c == 'B' || c == 'C' || c == 'j'
+    }
+    if family == "git" {
+        return c == 'C' || c == 'c' || c == 'n' || c == 'U' || c == 'M' || c == 'e' || c == 'f' || c == 'm'
+    }
+    false
+}
+
+priv fn append_part(mut parts: Vec<str>, part: str) {
+    if part == "<arg>" && !parts.is_empty() && parts[parts.len() - 1u64] == "<arg>" {
+        return
+    }
+    parts.push(part.clone())
+}
+
+priv fn join_and_validate_shape(parts: [str], fallback: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..parts.len {
+        let p = parts[i]
+        let need = if i == 0u64 { p.len() } else { p.len() + 1u64 }
+        if out.len() + need > MAX_SHAPE_BYTES {
+            break
+        }
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        out.push_str(p)
+    }
+    let s = out.into_str() catch {
+        std.Malformed { .. } => return fallback.clone(),
+    }
+    if s.len() == 0u64 || s.len() > MAX_SHAPE_BYTES {
+        return fallback.clone()
+    }
+    for k in 0u64..s.len() {
+        let b = s.byte(k)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == ' '
+            || b == '<'
+            || b == '>'
+            || b == '='
+            || b == '.'
+        if !ok {
+            return fallback.clone()
+        }
+    }
+    s
+}
+
+/// Sanitizes arguments for a known command family into flag names and placeholders.
+/// Returns `.None` if any flag token is ambiguous or unrecognized so callers fall back
+/// safely to the filter id.
+priv fn sanitize_family_args(
+    family: str,
+    args: [str],
+    strict_known_short: bool,
+    mut parts: Vec<str>,
+) -> bool {
+    let after_dd = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let tok = args[i]
+        if after_dd {
+            append_part(mut parts, "<arg>")
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            append_part(mut parts, "--")
+            i += 1u64
+            continue
+        }
+        if family == "find" {
+            if tok == "!" || tok == "(" || tok == ")" {
+                i += 1u64
+                continue
+            }
+            if is_find_bool_pred(tok) {
+                append_part(mut parts, tok)
+                i += 1u64
+                continue
+            }
+            if is_find_value_pred(tok) {
+                append_part(mut parts, tok)
+                append_part(mut parts, "<val>")
+                i += if i + 1u64 < args.len { 2u64 } else { 1u64 }
+                continue
+            }
+            if is_find_exec_pred(tok) {
+                append_part(mut parts, tok)
+                append_part(mut parts, "<arg>")
+                return true
+            }
+            if tok.starts_with("-") && tok.len() > 1u64 {
+                return false
+            }
+            append_part(mut parts, "<arg>")
+            i += 1u64
+            continue
+        }
+
+        if tok.starts_with("--") {
+            match sanitize_long_flag(tok) {
+                .Some((clean, has_eq)) => {
+                    append_part(mut parts, clean)
+                    if !has_eq && is_known_value_long_flag(clean) && i + 1u64 < args.len {
+                        append_part(mut parts, "<val>")
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                },
+                .None => return false,
+            }
+            continue
+        }
+
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            // `git log -<N>` shorthand
+            if family == "git-log" && btk.filters.is_ascii_digits(tok[1u64..tok.len()].clone()) {
+                append_part(mut parts, "-<N>")
+                i += 1u64
+                continue
+            }
+            // `git status -uno` / `-unormal` / `-uall`
+            if (family == "git-status" || family == "git") && (tok == "-uno" || tok == "-unormal" || tok == "-uall") {
+                append_part(mut parts, tok)
+                i += 1u64
+                continue
+            }
+            // Single-char short flag: `-x`
+            if is_single_alpha_short_flag(tok) || (family == "ls" && tok == "-1") || (family == "rg" && tok == "-.") {
+                let c = tok.byte(1u64)
+                append_part(mut parts, tok)
+                if is_short_value_flag_for_family(family, c) && i + 1u64 < args.len {
+                    append_part(mut parts, "<val>")
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+                continue
+            }
+            // Attached value short flag for known families (e.g. `-n5`, `-U3`, `-g*.rs`, `-eSECRET`).
+            let c1 = tok.byte(1u64)
+            if is_short_value_flag_for_family(family, c1) {
+                let flag_only = tok[0u64..2u64].clone()
+                append_part(mut parts, flag_only)
+                append_part(mut parts, "<val>")
+                i += 1u64
+                continue
+            }
+            // Multi-char short flag bundles are ONLY accepted for known boolean allowlists
+            // so arbitrary `-pSecret` or `-uuser:pass` tokens can never leak secrets.
+            if strict_known_short && (family == "ls" || family == "grep" || family == "rg" || family == "git-grep") {
+                let bundle = std.bytes.Bytes.new()
+                bundle.push_byte('-')
+                let val_flag: Option<u8> = .None
+                let valid = true
+                for k in 1u64..tok.len() {
+                    let ch = tok.byte(k)
+                    let is_bool = if family == "ls" {
+                        is_safe_ls_short_char(ch)
+                    } else if family == "grep" {
+                        is_safe_grep_short_char(ch)
+                    } else if family == "rg" {
+                        is_safe_rg_short_char(ch)
+                    } else {
+                        is_safe_git_grep_short_char(ch)
+                    }
+                    if is_bool {
+                        bundle.push_byte(ch)
+                    } else if is_short_value_flag_for_family(family, ch) {
+                        val_flag = .Some(ch)
+                        break
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+                if !valid {
+                    return false
+                }
+                if bundle.len() > 1u64 {
+                    let bstr = bundle.into_str() catch {
+                        std.Malformed { .. } => return false,
+                    }
+                    append_part(mut parts, bstr)
+                }
+                match val_flag {
+                    .Some(vf) => {
+                        let vf_bytes = std.bytes.Bytes.with_capacity(2u64)
+                        vf_bytes.push_byte('-')
+                        vf_bytes.push_byte(vf)
+                        let vf_str = vf_bytes.into_str() catch {
+                            std.Malformed { .. } => return false,
+                        }
+                        append_part(mut parts, vf_str)
+                        append_part(mut parts, "<val>")
+                        // If value flag was last char in bundle, value is the next argv token.
+                        if tok.byte(tok.len() - 1u64) == vf && i + 1u64 < args.len {
+                            i += 2u64
+                        } else {
+                            i += 1u64
+                        }
+                    },
+                    .None => {
+                        i += 1u64
+                    },
+                }
+                continue
+            }
+            // Any other multi-char `-...` token is uncertain -> fail closed to filter id.
+            return false
+        }
+
+        // Positional argument (path, pattern, URL, ref, etc.): always replaced with `<arg>`.
+        append_part(mut parts, "<arg>")
+        i += 1u64
+    }
+    true
+}
+
+priv fn decode_argv_all(argv: [std.bytes.Bytes]) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(argv.len)
+    for i in 0u64..argv.len {
+        match decode_word(argv[i]) {
+            .Some(s) => out.push(s),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// Sanitizes a `btk test <cmd...>` invocation into a safe shape string.
+/// Only standard allowlisted test runner basenames are retained; arbitrary scripts fall back to `"test"`.
+pub fn sanitize_shape_test(argv: [std.bytes.Bytes]) -> str {
+    let words = match decode_argv_all(argv) {
+        .Some(w) => w,
+        .None => return "test",
+    }
+    if words.is_empty() {
+        return "test"
+    }
+    let runner = basename_of(words[0u64])
+    if !is_known_test_runner(runner) {
+        return "test"
+    }
+    let parts: Vec<str> = Vec.with_capacity(8u64)
+    parts.push("test")
+    parts.push(runner)
+    let start: u64 = 1u64
+    if words.len() > 1u64 && words[1u64] == "test" {
+        parts.push("test")
+        start = 2u64
+    }
+    let tail: Vec<str> = Vec.with_capacity(words.len() - start)
+    for i in start..words.len() {
+        tail.push(words[i].clone())
+    }
+    if !sanitize_family_args("test", tail.view_of(), false, mut parts) {
+        return "test"
+    }
+    join_and_validate_shape(parts.view_of(), "test")
+}
+
+/// Sanitizes a filtered command invocation (`git-*`, `ls`, `find`, `grep`, `rg`, `test`)
+/// into a privacy-safe command shape (never containing flag values, paths, patterns, or secrets).
+pub fn sanitize_shape_filtered(
+    filter: btk.registry.FilterId,
+    subcommand: str,
+    subcommand_args: [str],
+    argv: [std.bytes.Bytes],
+) -> str {
+    let fid = filter_id_name(filter)
+    if filter is .TestRunner {
+        return sanitize_shape_test(argv)
+    }
+    let parts: Vec<str> = Vec.with_capacity(8u64)
+    match filter {
+        .GitStatus | .GitDiff | .GitLog | .GitShow | .GitGrep => {
+            parts.push("git")
+            // Check safe global git flags before subcommand (`-C <val>`, `--no-pager`) from argv.
+            let words = match decode_argv_all(argv) {
+                .Some(w) => w,
+                .None => return fid,
+            }
+            let idx: u64 = 1u64
+            while idx < words.len() {
+                let tok = words[idx]
+                if tok == "-C" {
+                    parts.push("-C")
+                    parts.push("<val>")
+                    idx += 2u64
+                    continue
+                }
+                if tok == "--no-pager" {
+                    parts.push("--no-pager")
+                    idx += 1u64
+                    continue
+                }
+                break
+            }
+            parts.push(subcommand.clone())
+        },
+        _ => {
+            parts.push(fid.clone())
+        },
+    }
+    if !sanitize_family_args(fid, subcommand_args, true, mut parts) {
+        return fid
+    }
+    join_and_validate_shape(parts.view_of(), fid)
+}
+
+/// Sanitizes a direct passthrough or `btk bypass` invocation.
+/// Only known BTK command families (`git <safe-sub>`, `ls`, `find`, `grep`, `rg`) retain
+/// sanitized command/flag shape; all other commands or uncertain flags fall back to
+/// `"passthrough"` or `"bypass"`.
+pub fn sanitize_shape_passthrough(is_bypass: bool, argv: [std.bytes.Bytes]) -> str {
+    let fallback = if is_bypass { "bypass" } else { "passthrough" }
+    let words = match decode_argv_all(argv) {
+        .Some(w) => w,
+        .None => return fallback,
+    }
+    if words.is_empty() {
+        return fallback
+    }
+    let base = basename_of(words[0u64])
+    let parts: Vec<str> = Vec.with_capacity(8u64)
+    if is_bypass {
+        parts.push("bypass")
+    }
+    if base == "git" {
+        parts.push("git")
+        let i: u64 = 1u64
+        while i < words.len() {
+            let tok = words[i]
+            if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree" {
+                parts.push(tok.clone())
+                parts.push("<val>")
+                i += if i + 1u64 < words.len() { 2u64 } else { 1u64 }
+                continue
+            }
+            if tok.starts_with("--") {
+                match sanitize_long_flag(tok) {
+                    .Some((clean, _)) => {
+                        parts.push(clean)
+                        i += 1u64
+                    },
+                    .None => return fallback,
+                }
+                continue
+            }
+            if tok.starts_with("-") {
+                if is_single_alpha_short_flag(tok) {
+                    parts.push(tok.clone())
+                    i += 1u64
+                    continue
+                }
+                return fallback
+            }
+            // Found git subcommand
+            if !is_known_safe_git_subcommand(tok) {
+                return fallback
+            }
+            parts.push(tok.clone())
+            let rest: Vec<str> = Vec.with_capacity(words.len() - (i + 1u64))
+            for k in (i + 1u64)..words.len() {
+                rest.push(words[k].clone())
+            }
+            if !sanitize_family_args("git", rest.view_of(), false, mut parts) {
+                return fallback
+            }
+            return join_and_validate_shape(parts.view_of(), fallback)
+        }
+        return join_and_validate_shape(parts.view_of(), fallback)
+    }
+    if base == "ls" || base == "find" || base == "grep" || base == "rg" {
+        parts.push(base.clone())
+        let rest: Vec<str> = Vec.with_capacity(words.len() - 1u64)
+        for k in 1u64..words.len() {
+            rest.push(words[k].clone())
+        }
+        let allow_bundle = base == "ls"
+        if !sanitize_family_args(base, rest.view_of(), allow_bundle, mut parts) {
+            return fallback
+        }
+        return join_and_validate_shape(parts.view_of(), fallback)
+    }
+    fallback
+}

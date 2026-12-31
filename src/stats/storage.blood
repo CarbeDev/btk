@@ -1,0 +1,670 @@
+namespace btk.stats
+
+/// Active and rotated stats filenames under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/`.
+pub const STATS_FILE_NAME: str = "stats.jsonl"
+pub const STATS_ROTATED_NAME: str = "stats.jsonl.1"
+
+/// Default rotation threshold for the active stats file (5 MiB).
+/// Keeping one active file and one rotated file bounds disk usage to ~10 MiB.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 5u64 * 1024u64 * 1024u64
+
+/// Safety cap when reading a single stats file (16 MiB).
+pub const MAX_READ_STATS_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Safety cap when reading the BTK config file (4 KiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 4096u64
+
+/// Result of reading stats files from a stats directory.
+pub struct ReadStatsResult {
+    pub records: Vec<StatsRecord>,
+    pub corrupt_lines: u64,
+    pub symlink_refused: bool,
+}
+
+/// Outcome of `btk stats --reset`.
+@derive(std.Eq, std.Show)
+pub enum ResetOutcome {
+    Removed { paths: Vec<str> },
+    Refused { message: str },
+    IoFailure { message: str },
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    if base.len() == 0u64 || base == "." {
+        return rel.clone()
+    }
+    let clean = strip_trailing_slashes(base)
+    if clean == "/" {
+        "/$rel"
+    } else {
+        "$clean/$rel"
+    }
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let clean = strip_trailing_slashes(path)
+    let i = clean.len()
+    while i > 0u64 {
+        if clean.byte(i - 1u64) == '/' {
+            if i == 1u64 {
+                return .Some("/")
+            }
+            return .Some(clean[0u64..(i - 1u64)].clone())
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn env_str_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(b) => {
+            if b.len() == 0u64 {
+                return .None
+            }
+            let s = b.to_str() catch {
+                std.Malformed { .. } => return .None,
+            }
+            .Some(s)
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves `${XDG_DATA_HOME:-$HOME/.local/share}/btk`. Returns `.None` if neither is usable.
+pub fn stats_dir_from_env() -> Option<str> needs { std.sys.Env } {
+    if env_str_non_empty("XDG_DATA_HOME") is .Some(xdg) {
+        return .Some(join_path(xdg, "btk"))
+    }
+    if env_str_non_empty("HOME") is .Some(home) {
+        return .Some(join_path(home, ".local/share/btk"))
+    }
+    .None
+}
+
+/// Resolves `${XDG_CONFIG_HOME:-$HOME/.config}/btk` (the config directory).
+pub fn config_dir_from_env() -> Option<str> needs { std.sys.Env } {
+    if env_str_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some(join_path(xdg, "btk"))
+    }
+    if env_str_non_empty("HOME") is .Some(home) {
+        return .Some(join_path(home, ".config/btk"))
+    }
+    .None
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Parses tiny BTK config text (`stats = true|false`).
+/// Blank lines and `#` comment lines are ignored.
+/// Any malformed line, unknown key, or invalid boolean value fails safe by returning `false`
+/// (disabling stats recording without ever breaking commands).
+pub fn parse_config_enabled(text: str) -> bool {
+    let enabled = true
+    let n = text.len()
+    let start: u64 = 0u64
+    while start <= n {
+        let end = start
+        while end < n && text.byte(end) != 10u8 {
+            end += 1u64
+        }
+        let raw_line = text[start..end].clone()
+        let line = trim_ascii_ws(raw_line)
+        if line.len() > 0u64 && line.byte(0u64) != '#' {
+            let eq: Option<u64> = .None
+            for i in 0u64..line.len() {
+                if line.byte(i) == '=' {
+                    eq = .Some(i)
+                    break
+                }
+            }
+            match eq {
+                .Some(pos) => {
+                    let key = trim_ascii_ws(line[0u64..pos].clone())
+                    let val = trim_ascii_ws(line[(pos + 1u64)..line.len()].clone())
+                    if key != "stats" {
+                        return false
+                    }
+                    if val == "true" || val == "1" || val == "yes" || val == "on" {
+                        enabled = true
+                    } else if val == "false" || val == "0" || val == "no" || val == "off" {
+                        enabled = false
+                    } else {
+                        return false
+                    }
+                },
+                .None => return false,
+            }
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+    }
+    enabled
+}
+
+/// Checks whether stats recording is enabled via environment (`BTK_NO_STATS=1`) and optional config
+/// file (`${XDG_CONFIG_HOME:-$HOME/.config}/btk/config`).
+/// Missing config means enabled; invalid, unreadable, oversized, or symlinked config disables
+/// recording safely without stderr noise.
+pub fn stats_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if env_str_non_empty("BTK_NO_STATS") is .Some(v) {
+        if v == "1" {
+            return false
+        }
+    }
+    let cfg_dir = match config_dir_from_env() {
+        .Some(d) => d,
+        .None => return true,
+    }
+    let dir_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(cfg_dir)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match dir_st {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                // Symlink or non-directory config dir: fail safe (disable recording).
+                return false
+            }
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return true
+            }
+            return false
+        },
+    }
+    let cfg_path = join_path(cfg_dir, "config")
+    let raw_res: std.Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(cfg_path, MAX_CONFIG_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match raw_res {
+        .Ok(bytes) => {
+            let text = bytes.to_str() catch {
+                std.Malformed { .. } => return false,
+            }
+            parse_config_enabled(text)
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+/// Ensures `dir` exists as a real non-symlink directory with mode `0700` when newly created.
+/// Returns `false` if `dir` is a symlink, non-directory, or cannot be created.
+priv fn ensure_stats_dir_safe(dir: str) -> bool needs { std.sys.Fs } {
+    let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match st_res {
+        .Ok(st) => return st.kind is .Dir,
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                return false
+            }
+        },
+    }
+
+    if parent_dir_of(dir) is .Some(parent) {
+        let _mk_parent: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let created_or_exists: bool = try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .Exists,
+    }
+    if !created_or_exists {
+        return false
+    }
+
+    let check_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match check_res {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Attempts a race-safe rotation of `active` -> `rotated` while holding a non-blocking exclusive
+/// `flock` on `fd`. Skips silently if another writer holds the lock, if `active` was already
+/// rotated (different inode), or if `rotated` is a symlink or non-regular file.
+priv fn try_rotate_locked(
+    fd: std.os.Fd,
+    fd_stat: std.sys.Stat,
+    active: str,
+    rotated: str,
+) needs { std.sys.Fs } {
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !locked {
+        return
+    }
+    let path_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(active)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match path_st {
+        .Ok(ps) => {
+            if !(ps.kind is .File) || ps.dev != fd_stat.dev || ps.inode != fd_stat.inode {
+                return
+            }
+        },
+        .Err(_) => return,
+    }
+    let rot_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(rotated)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match rot_st {
+        .Ok(rs) => {
+            if !(rs.kind is .File) {
+                return
+            }
+        },
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                return
+            }
+        },
+    }
+    let _renamed: bool = try {
+        std.sys.Fs.rename(active, rotated)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Appends one JSONL line to `dir/stats.jsonl` using `O_APPEND` (creating the directory `0700`
+/// and file `0600` when needed, refusing symlinked directories or files) and rotates to
+/// `dir/stats.jsonl.1` once file size reaches `max_bytes`.
+/// Never fails loudly or emits stderr output; returns `true` if the line was appended.
+pub fn append_line_in_dir(dir: str, line: str, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    if !ensure_stats_dir_safe(dir) {
+        return false
+    }
+    let active = join_path(dir, STATS_FILE_NAME)
+    let rotated = join_path(dir, STATS_ROTATED_NAME)
+    let os_active = std.path.OsPath.from_str(active)
+
+    // Inspect target with lstat before opening so existing or dangling symlinks are refused.
+    let pre_stat: Option<std.sys.Stat> = .None
+    let lst_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(active)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match lst_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return false
+            }
+            pre_stat = .Some(st)
+        },
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                return false
+            }
+            // Create exclusively (O_CREAT | O_EXCL never follows symlinks, even dangling ones).
+            let create_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.open_mode_os(os_active, .CreateNew, 384u32)?)
+            } catch {
+                std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            }
+            match create_res {
+                .Ok(cfd) => {
+                    std.sys.Fs.close_quiet(move cfd)
+                },
+                .Err(cerr) => {
+                    if !(cerr.kind is .Exists) {
+                        return false
+                    }
+                },
+            }
+            // Re-verify with lstat that the newly created or concurrently created entry is a regular file.
+            let post_create: std.Result<std.sys.Stat, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.lstat(active)?)
+            } catch {
+                std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            }
+            match post_create {
+                .Ok(st) => {
+                    if !(st.kind is .File) {
+                        return false
+                    }
+                    pre_stat = .Some(st)
+                },
+                .Err(_) => return false,
+            }
+        },
+    }
+
+    let open_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(os_active, .Append, 384u32)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+
+    let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    let fd_stat = match st_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                std.sys.Fs.close_quiet(move fd)
+                return false
+            }
+            // Confirm opened fd matches our verified regular file (or a freshly rotated regular file).
+            if pre_stat is .Some(ps) {
+                if st.dev != ps.dev || st.inode != ps.inode {
+                    let cur_lst: std.Result<std.sys.Stat, std.sys.IoError> = try {
+                        .Ok(std.sys.Fs.lstat(active)?)
+                    } catch {
+                        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+                    }
+                    match cur_lst {
+                        .Ok(cs) => {
+                            if !(cs.kind is .File) || cs.dev != st.dev || cs.inode != st.inode {
+                                std.sys.Fs.close_quiet(move fd)
+                                return false
+                            }
+                        },
+                        .Err(_) => {
+                            std.sys.Fs.close_quiet(move fd)
+                            return false
+                        },
+                    }
+                }
+            }
+            st
+        },
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        },
+    }
+
+    let payload = btk.filters.str_to_bytes(line)
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, payload.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    if wrote && max_bytes > 0u64 && fd_stat.len + payload.len() >= max_bytes {
+        try_rotate_locked(fd, fd_stat, active, rotated)
+    }
+
+    std.sys.Fs.close_quiet(move fd)
+    wrote
+}
+
+/// Records `rec` to the XDG stats directory silently. Any error is swallowed without output.
+pub fn record_prepared(rec: StatsRecord) needs { std.sys.Env, std.sys.Fs } {
+    let dir = match stats_dir_from_env() {
+        .Some(d) => d,
+        .None => return,
+    }
+    let line = format_record_jsonl(rec)
+    let _ok = append_line_in_dir(dir, line, DEFAULT_MAX_FILE_BYTES)
+}
+
+priv fn append_parsed_file(
+    path: str,
+    since_ns: Option<i64>,
+    mut records: Vec<StatsRecord>,
+    mut corrupt_lines: u64,
+    mut symlink_refused: bool,
+) needs { std.sys.Fs } {
+    let lst_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+    }
+    match lst_res {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .File) {
+                symlink_refused = true
+                return
+            }
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return
+            }
+            return
+        },
+    }
+    let raw_res: std.Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_READ_STATS_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+    }
+    let bytes = match raw_res {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    let view = bytes.view_of()
+    let n = view.len
+    let start: u64 = 0u64
+    while start < n {
+        let end = start
+        while end < n && view[end] != 10u8 {
+            end += 1u64
+        }
+        let line_end = end
+        if line_end > start && view[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        if line_end > start {
+            let line_slice = view[start..line_end]
+            let decoded = std.text.from_utf8_slice(line_slice) catch {
+                std.Malformed { .. } => {
+                    corrupt_lines += 1u64
+                    start = if end < n { end + 1u64 } else { n }
+                    continue
+                },
+            }
+            match parse_record_jsonl(decoded) {
+                .Some(rec) => {
+                    let keep = match since_ns {
+                        .Some(cutoff) => rec.ts_ns >= cutoff,
+                        .None => true,
+                    }
+                    if keep {
+                        records.push(move rec)
+                    }
+                },
+                .None => {
+                    corrupt_lines += 1u64
+                },
+            }
+        }
+        start = if end < n { end + 1u64 } else { n }
+    }
+}
+
+/// Reads rotated (`stats.jsonl.1`) and active (`stats.jsonl`) files from `dir`, skipping
+/// corrupt lines and refusing symlinks or non-regular files.
+pub fn read_records_from_dir(dir: str, since_ns: Option<i64>) -> ReadStatsResult needs { std.sys.Fs } {
+    let records: Vec<StatsRecord> = Vec.new()
+    let corrupt_lines: u64 = 0u64
+    let symlink_refused = false
+
+    let dir_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match dir_st {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                return ReadStatsResult {
+                    records,
+                    corrupt_lines,
+                    symlink_refused: true,
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return ReadStatsResult {
+                    records,
+                    corrupt_lines,
+                    symlink_refused: false,
+                }
+            }
+            return ReadStatsResult {
+                records,
+                corrupt_lines,
+                symlink_refused: false,
+            }
+        },
+    }
+
+    let rotated = join_path(dir, STATS_ROTATED_NAME)
+    let active = join_path(dir, STATS_FILE_NAME)
+    append_parsed_file(rotated, since_ns, mut records, mut corrupt_lines, mut symlink_refused)
+    append_parsed_file(active, since_ns, mut records, mut corrupt_lines, mut symlink_refused)
+
+    ReadStatsResult {
+        records,
+        corrupt_lines,
+        symlink_refused,
+    }
+}
+
+/// Deletes ONLY regular `stats.jsonl` and `stats.jsonl.1` inside `dir`.
+/// Refuses to follow or delete symlinked directories or files, and never touches any other file.
+pub fn reset_stats_in_dir(dir: str) -> ResetOutcome needs { std.sys.Fs } {
+    let dir_st: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    match dir_st {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Refused { message: "btk stats: refusing to follow symlinked stats directory '$dir'\n" }
+            }
+            if !(st.kind is .Dir) {
+                return .Refused { message: "btk stats: stats directory path '$dir' is not a directory\n" }
+            }
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Removed { paths: Vec.new() }
+            }
+            return .IoFailure { message: "btk stats: failed to inspect '$dir': $err\n" }
+        },
+    }
+
+    let targets: Vec<str> = Vec.with_capacity(2u64)
+    targets.push(join_path(dir, STATS_FILE_NAME))
+    targets.push(join_path(dir, STATS_ROTATED_NAME))
+
+    let to_remove: Vec<str> = Vec.with_capacity(2u64)
+    for i in 0u64..targets.len() {
+        let p = targets[i]
+        let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(p)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        }
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Refused { message: "btk stats: refusing to remove symlinked stats file '$p'\n" }
+                }
+                if !(st.kind is .File) {
+                    return .Refused { message: "btk stats: refusing to remove non-regular stats path '$p'\n" }
+                }
+                to_remove.push(p.clone())
+            },
+            .Err(err) => {
+                if err.kind is .NotFound {
+                    continue
+                }
+                return .IoFailure { message: "btk stats: failed to inspect '$p': $err\n" }
+            },
+        }
+    }
+
+    let removed: Vec<str> = Vec.with_capacity(to_remove.len())
+    for i in 0u64..to_remove.len() {
+        let p = to_remove[i]
+        let rm_res: std.Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(p)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        }
+        match rm_res {
+            .Ok(()) => removed.push(p.clone()),
+            .Err(err) => {
+                if err.kind is .NotFound {
+                    continue
+                }
+                return .IoFailure { message: "btk stats: failed to remove '$p': $err\n" }
+            },
+        }
+    }
+    .Removed { paths: removed }
+}

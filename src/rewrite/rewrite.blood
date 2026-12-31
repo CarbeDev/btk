@@ -76,6 +76,7 @@ priv fn is_already_btk_or_internal(prog: str) -> bool {
         || prog == "rewrite"
         || prog == "hook"
         || prog == "init"
+        || prog == "stats"
 }
 
 priv fn finish_word(mut cur: std.bytes.Bytes, mut words: Vec<str>) -> bool {
@@ -267,4 +268,26 @@ pub fn rewrite_command(cmd: str) -> RewriteResult {
         rewritten: true,
         command: "${prefix}btk ${rest}",
     }
+}
+
+/// Returns true when `BTK_NO_REWRITE=1` is set in the environment to bypass hook/rewrite
+/// without modifying hook configurations or disabling `btk <cmd>` filtering.
+pub fn rewrite_disabled_by_env() -> bool needs { std.sys.Env } {
+    match std.os.env_bytes("BTK_NO_REWRITE") {
+        .Some(b) => {
+            let s = b.to_str() catch {
+                std.Malformed { .. } => return false,
+            }
+            s == "1"
+        },
+        .None => false,
+    }
+}
+
+/// Environment-aware wrapper around `rewrite_command`: honors `BTK_NO_REWRITE=1`.
+pub fn rewrite_command_with_env(cmd: str) -> RewriteResult needs { std.sys.Env } {
+    if rewrite_disabled_by_env() {
+        return unchanged(cmd)
+    }
+    rewrite_command(cmd)
 }

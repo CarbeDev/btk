@@ -9,6 +9,13 @@ priv fn write_streams(stdout: [u8], stderr: [u8]) needs { std.sys.Stdio } fails 
     }
 }
 
+priv fn write_raw_line(raw: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    out.push_bytes(raw.view_of())
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         match btk.cli.parse_with_host(std.os.args_bytes()) {
@@ -27,14 +34,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             .Rewrite { raw_command } => {
                 let decoded = raw_command.to_str() catch {
                     std.Malformed { .. } => {
-                        let out = std.bytes.Bytes.with_capacity(raw_command.len() + 1u64)
-                        out.push_bytes(raw_command.view_of())
-                        out.push_byte(10u8)
-                        std.sys.Stdio.write_out(out.view_of())?
+                        write_raw_line(raw_command)?
                         return 0u8
                     },
                 }
-                let res = btk.rewrite.rewrite_command(decoded)
+                let res = btk.rewrite.rewrite_command_with_env(decoded)
                 std.sys.Stdio.write_out("${res.command}\n")?
                 0u8
             },
@@ -44,25 +48,90 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             .Init { options } => {
                 btk.init.run_init(options)?
             },
-            .Passthrough { argv } => {
+            .Stats { options } => {
+                btk.stats.run_stats(options)?
+            },
+            .Passthrough { argv, is_bypass } => {
+                let timer = std.time.Timer.start()
+                let should_record = btk.stats.stats_enabled()
+                let filter_id = if is_bypass { "bypass" } else { "passthrough" }
+                let shape = if should_record {
+                    btk.stats.sanitize_shape_passthrough(is_bypass, argv.view_of())
+                } else {
+                    ""
+                }
                 let exit = btk.execution.run_passthrough(move argv) catch {
                     std.sys.IoError { kind, path } => {
                         let err = std.sys.IoError { kind, path }
                         std.sys.Stdio.write_err_bytes("btk: $err\n")?
-                        return btk.execution.spawn_error_code(err)
+                        let code = btk.execution.spawn_error_code(err)
+                        if should_record {
+                            let rec = btk.stats.make_record(
+                                std.sys.Clock.wall(),
+                                filter_id,
+                                shape,
+                                .Passthrough,
+                                .None,
+                                0u64,
+                                0u64,
+                                code,
+                                timer.elapsed_ms(),
+                            )
+                            btk.stats.record_prepared(rec)
+                        }
+                        return code
                     },
                 }
-                btk.execution.exit_code(exit)
+                let code = btk.execution.exit_code(exit)
+                if should_record {
+                    let rec = btk.stats.make_record(
+                        std.sys.Clock.wall(),
+                        filter_id,
+                        shape,
+                        .Passthrough,
+                        .None,
+                        0u64,
+                        0u64,
+                        code,
+                        timer.elapsed_ms(),
+                    )
+                    btk.stats.record_prepared(rec)
+                }
+                code
             },
             .Filtered { filter, subcommand, subcommand_args, argv } => {
+                let timer = std.time.Timer.start()
+                let should_record = btk.stats.stats_enabled()
+                let filter_id = btk.stats.filter_id_name(filter)
+                let shape = if should_record {
+                    btk.stats.sanitize_shape_filtered(filter, subcommand, subcommand_args.view_of(), argv.view_of())
+                } else {
+                    ""
+                }
                 let cap = btk.execution.run_captured(move argv) catch {
                     std.sys.IoError { kind, path } => {
                         let err = std.sys.IoError { kind, path }
                         std.sys.Stdio.write_err_bytes("btk: $err\n")?
-                        return btk.execution.spawn_error_code(err)
+                        let code = btk.execution.spawn_error_code(err)
+                        if should_record {
+                            let rec = btk.stats.make_record(
+                                std.sys.Clock.wall(),
+                                filter_id,
+                                shape,
+                                .Fallback,
+                                .Some("capture_error"),
+                                0u64,
+                                0u64,
+                                code,
+                                timer.elapsed_ms(),
+                            )
+                            btk.stats.record_prepared(rec)
+                        }
+                        return code
                     },
                 }
                 let exit = cap.exit
+                let raw_bytes = cap.stdout.len() + cap.stderr.len()
                 let input = btk.filters.FilterInput {
                     subcommand,
                     args: subcommand_args,
@@ -70,19 +139,43 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     stderr: cap.stderr,
                     exit,
                 }
+                let emitted_bytes = raw_bytes
+                let outcome = btk.stats.Outcome.Fallback
+                let reason: Option<str> = .None
                 match btk.registry.apply(filter, input) {
                     .Filtered { stdout, stderr } => {
                         if btk.registry.verify_filtered_on_host(filter, input.args.view_of(), stdout.view_of()) {
                             write_streams(stdout.view_of(), stderr.view_of())?
+                            emitted_bytes = stdout.len() + stderr.len()
+                            outcome = .Filtered
                         } else {
                             write_streams(input.stdout.view_of(), input.stderr.view_of())?
+                            outcome = .Fallback
+                            reason = .Some("host_verify_failed")
                         }
                     },
-                    .Passthrough { .. } => {
+                    .Passthrough { reason: r } => {
                         write_streams(input.stdout.view_of(), input.stderr.view_of())?
+                        outcome = .Fallback
+                        reason = .Some(btk.stats.passthrough_reason_name(r))
                     },
                 }
-                btk.execution.exit_code(exit)
+                let code = btk.execution.exit_code(exit)
+                if should_record {
+                    let rec = btk.stats.make_record(
+                        std.sys.Clock.wall(),
+                        filter_id,
+                        shape,
+                        outcome,
+                        reason,
+                        raw_bytes,
+                        emitted_bytes,
+                        code,
+                        timer.elapsed_ms(),
+                    )
+                    btk.stats.record_prepared(rec)
+                }
+                code
             },
         }
     }

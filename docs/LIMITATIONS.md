@@ -117,13 +117,29 @@ columns, passing-test lines, or boilerplate:
 
 - **Output-token reduction is not API cost reduction**: See the methodology
   caveats in [BENCHMARKS.md](BENCHMARKS.md).
-- **No raw history persistence or BTK-specific config file**: BTK stores no raw
-  command or output history and has no BTK-specific configuration file. Opt-in
-  agent hook integration (`btk init`) is idempotent, edits only the explicit
-  agent config file requested (with timestamped `0600` backups and strict JSON
-  validation), and never runs automatically during installation. For Codex CLI,
-  Codex skips untrusted non-managed hooks until reviewed via `/hooks`, and
-  project hooks (`.codex/hooks.json`) load only in trusted projects.
+- **Local sanitized stats and tiny opt-out config**: BTK stores no raw output
+  or full argument history. By default, target command executions append one
+  local sanitized JSONL metadata record (`< 512` bytes, `O_APPEND`) to
+  `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl` (`0700` dir, `0600`
+  file, rotated at 5 MiB to one archive `stats.jsonl.1` using non-blocking
+  `flock` + inode verification; if a concurrent writer holds the rotation lock,
+  rotation defers cleanly to the next write, and in-flight writers finish on
+  the rotated inode without interleaving). Token counts in `btk stats` are
+  byte-based `ceil(bytes / 4)` approximations, not a model tokenizer. Direct
+  passthrough and `btk bypass` inherit `stdout`/`stderr` unbuffered (Invariant
+  9), so their captured/emitted byte counts are recorded as `0`. Symlinked
+  stats directories or files are never followed. Recording can be disabled via
+  `BTK_NO_STATS=1` or `stats = false` in
+  `${XDG_CONFIG_HOME:-$HOME/.config}/btk/config` (missing config means enabled;
+  invalid, unreadable, oversized > 4 KiB, or symlinked config fails safe by
+  disabling recording without affecting commands). See [PRIVACY.md](PRIVACY.md).
+  Opt-in agent hook integration (`btk init`) is idempotent, edits only the
+  explicit agent config file requested (with timestamped `0600` backups and
+  strict JSON validation), and never runs automatically during installation.
+  For Codex CLI, Codex skips untrusted non-managed hooks until reviewed via
+  `/hooks`, and project hooks (`.codex/hooks.json`) load only in trusted
+  projects. Setting `BTK_NO_REWRITE=1` bypasses `btk rewrite` and `btk hook`
+  per session without editing hook configs or disabling `btk <cmd>` filtering.
 - **Conservative shell rewriting (`btk rewrite` / `btk hook`)**: `btk rewrite`
   only rewrites single simple commands and intentionally fails closed on pipes,
   redirections, process/command substitution, active `$VAR` parameter

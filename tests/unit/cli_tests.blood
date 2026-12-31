@@ -26,11 +26,56 @@ test "cli handles empty args, help, version, and does not swallow target flags" 
     assert btk.cli.parse(make_argv(["ls", "--help"])) is .Passthrough { .. }
 }
 
+test "cli parses stats subcommand flags and rejects unknown or conflicting flags" {
+    match btk.cli.parse(make_argv(["stats"])) {
+        .Stats { options } => {
+            assert options.since is .None
+            assert !options.json
+            assert !options.reset
+        },
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["stats", "--since", "7d", "--json"])) {
+        .Stats { options } => {
+            assert options.since == .Some("7d")
+            assert options.json
+            assert !options.reset
+        },
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["stats", "--since=2026-12-01"])) {
+        .Stats { options } => {
+            assert options.since == .Some("2026-12-01")
+            assert !options.json
+            assert !options.reset
+        },
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["stats", "--reset"])) {
+        .Stats { options } => {
+            assert options.since is .None
+            assert !options.json
+            assert options.reset
+        },
+        _ => assert false,
+    }
+
+    assert btk.cli.parse(make_argv(["stats", "--unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--help"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "extra"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--since"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--since", "bogus"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--since", "7d", "--since", "24h"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--reset", "--json"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--reset", "--since", "7d"])) is .UsageError { .. }
+}
+
 test "cli bypass routes directly to passthrough and preserves raw bytes" {
     assert btk.cli.parse(make_argv(["bypass"])) is .UsageError { .. }
 
     match btk.cli.parse(make_argv(["bypass", "git", "status"])) {
-        .Passthrough { argv } => {
+        .Passthrough { argv, is_bypass } => {
+            assert is_bypass
             assert argv.len() == 2u64
             assert argv[0u64].to_str()? == "git"
             assert argv[1u64].to_str()? == "status"
@@ -39,7 +84,8 @@ test "cli bypass routes directly to passthrough and preserves raw bytes" {
     }
 
     match btk.cli.parse(make_argv(["bypass", "--help"])) {
-        .Passthrough { argv } => {
+        .Passthrough { argv, is_bypass } => {
+            assert is_bypass
             assert argv.len() == 1u64
             assert argv[0u64].to_str()? == "--help"
         },
@@ -53,7 +99,8 @@ test "cli bypass routes directly to passthrough and preserves raw bytes" {
     non_utf8.push_byte(255u8)
     raw.push(move non_utf8)
     match btk.cli.parse(move raw) {
-        .Passthrough { argv } => {
+        .Passthrough { argv, is_bypass } => {
+            assert is_bypass
             assert argv.len() == 2u64
             assert argv[1u64].len() == 1u64
             assert argv[1u64].byte(0u64) == 255u8
