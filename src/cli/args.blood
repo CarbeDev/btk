@@ -2,19 +2,28 @@ namespace btk.cli
 
 pub const VERSION_LINE: str = "btk 0.2.0\n"
 
-pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass | test] <command> [args...]\n"
+pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass | test | rewrite | hook | init] <command> [args...]\n"
 
 pub const BYPASS_USAGE: str = "btk: bypass requires a command\nusage: btk bypass <command> [args...]\n"
 
 pub const TEST_USAGE: str = "btk: test requires a command\nusage: btk test <command> [args...]\n"
 
-pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk test <command> [args...]    Run test command (omit recognized passing-test lines)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  git show     (standard commit header + unified diff)\n  git grep     (line-numbered -n repository search)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n  test <cmd>   (fail-closed Cargo / Go / TAP / Node / pytest / Jest / Vitest passing-line filter)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
+pub const REWRITE_USAGE: str = "btk: rewrite requires a single command string\nusage: btk rewrite \"<command string>\"\n"
+
+pub const HOOK_USAGE: str = "btk: hook requires an agent (claude, codex, or antigravity)\nusage: btk hook <claude|codex|antigravity>\n"
+
+pub const INIT_USAGE: str = "usage: btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]\n"
+
+pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk test <command> [args...]    Run test command (omit recognized passing-test lines)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk rewrite \"<command>\"         Conservatively rewrite a shell command to use btk\n  btk hook <claude|codex|antigravity>\n                                  Run built-in PreToolUse hook handler (reads JSON on stdin)\n  btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]\n                                  Install or remove BTK's agent hook configuration\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  git show     (standard commit header + unified diff)\n  git grep     (line-numbered -n repository search)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n  test <cmd>   (fail-closed Cargo / Go / TAP / Node / pytest / Jest / Vitest passing-line filter)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
 
 /// Execution decision produced by CLI argument parsing.
 pub enum Dispatch {
     ShowHelp,
     ShowVersion,
     UsageError { message: str },
+    Rewrite { raw_command: std.bytes.Bytes },
+    Hook { agent: btk.hook.HookAgent },
+    Init { options: btk.init.InitOptions },
     Passthrough { argv: Vec<std.bytes.Bytes> },
     Filtered {
         filter: btk.registry.FilterId,
@@ -132,6 +141,63 @@ priv fn classify_standalone(cmd: str, argv: [std.bytes.Bytes]) -> Option<FilterM
     })
 }
 
+priv fn parse_init_args(argv: [std.bytes.Bytes]) -> Option<btk.init.InitOptions> {
+    let agent: Option<btk.hook.HookAgent> = .None
+    let global = false
+    let dry_run = false
+    let uninstall = false
+    let i: u64 = 1u64
+    while i < argv.len {
+        let tok = match decode_arg(argv[i]) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        if tok == "-g" || tok == "--global" {
+            global = true
+            i += 1u64
+        } else if tok == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if tok == "--uninstall" {
+            uninstall = true
+            i += 1u64
+        } else if tok == "--agent" {
+            if agent is .Some(_) || i + 1u64 >= argv.len {
+                return .None
+            }
+            let val = match decode_arg(argv[i + 1u64]) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            let parsed = match btk.hook.parse_agent(val) {
+                .Some(a) => a,
+                .None => return .None,
+            }
+            agent = .Some(parsed)
+            i += 2u64
+        } else if tok.starts_with("--agent=") {
+            if agent is .Some(_) {
+                return .None
+            }
+            let val = tok[8u64..tok.len()].clone()
+            let parsed = match btk.hook.parse_agent(val) {
+                .Some(a) => a,
+                .None => return .None,
+            }
+            agent = .Some(parsed)
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some(btk.init.InitOptions {
+        agent,
+        global,
+        dry_run,
+        uninstall,
+    })
+}
+
 /// Classifies raw POSIX argv (excluding BTK's own argv[0]) into an execution plan.
 pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
     if argv.is_empty() {
@@ -164,6 +230,33 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
             subcommand: "test",
             subcommand_args: Vec.new(),
             argv: rest,
+        }
+    }
+    if first == "rewrite" {
+        if argv.len() != 2u64 {
+            return .UsageError { message: REWRITE_USAGE }
+        }
+        let copy = std.bytes.Bytes.with_capacity(argv[1u64].len())
+        copy.push_bytes(argv[1u64].view_of())
+        return .Rewrite { raw_command: copy }
+    }
+    if first == "hook" {
+        if argv.len() != 2u64 {
+            return .UsageError { message: HOOK_USAGE }
+        }
+        let name = match decode_arg(argv[1u64]) {
+            .Some(s) => s,
+            .None => return .UsageError { message: HOOK_USAGE },
+        }
+        return match btk.hook.parse_agent(name) {
+            .Some(agent) => .Hook { agent },
+            .None => .UsageError { message: HOOK_USAGE },
+        }
+    }
+    if first == "init" {
+        return match parse_init_args(argv.view_of()) {
+            .Some(options) => .Init { options },
+            .None => .UsageError { message: INIT_USAGE },
         }
     }
     if is_program_name(first, "git") {

@@ -1,0 +1,117 @@
+namespace btk.tests
+
+test "json parses and roundtrips all value types and preserves object key order" {
+    let input = "{\"z\":null,\"b\":true,\"f\":false,\"int\":42,\"neg\":-17,\"flt\":3.14,\"exp\":1e-5,\"arr\":[1,\"two\",{\"k\":\"v\"}],\"empty_obj\":{},\"empty_arr\":[]}"
+    let parsed = match btk.json.parse(input) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert btk.json.to_compact(btk.json.clone_value(parsed)) == input
+
+    let pretty = btk.json.to_pretty(btk.json.clone_value(parsed))
+    let reparsed = match btk.json.parse(pretty) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert reparsed == parsed
+}
+
+test "json handles string escapes, unicode BMP, and surrogate pairs" {
+    let src = "{\"esc\":\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\",\"ctrl\":\"\\u0007\",\"bmp\":\"\\u00e9\",\"emoji\":\"\\ud83d\\ude00\",\"raw\":\"café日本語\"}"
+    let val = match btk.json.parse(src) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match val {
+        .Object { fields } => {
+            assert btk.json.obj_get_str(fields.view_of(), "bmp") == .Some("é")
+            assert btk.json.obj_get_str(fields.view_of(), "emoji") == .Some("😀")
+            assert btk.json.obj_get_str(fields.view_of(), "raw") == .Some("café日本語")
+            let compact = btk.json.to_compact(btk.json.object_val(move fields))
+            assert std.text.contains(compact, "\\u0007")
+            assert std.text.contains(compact, "\\n")
+            let again = match btk.json.parse(compact) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            assert btk.json.to_compact(again) == compact
+        },
+        _ => assert false,
+    }
+}
+
+test "json obj_set preserves key position and obj_remove removes key" {
+    let fields: Vec<btk.json.JsonField> = Vec.new()
+    btk.json.obj_set(mut fields, "first", btk.json.str_val("1"))
+    btk.json.obj_set(mut fields, "second", btk.json.str_val("2"))
+    btk.json.obj_set(mut fields, "third", btk.json.str_val("3"))
+    btk.json.obj_set(mut fields, "second", btk.json.str_val("updated"))
+    assert btk.json.to_compact(btk.json.object_val(move fields)) == "{\"first\":\"1\",\"second\":\"updated\",\"third\":\"3\"}"
+
+    let f2: Vec<btk.json.JsonField> = Vec.new()
+    btk.json.obj_set(mut f2, "a", .Bool { value: true })
+    btk.json.obj_set(mut f2, "b", .Null)
+    assert btk.json.obj_remove(mut f2, "a")
+    assert !btk.json.obj_remove(mut f2, "missing")
+    assert btk.json.to_compact(btk.json.object_val(move f2)) == "{\"b\":null}"
+}
+
+test "json rejects malformed inputs strictly" {
+    let bad: [str] = [
+        "",
+        "   ",
+        "{",
+        "}",
+        "[1,]",
+        "{\"a\":1,}",
+        "{'a':1}",
+        "{a:1}",
+        "{\"a\" 1}",
+        "01",
+        "-",
+        "1.",
+        "1e",
+        "1e+",
+        "NaN",
+        "Infinity",
+        "tru",
+        "fals",
+        "nul",
+        "\"unterminated",
+        "\"raw\nnewline\"",
+        "\"bad\\xescape\"",
+        "\"\\u123\"",
+        "\"\\u123g\"",
+        "\"\\ud83d\"",
+        "\"\\ud83d\\u0041\"",
+        "\"\\ude00\"",
+        "{} trailing",
+        "1 2",
+    ]
+    for s in bad {
+        assert btk.json.parse(s) is .Err(_)
+    }
+
+    // Invalid UTF-8 bytes rejected.
+    let raw_bad: Vec<u8> = Vec.new()
+    raw_bad.push(34u8)
+    raw_bad.push(255u8)
+    raw_bad.push(34u8)
+    assert btk.json.parse_bytes(raw_bad.view_of()) is .Err(_)
+
+    // Excessive nesting depth rejected cleanly.
+    let deep = "${std.text.repeat("[", 140u64)}${std.text.repeat("]", 140u64)}"
+    assert btk.json.parse(deep) is .Err(_)
+}

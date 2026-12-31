@@ -1,0 +1,598 @@
+namespace btk.json
+
+/// Maximum nesting depth permitted by the strict JSON parser.
+pub const MAX_JSON_DEPTH: u64 = 128u64
+
+/// Key/value entry in a JSON object, preserving original insertion order.
+@derive(std.Eq, std.Show)
+pub struct JsonField {
+    pub key: str,
+    pub value: JsonValue,
+}
+
+/// Strict RFC 8259 JSON value preserving object key order and raw number lexemes.
+@derive(std.Eq, std.Show)
+pub enum JsonValue {
+    Null,
+    Bool { value: bool },
+    Number { raw: str },
+    Str { value: str },
+    Array { items: Vec<JsonValue> },
+    Object { fields: Vec<JsonField> },
+}
+
+/// Structured parse error returned when input is not valid RFC 8259 JSON.
+@derive(std.Eq, std.Show)
+pub struct JsonError {
+    pub message: str,
+    pub offset: u64,
+}
+
+priv struct Parser {
+    src: str,
+    pos: u64,
+    depth: u64,
+}
+
+pub fn num_val(raw: str) -> JsonValue {
+    .Number { raw: raw.clone() }
+}
+
+pub fn str_val(value: str) -> JsonValue {
+    .Str { value: value.clone() }
+}
+
+pub fn array_val(move items: Vec<JsonValue>) -> JsonValue {
+    .Array { items }
+}
+
+pub fn object_val(move fields: Vec<JsonField>) -> JsonValue {
+    .Object { fields }
+}
+
+pub fn clone_value(val: JsonValue) -> JsonValue {
+    match val {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { raw } => .Number { raw: raw.clone() },
+        .Str { value } => .Str { value: value.clone() },
+        .Array { items } => {
+            let out: Vec<JsonValue> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(clone_value(items[i]))
+            }
+            .Array { items: out }
+        },
+        .Object { fields } => {
+            let out: Vec<JsonField> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push(JsonField {
+                    key: fields[i].key.clone(),
+                    value: clone_value(fields[i].value),
+                })
+            }
+            .Object { fields: out }
+        },
+    }
+}
+
+pub fn obj_get(fields: [JsonField], key: str) -> Option<JsonValue> {
+    let found: Option<u64> = .None
+    for i in 0u64..fields.len {
+        if fields[i].key == key {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(idx) => .Some(clone_value(fields[idx].value)),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_str(fields: [JsonField], key: str) -> Option<str> {
+    match obj_get(fields, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn obj_has(fields: [JsonField], key: str) -> bool {
+    for i in 0u64..fields.len {
+        if fields[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Sets or updates `key` in `fields`, preserving its existing position if present.
+pub fn obj_set(mut fields: Vec<JsonField>, key: str, move value: JsonValue) {
+    let idx: Option<u64> = .None
+    for i in 0u64..fields.len() {
+        if fields[i].key == key {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .Some(pos) => {
+            let _old = std.Vec.replace(mut fields, pos, JsonField { key: key.clone(), value }) catch {
+                NotFound => return,
+            }
+        },
+        .None => {
+            fields.push(JsonField { key: key.clone(), value })
+        },
+    }
+}
+
+/// Removes all occurrences of `key` from `fields`, returning true if any entry was removed.
+pub fn obj_remove(mut fields: Vec<JsonField>, key: str) -> bool {
+    let removed = false
+    let kept: Vec<JsonField> = Vec.with_capacity(fields.len())
+    for entry in move std.mem.take(mut fields) {
+        if entry.key == key {
+            removed = true
+        } else {
+            kept.push(move entry)
+        }
+    }
+    fields = kept
+    removed
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() && is_ws(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u32())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(10u32 + (b - 'a').to_u32())
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(10u32 + (b - 'A').to_u32())
+    }
+    .None
+}
+
+priv fn parse_hex4(mut p: Parser) -> std.Result<u32, JsonError> {
+    if p.pos + 4u64 > p.src.len() {
+        return .Err(JsonError { message: "truncated unicode escape", offset: p.pos })
+    }
+    let acc: u32 = 0u32
+    for k in 0u64..4u64 {
+        let d = match hex_value(p.src.byte(p.pos + k)) {
+            .Some(v) => v,
+            .None => return .Err(JsonError { message: "invalid hex digit in unicode escape", offset: p.pos + k }),
+        }
+        acc = (acc * 16u32) + d
+    }
+    p.pos += 4u64
+    .Ok(acc)
+}
+
+priv fn parse_string(mut p: Parser) -> std.Result<str, JsonError> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != '"' {
+        return .Err(JsonError { message: "expected '\"'", offset: p.pos })
+    }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == '"' {
+            p.pos += 1u64
+            let decoded = out.into_str() catch {
+                std.Malformed { .. } => {
+                    return .Err(JsonError { message: "invalid UTF-8 in JSON string", offset: p.pos })
+                },
+            }
+            return .Ok(decoded)
+        }
+        if b < 32u8 {
+            return .Err(JsonError { message: "unescaped control character in JSON string", offset: p.pos })
+        }
+        if b == '\\' {
+            p.pos += 1u64
+            if p.pos >= p.src.len() {
+                return .Err(JsonError { message: "unterminated escape in JSON string", offset: p.pos })
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == '"' {
+                out.push_byte('"')
+            } else if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '/' {
+                out.push_byte('/')
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+            } else if esc == 'n' {
+                out.push_byte(10u8)
+            } else if esc == 'r' {
+                out.push_byte(13u8)
+            } else if esc == 't' {
+                out.push_byte(9u8)
+            } else if esc == 'u' {
+                let code = match parse_hex4(mut p) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(e),
+                }
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    if p.pos + 2u64 > p.src.len()
+                        || p.src.byte(p.pos) != '\\'
+                        || p.src.byte(p.pos + 1u64) != 'u'
+                    {
+                        return .Err(JsonError { message: "unpaired high surrogate", offset: p.pos })
+                    }
+                    p.pos += 2u64
+                    let low = match parse_hex4(mut p) {
+                        .Ok(c) => c,
+                        .Err(e) => return .Err(e),
+                    }
+                    if low < 0xDC00u32 || low > 0xDFFFu32 {
+                        return .Err(JsonError { message: "invalid low surrogate", offset: p.pos })
+                    }
+                    let cp = 0x10000u32 + ((code - 0xD800u32) * 1024u32) + (low - 0xDC00u32)
+                    let _n = out.push_scalar(cp)
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    return .Err(JsonError { message: "unexpected low surrogate", offset: p.pos })
+                } else {
+                    let _n = out.push_scalar(code)
+                }
+            } else {
+                return .Err(JsonError { message: "invalid escape sequence", offset: p.pos - 1u64 })
+            }
+            continue
+        }
+        out.push_byte(b)
+        p.pos += 1u64
+    }
+    .Err(JsonError { message: "unterminated JSON string", offset: p.pos })
+}
+
+priv fn parse_number(mut p: Parser) -> std.Result<JsonValue, JsonError> {
+    let start = p.pos
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '-' {
+        p.pos += 1u64
+    }
+    if p.pos >= p.src.len() {
+        return .Err(JsonError { message: "expected digit in number", offset: p.pos })
+    }
+    let first = p.src.byte(p.pos)
+    if first == '0' {
+        p.pos += 1u64
+        if p.pos < p.src.len() {
+            let next = p.src.byte(p.pos)
+            if next >= '0' && next <= '9' {
+                return .Err(JsonError { message: "leading zero in JSON number", offset: p.pos })
+            }
+        }
+    } else if first >= '1' && first <= '9' {
+        p.pos += 1u64
+        while p.pos < p.src.len() && std.text.is_ascii_digit(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        }
+    } else {
+        return .Err(JsonError { message: "invalid JSON number", offset: p.pos })
+    }
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '.' {
+        p.pos += 1u64
+        if p.pos >= p.src.len() || !std.text.is_ascii_digit(p.src.byte(p.pos)) {
+            return .Err(JsonError { message: "expected digit after decimal point", offset: p.pos })
+        }
+        while p.pos < p.src.len() && std.text.is_ascii_digit(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        }
+    }
+    if p.pos < p.src.len() && (p.src.byte(p.pos) == 'e' || p.src.byte(p.pos) == 'E') {
+        p.pos += 1u64
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == '+' || p.src.byte(p.pos) == '-') {
+            p.pos += 1u64
+        }
+        if p.pos >= p.src.len() || !std.text.is_ascii_digit(p.src.byte(p.pos)) {
+            return .Err(JsonError { message: "expected digit in exponent", offset: p.pos })
+        }
+        while p.pos < p.src.len() && std.text.is_ascii_digit(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        }
+    }
+    let raw = p.src[start..p.pos].clone()
+    .Ok(.Number { raw })
+}
+
+priv fn parse_array(mut p: Parser) -> std.Result<JsonValue, JsonError> {
+    if p.depth >= MAX_JSON_DEPTH {
+        return .Err(JsonError { message: "JSON nesting depth exceeded", offset: p.pos })
+    }
+    p.depth += 1u64
+    p.pos += 1u64
+    skip_ws(mut p)
+    let items: Vec<JsonValue> = Vec.new()
+    if p.pos < p.src.len() && p.src.byte(p.pos) == ']' {
+        p.pos += 1u64
+        p.depth -= 1u64
+        return .Ok(.Array { items })
+    }
+    while true {
+        skip_ws(mut p)
+        let val = match parse_value(mut p) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        items.push(move val)
+        skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            return .Err(JsonError { message: "unterminated JSON array", offset: p.pos })
+        }
+        let b = p.src.byte(p.pos)
+        if b == ',' {
+            p.pos += 1u64
+            continue
+        }
+        if b == ']' {
+            p.pos += 1u64
+            p.depth -= 1u64
+            return .Ok(.Array { items })
+        }
+        return .Err(JsonError { message: "expected ',' or ']' in JSON array", offset: p.pos })
+    }
+    .Err(JsonError { message: "unterminated JSON array", offset: p.pos })
+}
+
+priv fn parse_object(mut p: Parser) -> std.Result<JsonValue, JsonError> {
+    if p.depth >= MAX_JSON_DEPTH {
+        return .Err(JsonError { message: "JSON nesting depth exceeded", offset: p.pos })
+    }
+    p.depth += 1u64
+    p.pos += 1u64
+    skip_ws(mut p)
+    let fields: Vec<JsonField> = Vec.new()
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '}' {
+        p.pos += 1u64
+        p.depth -= 1u64
+        return .Ok(.Object { fields })
+    }
+    while true {
+        skip_ws(mut p)
+        let key = match parse_string(mut p) {
+            .Ok(k) => k,
+            .Err(e) => return .Err(e),
+        }
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ':' {
+            return .Err(JsonError { message: "expected ':' after object key", offset: p.pos })
+        }
+        p.pos += 1u64
+        skip_ws(mut p)
+        let val = match parse_value(mut p) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        fields.push(JsonField { key, value: val })
+        skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            return .Err(JsonError { message: "unterminated JSON object", offset: p.pos })
+        }
+        let b = p.src.byte(p.pos)
+        if b == ',' {
+            p.pos += 1u64
+            continue
+        }
+        if b == '}' {
+            p.pos += 1u64
+            p.depth -= 1u64
+            return .Ok(.Object { fields })
+        }
+        return .Err(JsonError { message: "expected ',' or '}' in JSON object", offset: p.pos })
+    }
+    .Err(JsonError { message: "unterminated JSON object", offset: p.pos })
+}
+
+priv fn parse_value(mut p: Parser) -> std.Result<JsonValue, JsonError> {
+    skip_ws(mut p)
+    if p.pos >= p.src.len() {
+        return .Err(JsonError { message: "unexpected end of JSON input", offset: p.pos })
+    }
+    let b = p.src.byte(p.pos)
+    if b == '{' {
+        return parse_object(mut p)
+    }
+    if b == '[' {
+        return parse_array(mut p)
+    }
+    if b == '"' {
+        return match parse_string(mut p) {
+            .Ok(s) => .Ok(.Str { value: s }),
+            .Err(e) => .Err(e),
+        }
+    }
+    if b == 't' {
+        if std.text.matches_at(p.src, p.pos, "true") {
+            p.pos += 4u64
+            return .Ok(.Bool { value: true })
+        }
+        return .Err(JsonError { message: "invalid literal", offset: p.pos })
+    }
+    if b == 'f' {
+        if std.text.matches_at(p.src, p.pos, "false") {
+            p.pos += 5u64
+            return .Ok(.Bool { value: false })
+        }
+        return .Err(JsonError { message: "invalid literal", offset: p.pos })
+    }
+    if b == 'n' {
+        if std.text.matches_at(p.src, p.pos, "null") {
+            p.pos += 4u64
+            return .Ok(.Null)
+        }
+        return .Err(JsonError { message: "invalid literal", offset: p.pos })
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return parse_number(mut p)
+    }
+    .Err(JsonError { message: "unexpected character in JSON", offset: p.pos })
+}
+
+/// Parses a strict RFC 8259 JSON document from a UTF-8 string.
+pub fn parse(src: str) -> std.Result<JsonValue, JsonError> {
+    let p = Parser { src: src.clone(), pos: 0u64, depth: 0u64 }
+    let val = match parse_value(mut p) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    skip_ws(mut p)
+    if p.pos != p.src.len() {
+        return .Err(JsonError { message: "trailing characters after JSON value", offset: p.pos })
+    }
+    .Ok(val)
+}
+
+/// Parses a strict RFC 8259 JSON document from raw UTF-8 bytes.
+pub fn parse_bytes(bytes: [u8]) -> std.Result<JsonValue, JsonError> {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => {
+            return .Err(JsonError { message: "invalid UTF-8 in JSON input", offset: 0u64 })
+        },
+    }
+    parse(text)
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, nibble: u8) {
+    if nibble < 10u8 {
+        out.push_byte('0' + nibble)
+    } else {
+        out.push_byte('a' + (nibble - 10u8))
+    }
+}
+
+priv fn write_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, b / 16u8)
+            push_hex_digit(mut out, b % 16u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, level: u64) {
+    for _i in 0u64..level {
+        out.push_str("  ")
+    }
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, val: JsonValue, pretty: bool, indent: u64) {
+    match val {
+        .Null => out.push_str("null"),
+        .Bool { value } => {
+            if value {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Number { raw } => out.push_str(raw),
+        .Str { value } => write_escaped_str(mut out, value),
+        .Array { items } => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            if pretty {
+                out.push_byte(10u8)
+            }
+            for i in 0u64..items.len() {
+                if pretty {
+                    push_indent(mut out, indent + 1u64)
+                }
+                write_value(mut out, items[i], pretty, indent + 1u64)
+                if i + 1u64 < items.len() {
+                    out.push_byte(',')
+                }
+                if pretty {
+                    out.push_byte(10u8)
+                }
+            }
+            if pretty {
+                push_indent(mut out, indent)
+            }
+            out.push_byte(']')
+        },
+        .Object { fields } => {
+            if fields.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            if pretty {
+                out.push_byte(10u8)
+            }
+            for i in 0u64..fields.len() {
+                if pretty {
+                    push_indent(mut out, indent + 1u64)
+                }
+                write_escaped_str(mut out, fields[i].key)
+                if pretty {
+                    out.push_str(": ")
+                } else {
+                    out.push_byte(':')
+                }
+                write_value(mut out, fields[i].value, pretty, indent + 1u64)
+                if i + 1u64 < fields.len() {
+                    out.push_byte(',')
+                }
+                if pretty {
+                    out.push_byte(10u8)
+                }
+            }
+            if pretty {
+                push_indent(mut out, indent)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Serializes `val` as compact single-line JSON.
+pub fn to_compact(val: JsonValue) -> str {
+    let out = std.bytes.Bytes.new()
+    write_value(mut out, val, false, 0u64)
+    out.into_str_lossy()
+}
+
+/// Serializes `val` as 2-space indented JSON (without trailing newline).
+pub fn to_pretty(val: JsonValue) -> str {
+    let out = std.bytes.Bytes.new()
+    write_value(mut out, val, true, 0u64)
+    out.into_str_lossy()
+}

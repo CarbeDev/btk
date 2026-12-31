@@ -105,6 +105,9 @@ build/btk grep -rn --exclude-dir=.git pattern src
 build/btk rg -n --hidden -g '*.blood' pattern src
 build/btk test cargo test
 build/btk bypass git status
+build/btk rewrite 'git status'
+build/btk hook claude < payload.json
+build/btk init --agent claude --dry-run
 build/btk --help
 build/btk --version
 build/btk printf '%s\n' 'two words; echo INJECTED'
@@ -118,9 +121,39 @@ runs `<cmd>` directly once and filters only strictly recognized passing-test
 lines from plain `stdout` while preserving failures, `stderr`, and the exact
 exit code (both `0` and non-zero).
 
-Missing command input or bare `btk bypass` / `btk test` returns `2`, a missing
-executable returns `127`, and other process errors or unknown status return
-`125`. A signaled child yields `128` plus its signal number. BTK does not proxy
+### Agent hook integration (`btk rewrite`, `btk hook`, `btk init`)
+
+Installing BTK never modifies any agent configuration automatically. To opt in
+to automatic command rewriting for Claude Code, Codex CLI, or Antigravity:
+
+```sh
+btk init --agent claude --dry-run          # preview project .claude/settings.json
+btk init --agent claude                    # install project hook
+btk init --agent codex -g                  # install global Codex hook ($CODEX_HOME or ~/.codex/hooks.json)
+btk init --agent antigravity -g            # install global Antigravity hook (~/.gemini/config/hooks.json)
+btk init                                   # auto-detect agents in project dirs or on PATH
+btk init --agent claude --uninstall        # remove only BTK's hook entry (with timestamped backup)
+```
+
+- **`btk rewrite "<command>"`**: Pure Blood POSIX-like shell lexer that
+  conservatively prepends `btk ` only when the command is a single simple
+  command matching an active BTK filter. Pipes, redirections, process/command
+  substitution, compound chains, subshells, heredocs, leading environment
+  assignments, unsupported flags, and malformed quotes return the original
+  command byte-for-byte unchanged.
+- **`btk hook <claude|codex|antigravity>`**: Built-in `PreToolUse` JSON hook
+  handler reading up to 8 MiB on `stdin`. Always fails closed and exits `0`
+  (empty stdout for Claude/Codex, `{}` for Antigravity) on unchanged commands,
+  malformed JSON, or oversized input so hooks never block an agent.
+- **`btk init`**: Idempotent JSON config updater that preserves all unrelated
+  settings and hooks, writes timestamped backups (`<file>.btk-backup.<YYYYMMDD-HHMMSS>`)
+  before modifying existing files, and refuses to touch files containing
+  invalid JSON or non-object roots.
+
+Missing command input, bare `btk bypass` / `btk test` / `btk rewrite` /
+`btk hook`, or invalid `btk init` flags return `2`, a missing executable
+returns `127`, and other process errors or unknown status return `125`. A
+signaled child yields `128` plus its signal number. BTK does not proxy
 signals sent solely to its PID on passthrough runs.
 
 ## Filter support matrix (M1 + M2)

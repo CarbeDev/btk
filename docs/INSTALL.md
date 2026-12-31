@@ -140,3 +140,40 @@ install -m 0755 build/btk "${HOME}/.local/bin/btk"
 > runs directly on NixOS. To build a portable Linux release tarball with the
 > standard `/lib64/ld-linux-x86-64.so.2` loader and checksums, run
 > `nix-shell --run scripts/package_release.sh`.
+
+## Optional: Configure Agent Hooks (`btk init`)
+
+> [!IMPORTANT]
+> Installing BTK (via GitHub Releases, Homebrew, or source) **never modifies
+> any AI coding agent configuration files** (`~/.claude`, `~/.codex`,
+> `~/.gemini`, or project hook files). Hook integration is strictly opt-in via
+> `btk init`.
+
+Preview or install BTK's `PreToolUse` hook for Claude Code, Codex CLI, or
+Antigravity:
+
+```sh
+# Preview without creating directories or modifying files
+btk init --agent claude --dry-run
+
+# Project-scoped setup (default)
+btk init --agent claude        # .claude/settings.json
+btk init --agent codex         # .codex/hooks.json
+btk init --agent antigravity   # .agents/hooks.json
+
+# User-global setup (-g / --global)
+btk init --agent claude -g       # ~/.claude/settings.json
+btk init --agent codex -g        # $CODEX_HOME/hooks.json or ~/.codex/hooks.json
+btk init --agent antigravity -g  # ~/.gemini/config/hooks.json
+
+# Auto-detect installed agents in project directories or on PATH
+btk init
+
+# Remove only BTK's hook entry (leaving other settings and hooks intact)
+btk init --agent claude --uninstall
+```
+
+When updating an existing JSON config file, `btk init` writes a timestamped
+backup (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`) before modifying the file, and
+refuses to touch files with invalid JSON. For Codex CLI, review and trust the
+hook via `/hooks` (and trust the project workspace for project-level hooks).

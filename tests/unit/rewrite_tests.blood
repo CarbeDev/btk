@@ -1,0 +1,117 @@
+namespace btk.tests
+
+priv fn assert_rewritten(cmd: str, want: str) {
+    let res = btk.rewrite.rewrite_command(cmd)
+    assert res.rewritten
+    assert res.command == want
+}
+
+priv fn assert_unchanged(cmd: str) {
+    let res = btk.rewrite.rewrite_command(cmd)
+    assert !res.rewritten
+    assert res.command == cmd
+}
+
+test "rewrite positive commands match active BTK filters and preserve quoting and spacing" {
+    assert_rewritten("git status", "btk git status")
+    assert_rewritten("git diff", "btk git diff")
+    assert_rewritten("git diff --cached", "btk git diff --cached")
+    assert_rewritten("git log -n 10", "btk git log -n 10")
+    assert_rewritten("git show HEAD", "btk git show HEAD")
+    assert_rewritten("git grep -n \"foo\"", "btk git grep -n \"foo\"")
+    assert_rewritten("ls -la", "btk ls -la")
+    assert_rewritten("find src -type f -name '*.blood'", "btk find src -type f -name '*.blood'")
+    assert_rewritten("find src -type f -name \"*.js\"", "btk find src -type f -name \"*.js\"")
+    assert_rewritten("grep -rn \"foo\" src", "btk grep -rn \"foo\" src")
+    assert_rewritten("grep -rn '\\$$HOME' src", "btk grep -rn '\\$$HOME' src")
+    assert_rewritten("grep -rn '$$FOO' src", "btk grep -rn '$$FOO' src")
+    assert_rewritten("rg -n --hidden \"foo\" src", "btk rg -n --hidden \"foo\" src")
+    assert_rewritten("rg -n \"foo|bar\" src", "btk rg -n \"foo|bar\" src")
+    assert_rewritten("git -C /tmp/repo status", "btk git -C /tmp/repo status")
+    assert_rewritten("  git status", "  btk git status")
+    assert_rewritten("rg -n 'foo$$(bar)' src", "btk rg -n 'foo$$(bar)' src")
+    assert_rewritten("rg -n \"foo\\$$bar\" src", "btk rg -n \"foo\\$$bar\" src")
+    assert_rewritten("rg -n \"a\\\"b\" src", "btk rg -n \"a\\\"b\" src")
+    assert_rewritten("rg -n foo\\|bar src", "btk rg -n foo\\|bar src")
+    assert_rewritten("ls -la \\*.txt", "btk ls -la \\*.txt")
+}
+
+test "rewrite eval regressions remain unchanged" {
+    assert_unchanged("find tests -type f -name '*.test.js' | wc -l")
+    assert_unchanged("grep -rn 'combineFlagAndOptionalValue' lib | wc -l")
+    assert_unchanged("ls -la | wc -l")
+    assert_unchanged("awk 'END {print NR}' < <(find tests -type f -name '*.test.js')")
+}
+
+test "rewrite leaves unsupported flags unchanged" {
+    assert_unchanged("git status --short")
+    assert_unchanged("git status --porcelain")
+    assert_unchanged("git log --oneline")
+    assert_unchanged("git show --stat HEAD")
+    assert_unchanged("git show HEAD:README.md")
+    assert_unchanged("rg --files")
+    assert_unchanged("grep -R foo src")
+    assert_unchanged("find . -exec rm {} \\;")
+}
+
+test "rewrite fails closed on pipes, redirects, chains, subshells, cmd subst, and heredocs" {
+    assert_unchanged("git diff | head")
+    assert_unchanged("git diff |& head")
+    assert_unchanged("git diff > out.patch")
+    assert_unchanged("git diff >> out.patch")
+    assert_unchanged("rg -n foo src > out.txt")
+    assert_unchanged("ls -la 2>&1")
+    assert_unchanged("ls -la 1>out")
+    assert_unchanged("ls -la &>out")
+    assert_unchanged("git status < /dev/null")
+    assert_unchanged("git status <> /tmp/x")
+    assert_unchanged("git status <<< hi")
+    assert_unchanged("git diff >(cat)")
+    assert_unchanged("git status && git diff")
+    assert_unchanged("cd repo; git status")
+    assert_unchanged("git status || true")
+    assert_unchanged("git status &")
+    assert_unchanged("(git status)")
+    assert_unchanged("{ git status; }")
+    assert_unchanged("echo $(git status)")
+    assert_unchanged("git log --author=\"$(whoami)\"")
+    assert_unchanged("git log --format=`date`")
+    assert_unchanged("git log --author=\"`whoami`\"")
+    assert_unchanged("cat <<EOF\nfoo\nEOF")
+    assert_unchanged("git status\ngit diff")
+    assert_unchanged("git status\r\n")
+}
+
+test "rewrite fails closed on leading env vars, existing btk, shell test, malformed quotes, comments, and non-BTK commands" {
+    assert_unchanged("FOO=bar ls -l")
+    assert_unchanged("CLICOLOR_FORCE=1 ls -l")
+    assert_unchanged("LC_ALL=C git status")
+    assert_unchanged("GREP_OPTIONS=-i grep -rn foo src")
+    assert_unchanged("btk git status")
+    assert_unchanged("/usr/local/bin/btk ls -la")
+    assert_unchanged("btk test cargo test")
+    assert_unchanged("btk bypass git status")
+    assert_unchanged("test -f README.md")
+    assert_unchanged("git status \"")
+    assert_unchanged("rg -n 'unterminated")
+    assert_unchanged("ls \\")
+    assert_unchanged("")
+    assert_unchanged("   \t  ")
+    assert_unchanged("# git status")
+    assert_unchanged("git status # trailing comment")
+    assert_unchanged("cat README.md")
+    assert_unchanged("echo \"git status\"")
+    assert_unchanged("python3 -c \"print(1)\"")
+}
+
+test "rewrite fails closed on active parameter expansions and unquoted globs" {
+    assert_unchanged("find . $$ACTION")
+    assert_unchanged("find . $${ACTION}")
+    assert_unchanged("rg -n $$PAT src")
+    assert_unchanged("rg -n \"$$PAT\" src")
+    assert_unchanged("rg -n \"$${PAT}\" src")
+    assert_unchanged("ls -la *.txt")
+    assert_unchanged("find . -name *.js")
+    assert_unchanged("ls -la file?.txt")
+    assert_unchanged("ls -la file[0-9].txt")
+}

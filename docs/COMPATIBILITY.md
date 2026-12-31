@@ -26,6 +26,9 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
 | `grep` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (`-r` dir, `-H`, or 2+ paths) + allowlisted flags (`--exclude-dir`, `--exclude`, `--include`, `-I`) | Stdin/fd paths, missing `-n`, single file without `-H`, `-R`, `-c`/`-l`/`-o`/`-A/-B/-C`, `GREP_OPTIONS`, colon paths, exit `1`/`2` |
 | `rg` | Lossless 1:1 file-header grouping (`path:\n  line:text`) | `-n` + explicit non-stdin path(s) with filename prefix (dir, `-H`, or 2+ paths) + allowlisted flags (`--hidden`/`-.`, `--no-ignore*`, `-s`, `-g`/`-t`/`-T`, `--max-depth`) | Stdin/fd paths, missing `-n`, single file without `-H`, `--json`, `-0`, `--vimgrep`, `-c`/`-l`/`-o`/`-A/-B/-C`, `-L`/`--follow`, `RIPGREP_CONFIG_PATH`, colon paths, exit `1`/`2` |
 | `test <cmd...>` | Signalled passing-line omission (`[btk test: omitted N passing test lines]`) | Plain Cargo, Go `-v`, TAP/Node, pytest `-v`, or Jest/Vitest output (on **both `0` and non-zero** normal exit codes) | Unrecognized format (0 passing lines matched), ANSI escapes, CR/NUL/invalid UTF-8, signaled exit, >8 MiB / >50k lines, non-shrinking |
+| `rewrite "<cmd>"` | Conservative shell-command prefixing (`btk <cmd>`) | Single simple command matching an active BTK filter (supports quotes/escapes) | Any pipe, redirect, process/command substitution, active `$` expansion, unquoted glob (`*`, `?`, `[`), chain, subshell, brace, newline, comment, leading env var, unsupported flag, malformed quote, or existing `btk` |
+| `hook <agent>` | Built-in `PreToolUse` JSON hook (`claude`, `codex`, `antigravity`) | Valid hook JSON for `Bash` / `run_command` whose command rewrites via `btk rewrite` | Unchanged commands, other tool names, invalid/non-object JSON, or stdin > 8 MiB (always exits `0`: empty stdout for Claude/Codex, `{}` for Antigravity) |
+| `init [flags]` | Idempotent JSON hook installer/uninstaller | Valid/new JSON config for `claude`, `codex`, `antigravity` (project or `-g` global) | Invalid JSON or wrong root/container type (refuses modification and exits `1`); existing BTK hook (no-op) |
 | `bypass` | None (always passthrough) | Never | Always executes `<cmd> [args...]` directly with inherited streams |
 | All other commands | None (always passthrough) | Never | Always executes directly with inherited streams |
 
@@ -34,8 +37,9 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
 - `--help` / `-h` and `--version` / `-V` are handled only as the **first**
   argument to `btk`. Target flags such as `btk git --help` or `btk ls --help`
   pass through unchanged.
-- `btk` with no arguments or bare `btk bypass` / `btk test` writes usage to
-  `stderr` and exits `2`.
+- `btk` with no arguments, bare `btk bypass` / `btk test` / `btk rewrite` /
+  `btk hook`, unknown hook agents, or invalid `btk init` flags (including
+  `btk init --help` / `-h`) write usage to `stderr` and exit `2`.
 - **Git global flags before the subcommand**:
   - Supported for filtering: `-C <dir>`, `--no-pager`.
   - Passthrough: `-c <k=v>`, `-p` / `--paginate`, `--git-dir`, `--work-tree`,
@@ -399,3 +403,61 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
   `stderr` and exits `2`.
 - **Test coverage**: `tests/unit/cli_tests.blood`, `scripts/test.sh`, and
   conformance case `bypass-git-status`.
+
+### 10. `rewrite`, `hook`, and `init`
+
+- **`btk rewrite "<command string>"`**:
+  - Lexes a single POSIX-like shell command (supporting single quotes, double
+    quotes with `\"`/`\\`/`\$`/`\`` escapes, and unquoted backslash escapes) and
+    delegates token classification to `btk.cli.parse`.
+  - Prepends `btk ` (preserving leading whitespace and all original quoting and
+    spacing verbatim) only when the command matches an active BTK filter
+    (`git status`, `git diff`, `git log`, `git show`, `git grep -n`, `ls`,
+    `find`, `grep -n`, `rg -n` with allowlisted flags).
+  - Returns the exact original string unchanged on pipes (`|`, `|&`),
+    redirections (`>`, `>>`, `<`, `<<`, `<<<`, `>&`, `<&`, `2>`, `1>`, `&>`,
+    `<>`), process substitution (`<(`, `>(`), command substitution (`$(`, `` ` ``
+    outside single quotes), active `$` parameter expansions (`$VAR`, `${VAR}`,
+    `"$VAR"`), unquoted glob metacharacters (`*`, `?`, `[`), chains/lists/
+    subshells/braces/newlines (`&&`, `||`, `;`, `&`, `(`, `)`, `{`, `}`, `\n`,
+    `\r`), leading environment assignments, comments, control keywords, shell
+    `test`, existing `btk` invocations, unterminated quotes, trailing
+    backslashes, or non-filtered commands/flags.
+  - Exits `0` with `<command>\n` on `stdout`; bare `btk rewrite` or extra
+    arguments exit `2` with usage on `stderr`.
+- **`btk hook <claude|codex|antigravity>`**:
+  - Reads up to 8 MiB of JSON on `stdin` and always exits `0` without blocking
+    the agent (failing closed on invalid/oversized/unmatched input).
+  - `claude`: inspects `tool_name == "Bash"` (if present) and
+    `tool_input.command`; when rewritten, preserves all other `tool_input`
+    fields in `hookSpecificOutput.updatedInput` while omitting
+    `permissionDecision` so normal user approval prompts remain intact.
+    Emits empty `stdout` when unchanged or invalid.
+  - `codex`: inspects `tool_name == "Bash"` (if present) and
+    `tool_input.command`; when rewritten, emits `hookSpecificOutput` with
+    `permissionDecision: "allow"` and `updatedInput: {"command": "<rewritten>"}`.
+    Emits empty `stdout` when unchanged or invalid.
+  - `antigravity`: inspects `toolCall.name == "run_command"` (if present) and
+    `toolCall.args.command` (or fallback `toolCall.args.CommandLine`); when
+    rewritten, emits `{"overwrite":{"<matched_key>":"<rewritten>"}}` (omitting
+    `decision`). Emits `{}` when unchanged or invalid.
+- **`btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]`**:
+  - Project paths (default): `.claude/settings.json`, `.codex/hooks.json`,
+    `.agents/hooks.json`.
+  - Global paths (`-g`/`--global`): `$HOME/.claude/settings.json`,
+    `$CODEX_HOME/hooks.json` (fallback `$HOME/.codex/hooks.json`),
+    `$HOME/.gemini/config/hooks.json`.
+  - Guided default when `--agent` is omitted: auto-detects project dirs
+    (`.claude`, `.codex`, `.agents`) or `PATH` executables (`claude`, `codex`,
+    `agy`); prints guided instructions and exits `0` if none are detected.
+  - Preserves existing unrelated keys and hooks, matches BTK hook entries
+    strictly by matcher (`Bash` / `run_command`), `type: "command"`, and
+    command (`btk hook <agent>`), skips duplicate installs, refuses symlinked
+    config directories/files and non-regular targets, creates exclusive
+    `0600` non-clobbering UTC backups (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`),
+    replaces config files atomically while preserving existing file permissions,
+    and refuses invalid JSON or wrong root types with exit `1`.
+- **Test coverage**: `tests/unit/json_tests.blood`,
+  `tests/unit/rewrite_tests.blood`, `tests/unit/hook_tests.blood`,
+  `tests/unit/init_tests.blood`, `tests/unit/cli_tests.blood`, `scripts/test.sh`,
+  and conformance case `rewrite-hook-init`.

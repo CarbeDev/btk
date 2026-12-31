@@ -1,0 +1,432 @@
+namespace btk.tests
+
+priv fn count_backups(dir: str, prefix: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let n: u64 = 0u64
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "init installs, is idempotent, preserves existing settings, creates backups, and uninstalls for claude" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-claude")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let cfg = "$root/.claude/settings.json"
+
+        // Dry-run does not create directory or file.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: true,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "[dry-run] claude: create")
+        }
+        assert !std.sys.Fs.exists(cfg)?
+        assert !std.sys.Fs.exists("$root/.claude")?
+
+        // Seed existing settings with custom key, PostToolUse, and custom PreToolUse hook.
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        let initial = "{\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"PostToolUse\": [\n      {\n        \"matcher\": \"Write\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo post\"\n          }\n        ]\n      }\n    ],\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Read\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo custom\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+        std.sys.write_text(cfg, initial)?
+
+        // First install updates file and writes 1 timestamped backup matching original bytes.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "claude: updated")
+        }
+        assert count_backups("$root/.claude", "settings.json.btk-backup.")? == 1u64
+        let entries_after = std.sys.Fs.list("$root/.claude")?
+        let verified_backup = false
+        for e in entries_after {
+            if e.name.starts_with("settings.json.btk-backup.") {
+                let bp = "$root/.claude/${e.name}"
+                assert std.sys.Fs.read_text(bp)? == initial
+                let bst = std.sys.Fs.lstat(bp)?
+                assert (bst.mode & 511u16) == 384u16
+                verified_backup = true
+            }
+        }
+        assert verified_backup
+        let after_install = std.sys.Fs.read_text(cfg)?
+        assert std.text.contains(after_install, "\"theme\": \"dark\"")
+        assert std.text.contains(after_install, "\"PostToolUse\"")
+        assert std.text.contains(after_install, "\"echo custom\"")
+        assert std.text.contains(after_install, "\"btk hook claude\"")
+
+        // Second install is idempotent (no duplicate, no extra backup).
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "already configured")
+        }
+        assert count_backups("$root/.claude", "settings.json.btk-backup.")? == 1u64
+        assert std.sys.Fs.read_text(cfg)? == after_install
+
+        // Uninstall removes only BTK hook, preserves custom keys/hooks, and creates a second non-clobbering backup.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: true,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "removed BTK hook")
+        }
+        assert count_backups("$root/.claude", "settings.json.btk-backup.")? == 2u64
+        let after_uninstall = std.sys.Fs.read_text(cfg)?
+        assert std.text.contains(after_uninstall, "\"theme\": \"dark\"")
+        assert std.text.contains(after_uninstall, "\"PostToolUse\"")
+        assert std.text.contains(after_uninstall, "\"echo custom\"")
+        assert !std.text.contains(after_uninstall, "btk hook claude")
+
+        // Second uninstall reports not configured without modifying file or adding backup.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: true,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "not configured")
+        }
+        assert count_backups("$root/.claude", "settings.json.btk-backup.")? == 2u64
+    }
+}
+
+test "init supports codex (project, global, CODEX_HOME) and antigravity schemas" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-multi")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let fake_home = "$root/home"
+        let custom_codex = "$root/custom_codex"
+        let proj = "$root/proj"
+        std.sys.Fs.make_dir_all(proj)?
+
+        let env_map = std.sys.EnvMap.from([
+            ("HOME", fake_home.clone()),
+            ("CODEX_HOME", custom_codex.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // Codex global honors CODEX_HOME and emits trust reminder.
+            provide { std.sys.Stdio.Capture } {
+                let opts = btk.init.InitOptions {
+                    agent: .Some(.Codex),
+                    global: true,
+                    dry_run: false,
+                    uninstall: false,
+                }
+                assert btk.init.run_init_in(opts, proj)? == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert std.text.contains(out, "/hooks")
+            }
+            let codex_text = std.sys.Fs.read_text("$custom_codex/hooks.json")?
+            assert std.text.contains(codex_text, "\"btk hook codex\"")
+            assert std.text.contains(codex_text, "\"BTK command rewrite\"")
+
+            // Antigravity global writes ~/.gemini/config/hooks.json with top-level "btk" key.
+            provide { std.sys.Stdio.Capture } {
+                let opts = btk.init.InitOptions {
+                    agent: .Some(.Antigravity),
+                    global: true,
+                    dry_run: false,
+                    uninstall: false,
+                }
+                assert btk.init.run_init_in(opts, proj)? == 0u8
+            }
+            let agy_path = "$fake_home/.gemini/config/hooks.json"
+            let agy_text = std.sys.Fs.read_text(agy_path)?
+            assert std.text.contains(agy_text, "\"btk\"")
+            assert std.text.contains(agy_text, "\"matcher\": \"run_command\"")
+            assert std.text.contains(agy_text, "\"btk hook antigravity\"")
+            assert std.text.contains(agy_text, "\"timeout\": 5")
+
+            // Uninstall antigravity removes top-level "btk" key cleanly.
+            provide { std.sys.Stdio.Capture } {
+                let opts = btk.init.InitOptions {
+                    agent: .Some(.Antigravity),
+                    global: true,
+                    dry_run: false,
+                    uninstall: true,
+                }
+                assert btk.init.run_init_in(opts, proj)? == 0u8
+            }
+            assert std.sys.Fs.read_text(agy_path)? == "{}\n"
+        }
+
+        // Codex global without CODEX_HOME falls back to $HOME/.codex/hooks.json.
+        let env_no_ch = std.sys.EnvMap.from([("HOME", fake_home.clone())])?
+        provide { std.sys.Env.Fixed(move env_no_ch) } {
+            assert btk.init.config_path_for(.Codex, true, proj) == .Ok("$fake_home/.codex/hooks.json")
+            assert btk.init.config_path_for(.Claude, true, proj) == .Ok("$fake_home/.claude/settings.json")
+            assert btk.init.config_path_for(.Antigravity, true, proj) == .Ok("$fake_home/.gemini/config/hooks.json")
+        }
+    }
+}
+
+test "init refuses invalid JSON or wrong root type without modifying file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-bad")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        let cfg = "$root/.claude/settings.json"
+        let broken = "{ not valid json"
+        std.sys.write_text(cfg, broken)?
+
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "invalid JSON")
+        }
+        assert std.sys.Fs.read_text(cfg)? == broken
+        assert count_backups("$root/.claude", "settings.json.btk-backup.")? == 0u64
+
+        // Non-object root JSON also rejected untouched.
+        std.sys.write_text(cfg, "[]\n")?
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "root JSON value must be an object")
+        }
+        assert std.sys.Fs.read_text(cfg)? == "[]\n"
+    }
+}
+
+test "init guided default auto-detects project agents or prints guidance when none found" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-detect")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+
+        let empty_env = std.sys.EnvMap.empty()
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            // No dirs and empty PATH -> guided message and exit 0.
+            provide { std.sys.Stdio.Capture } {
+                let opts = btk.init.InitOptions {
+                    agent: .None,
+                    global: false,
+                    dry_run: false,
+                    uninstall: false,
+                }
+                assert btk.init.run_init_in(opts, root)? == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert std.text.contains(out, "btk init --agent claude")
+                assert std.text.contains(out, "--uninstall")
+            }
+
+            // Create .agents directory -> auto-detects antigravity and configures .agents/hooks.json.
+            std.sys.Fs.make_dir_all("$root/.agents")?
+            provide { std.sys.Stdio.Capture } {
+                let opts = btk.init.InitOptions {
+                    agent: .None,
+                    global: false,
+                    dry_run: false,
+                    uninstall: false,
+                }
+                assert btk.init.run_init_in(opts, root)? == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert std.text.contains(out, "Detected agents: antigravity")
+            }
+            assert std.sys.Fs.exists("$root/.agents/hooks.json")?
+        }
+
+        // Shared matcher with both custom hook and BTK hook -> uninstall preserves custom hook.
+        let shared = "$root/shared_proj"
+        std.sys.Fs.make_dir_all("$shared/.claude")?
+        let shared_cfg = "$shared/.claude/settings.json"
+        std.sys.write_text(
+            shared_cfg,
+            "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {\"type\": \"command\", \"command\": \"echo keep-me\"},\n          {\"type\": \"command\", \"command\": \"btk hook claude\"}\n        ]\n      }\n    ]\n  }\n}\n",
+        )?
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: true,
+            }
+            assert btk.init.run_init_in(opts, shared)? == 0u8
+        }
+        let shared_after = std.sys.Fs.read_text(shared_cfg)?
+        assert std.text.contains(shared_after, "echo keep-me")
+        assert !std.text.contains(shared_after, "btk hook claude")
+    }
+}
+
+test "init refuses symlinked config dirs, symlinked config files, and non-regular targets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-symlink")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+
+        // 1. Symlinked `.claude` directory pointing outside project.
+        let ext_dir = "$root/external_dir"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let ext_cfg = "$ext_dir/settings.json"
+        let orig = "{\"external\":true}\n"
+        std.sys.write_text(ext_cfg, orig)?
+
+        let proj1 = "$root/proj_symdir"
+        std.sys.Fs.make_dir_all(proj1)?
+        std.sys.Fs.symlink(ext_dir, "$proj1/.claude")?
+
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, proj1)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "symlinked config directory")
+        }
+        assert std.sys.Fs.read_text(ext_cfg)? == orig
+
+        // 2. Symlinked `settings.json` file inside real `.claude` dir.
+        let proj2 = "$root/proj_symfile"
+        std.sys.Fs.make_dir_all("$proj2/.claude")?
+        std.sys.Fs.symlink(ext_cfg, "$proj2/.claude/settings.json")?
+
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, proj2)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "symlinked config file")
+        }
+        assert std.sys.Fs.read_text(ext_cfg)? == orig
+
+        // 3. Non-regular config target (`settings.json` is a directory).
+        let proj3 = "$root/proj_dirfile"
+        std.sys.Fs.make_dir_all("$proj3/.claude/settings.json")?
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, proj3)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "non-regular file")
+        }
+    }
+}
+
+test "init matches matcher, hook type, and command strictly on install and uninstall" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-matcher")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        let cfg = "$root/.claude/settings.json"
+
+        // Existing entries have wrong matcher ("Write") and wrong type ("prompt").
+        let seed = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Write\",\n        \"hooks\": [\n          {\"type\": \"command\", \"command\": \"btk hook claude\"}\n        ]\n      },\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {\"type\": \"prompt\", \"command\": \"btk hook claude\"}\n        ]\n      }\n    ]\n  }\n}\n"
+        std.sys.write_text(cfg, seed)?
+
+        // Install MUST NOT report already configured; it adds the proper Bash/command entry.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "claude: updated")
+        }
+        let after_install = std.sys.Fs.read_text(cfg)?
+        let parsed = match btk.json.parse(after_install) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        match parsed {
+            .Object { fields } => {
+                match btk.json.obj_get(fields.view_of(), "hooks") {
+                    .Some(.Object { fields: hf }) => {
+                        match btk.json.obj_get(hf.view_of(), "PreToolUse") {
+                            .Some(.Array { items }) => assert items.len() == 3u64,
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        // Uninstall removes ONLY the Bash/command BTK entry and preserves Write and prompt entries.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: true,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "removed BTK hook")
+        }
+        let after_uninstall = std.sys.Fs.read_text(cfg)?
+        assert std.text.contains(after_uninstall, "\"matcher\": \"Write\"")
+        assert std.text.contains(after_uninstall, "\"type\": \"prompt\"")
+        let parsed2 = match btk.json.parse(after_uninstall) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        match parsed2 {
+            .Object { fields } => {
+                match btk.json.obj_get(fields.view_of(), "hooks") {
+                    .Some(.Object { fields: hf }) => {
+                        match btk.json.obj_get(hf.view_of(), "PreToolUse") {
+                            .Some(.Array { items }) => assert items.len() == 2u64,
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}

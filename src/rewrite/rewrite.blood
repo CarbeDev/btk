@@ -1,0 +1,270 @@
+namespace btk.rewrite
+
+/// Result of inspecting a shell command string for conservative BTK rewriting.
+@derive(std.Eq, std.Show)
+pub struct RewriteResult {
+    pub rewritten: bool,
+    pub command: str,
+}
+
+priv fn unchanged(cmd: str) -> RewriteResult {
+    RewriteResult {
+        rewritten: false,
+        command: cmd.clone(),
+    }
+}
+
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_shell_operator_byte(b: u8) -> bool {
+    b == '|'
+        || b == '&'
+        || b == ';'
+        || b == '<'
+        || b == '>'
+        || b == '('
+        || b == ')'
+        || b == '{'
+        || b == '}'
+        || b == '`'
+        || b == '$'
+        || b == '*'
+        || b == '?'
+        || b == '['
+}
+
+priv fn is_shell_control_keyword(word: str) -> bool {
+    word == "if"
+        || word == "then"
+        || word == "else"
+        || word == "elif"
+        || word == "fi"
+        || word == "for"
+        || word == "while"
+        || word == "until"
+        || word == "do"
+        || word == "done"
+        || word == "case"
+        || word == "esac"
+        || word == "in"
+        || word == "function"
+        || word == "time"
+        || word == "coproc"
+        || word == "select"
+        || word == "!"
+        || word == "[["
+        || word == "]]"
+        || word == "{"
+        || word == "}"
+}
+
+priv fn is_already_btk_or_internal(prog: str) -> bool {
+    prog == "btk"
+        || prog.ends_with("/btk")
+        || prog == "test"
+        || prog == "bypass"
+        || prog == "rewrite"
+        || prog == "hook"
+        || prog == "init"
+}
+
+priv fn finish_word(mut cur: std.bytes.Bytes, mut words: Vec<str>) -> bool {
+    let owned = std.bytes.Bytes.with_capacity(cur.len())
+    owned.push_bytes(cur.view_of())
+    cur.clear()
+    let s = owned.into_str() catch {
+        std.Malformed { .. } => return false,
+    }
+    words.push(s)
+    true
+}
+
+/// Lexes a single simple POSIX-like shell command into argv tokens.
+/// Returns `.None` on any shell syntax that could alter execution semantics:
+/// pipes, redirections, process/command substitution, active `$` parameter expansions,
+/// unquoted glob metacharacters (`*`, `?`, `[`), compound lists, subshells, braces,
+/// newlines, comments, leading environment assignments, or malformed quoting.
+pub fn lex_simple_command(cmd: str) -> Option<Vec<str>> {
+    let n = cmd.len()
+    if n == 0u64 {
+        return .None
+    }
+    for k in 0u64..n {
+        let ch = cmd.byte(k)
+        if ch == 0u8 || ch == 10u8 || ch == 13u8 {
+            return .None
+        }
+    }
+
+    let words: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let in_word = false
+    let tok0_ident_ok = true
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = cmd.byte(i)
+        if is_horiz_ws(b) {
+            if in_word {
+                if !finish_word(mut cur, mut words) {
+                    return .None
+                }
+                in_word = false
+                tok0_ident_ok = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '#' && !in_word {
+            return .None
+        }
+        if is_shell_operator_byte(b) {
+            return .None
+        }
+        if b == '\\' {
+            if i + 1u64 >= n {
+                return .None
+            }
+            cur.push_byte(cmd.byte(i + 1u64))
+            in_word = true
+            tok0_ident_ok = false
+            i += 2u64
+            continue
+        }
+        if b == '\'' {
+            in_word = true
+            tok0_ident_ok = false
+            i += 1u64
+            let closed = false
+            while i < n {
+                let q = cmd.byte(i)
+                if q == '\'' {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                cur.push_byte(q)
+                i += 1u64
+            }
+            if !closed {
+                return .None
+            }
+            continue
+        }
+        if b == '"' {
+            in_word = true
+            tok0_ident_ok = false
+            i += 1u64
+            let closed = false
+            while i < n {
+                let q = cmd.byte(i)
+                if q == '"' {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                if q == '`' || q == '$' {
+                    return .None
+                }
+                if q == '\\' {
+                    if i + 1u64 >= n {
+                        return .None
+                    }
+                    let nb = cmd.byte(i + 1u64)
+                    if nb == '"' || nb == '\\' || nb == '$' || nb == '`' {
+                        cur.push_byte(nb)
+                    } else {
+                        cur.push_byte('\\')
+                        cur.push_byte(nb)
+                    }
+                    i += 2u64
+                    continue
+                }
+                cur.push_byte(q)
+                i += 1u64
+            }
+            if !closed {
+                return .None
+            }
+            continue
+        }
+        if words.is_empty() && tok0_ident_ok {
+            if b == '=' && cur.len() > 0u64 {
+                return .None
+            }
+            if cur.len() == 0u64 {
+                if !is_ident_start(b) {
+                    tok0_ident_ok = false
+                }
+            } else if !is_ident_cont(b) {
+                tok0_ident_ok = false
+            }
+        }
+        cur.push_byte(b)
+        in_word = true
+        i += 1u64
+    }
+
+    if in_word {
+        if !finish_word(mut cur, mut words) {
+            return .None
+        }
+    }
+    if words.is_empty() {
+        return .None
+    }
+    .Some(words)
+}
+
+priv fn words_to_argv_bytes(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len)
+    for w in words {
+        let b = std.bytes.Bytes.with_capacity(w.len())
+        b.push_str(w)
+        out.push(move b)
+    }
+    out
+}
+
+/// Conservatively decides whether `cmd` should be rewritten to invoke `btk`.
+/// Returns the original command byte-for-byte unchanged whenever any shell ambiguity,
+/// unsupported command/flag, leading env assignment, or existing `btk` prefix is present.
+pub fn rewrite_command(cmd: str) -> RewriteResult {
+    let words = match lex_simple_command(cmd) {
+        .Some(w) => w,
+        .None => return unchanged(cmd),
+    }
+    let first = words[0u64]
+    if is_already_btk_or_internal(first) || is_shell_control_keyword(first) {
+        return unchanged(cmd)
+    }
+    let argv = words_to_argv_bytes(words.view_of())
+    let should_rewrite = match btk.cli.parse(move argv) {
+        .Filtered { filter, .. } => filter != .TestRunner,
+        _ => false,
+    }
+    if !should_rewrite {
+        return unchanged(cmd)
+    }
+
+    let lead: u64 = 0u64
+    while lead < cmd.len() && is_horiz_ws(cmd.byte(lead)) {
+        lead += 1u64
+    }
+    let prefix = cmd[0u64..lead].clone()
+    let rest = cmd[lead..cmd.len()].clone()
+    RewriteResult {
+        rewritten: true,
+        command: "${prefix}btk ${rest}",
+    }
+}
