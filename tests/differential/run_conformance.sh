@@ -1225,7 +1225,7 @@ run_rewrite_hook_init_cases() {
 
     # 2. btk hook claude / codex / antigravity
     out="$(printf '{"tool_name":"Bash","tool_input":{"command":"git status","timeout":1000}}' | "$BTK" hook claude)" || btk_st="FAIL"
-    [[ "$out" == '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git status","timeout":1000}}}' ]] || btk_st="FAIL"
+    [[ "$out" == '{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"btk git status","timeout":1000}}}' ]] || btk_st="FAIL"
     out="$(printf '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | "$BTK" hook codex)" || btk_st="FAIL"
     [[ "$out" == '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git status"}}}' ]] || btk_st="FAIL"
     out="$(printf '{"toolCall":{"name":"run_command","args":{"command":"git status"}}}' | "$BTK" hook antigravity)" || btk_st="FAIL"

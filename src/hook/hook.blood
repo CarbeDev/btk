@@ -42,16 +42,18 @@ pub fn empty_response(agent: HookAgent) -> str {
     }
 }
 
-priv fn make_pretooluse_response(move updated_input: btk.json.JsonValue) -> str {
+priv fn make_pretooluse_response(include_permission_decision: bool, move updated_input: btk.json.JsonValue) -> str {
     let inner: Vec<btk.json.JsonField> = Vec.with_capacity(3u64)
     inner.push(btk.json.JsonField {
         key: "hookEventName",
         value: btk.json.str_val("PreToolUse"),
     })
-    inner.push(btk.json.JsonField {
-        key: "permissionDecision",
-        value: btk.json.str_val("allow"),
-    })
+    if include_permission_decision {
+        inner.push(btk.json.JsonField {
+            key: "permissionDecision",
+            value: btk.json.str_val("allow"),
+        })
+    }
     inner.push(btk.json.JsonField {
         key: "updatedInput",
         value: updated_input,
@@ -65,7 +67,7 @@ priv fn make_pretooluse_response(move updated_input: btk.json.JsonValue) -> str 
     "$encoded\n"
 }
 
-priv fn process_claude_or_codex(fields: [btk.json.JsonField], preserve_tool_input: bool) -> str {
+priv fn process_claude_or_codex(fields: [btk.json.JsonField], is_claude: bool) -> str {
     if btk.json.obj_has(fields, "tool_name") {
         match btk.json.obj_get_str(fields, "tool_name") {
             .Some(name) => {
@@ -88,17 +90,17 @@ priv fn process_claude_or_codex(fields: [btk.json.JsonField], preserve_tool_inpu
     if !res.rewritten {
         return ""
     }
-    if preserve_tool_input {
+    if is_claude {
         let updated = tool_input
         btk.json.obj_set(mut updated, "command", btk.json.str_val(res.command))
-        make_pretooluse_response(btk.json.object_val(move updated))
+        make_pretooluse_response(false, btk.json.object_val(move updated))
     } else {
         let updated: Vec<btk.json.JsonField> = Vec.with_capacity(1u64)
         updated.push(btk.json.JsonField {
             key: "command",
             value: btk.json.str_val(res.command),
         })
-        make_pretooluse_response(btk.json.object_val(move updated))
+        make_pretooluse_response(true, btk.json.object_val(move updated))
     }
 }
 

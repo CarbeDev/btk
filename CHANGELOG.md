@@ -16,21 +16,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`btk rewrite "<command string>"`**: Conservative POSIX-like shell lexer
   that prepends `btk ` only to single simple commands matching an active BTK
   filter while failing closed (returning exact original input) on pipes,
-  redirections, process/command substitution, compound chains, subshells,
-  braces, heredocs, newlines, leading environment assignments, comments,
-  control keywords, shell `test`, unsupported flags, malformed quotes, and
-  existing `btk` invocations.
+  redirections, process/command substitution, active `$` parameter expansions,
+  unquoted globs (`*`, `?`, `[`), compound chains, subshells, braces, heredocs,
+  newlines, leading environment assignments, comments, control keywords, shell
+  `test`, unsupported flags, malformed quotes, and existing `btk` invocations.
 - **`btk hook <claude|codex|antigravity>`**: Built-in fail-closed `PreToolUse`
   hook handler reading bounded `stdin` (8 MiB max) and emitting native rewrite
-  responses for Claude Code (preserving extra `tool_input` fields), Codex CLI,
-  and Antigravity (`command` and `CommandLine` overwrite without `decision`),
-  always exiting `0` on unchanged, invalid, or oversized input.
+  responses for Claude Code (preserving extra `tool_input` fields and omitting
+  `permissionDecision`), Codex CLI (`permissionDecision: "allow"` +
+  `updatedInput.command`), and Antigravity (`command` and `CommandLine`
+  overwrite without `decision`), always exiting `0` on unchanged, invalid, or
+  oversized input.
 - **`btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]`**:
   Opt-in, idempotent agent hook configurator with project/global scopes,
   `$CODEX_HOME` support, guided auto-detection (`.claude`, `.codex`, `.agents`,
-  or `claude`/`codex`/`agy` on `PATH`), strict JSON validation, preservation of
-  unrelated settings and hooks, and non-clobbering UTC timestamped backups
-  (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`).
+  or `claude`/`codex`/`agy` on `PATH`), strict JSON validation, symlink and
+  non-regular target refusal, strict matcher/type/command matching, preservation
+  of unrelated settings and hooks, exclusive `0600` non-clobbering UTC backups
+  (`<path>.btk-backup.<YYYYMMDD-HHMMSS>`), and atomic config replacement.
 
 ## [0.2.0] - 2026-12-31
 

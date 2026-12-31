@@ -53,7 +53,10 @@ test "init installs, is idempotent, preserves existing settings, creates backups
         let verified_backup = false
         for e in entries_after {
             if e.name.starts_with("settings.json.btk-backup.") {
-                assert std.sys.Fs.read_text("$root/.claude/${e.name}")? == initial
+                let bp = "$root/.claude/${e.name}"
+                assert std.sys.Fs.read_text(bp)? == initial
+                let bst = std.sys.Fs.lstat(bp)?
+                assert (bst.mode & 511u16) == 384u16
                 verified_backup = true
             }
         }
@@ -279,5 +282,151 @@ test "init guided default auto-detects project agents or prints guidance when no
         let shared_after = std.sys.Fs.read_text(shared_cfg)?
         assert std.text.contains(shared_after, "echo keep-me")
         assert !std.text.contains(shared_after, "btk hook claude")
+    }
+}
+
+test "init refuses symlinked config dirs, symlinked config files, and non-regular targets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-symlink")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+
+        // 1. Symlinked `.claude` directory pointing outside project.
+        let ext_dir = "$root/external_dir"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let ext_cfg = "$ext_dir/settings.json"
+        let orig = "{\"external\":true}\n"
+        std.sys.write_text(ext_cfg, orig)?
+
+        let proj1 = "$root/proj_symdir"
+        std.sys.Fs.make_dir_all(proj1)?
+        std.sys.Fs.symlink(ext_dir, "$proj1/.claude")?
+
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, proj1)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "symlinked config directory")
+        }
+        assert std.sys.Fs.read_text(ext_cfg)? == orig
+
+        // 2. Symlinked `settings.json` file inside real `.claude` dir.
+        let proj2 = "$root/proj_symfile"
+        std.sys.Fs.make_dir_all("$proj2/.claude")?
+        std.sys.Fs.symlink(ext_cfg, "$proj2/.claude/settings.json")?
+
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, proj2)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "symlinked config file")
+        }
+        assert std.sys.Fs.read_text(ext_cfg)? == orig
+
+        // 3. Non-regular config target (`settings.json` is a directory).
+        let proj3 = "$root/proj_dirfile"
+        std.sys.Fs.make_dir_all("$proj3/.claude/settings.json")?
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, proj3)? == 1u8
+            assert std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "non-regular file")
+        }
+    }
+}
+
+test "init matches matcher, hook type, and command strictly on install and uninstall" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-init-matcher")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        std.sys.Fs.make_dir_all("$root/.claude")?
+        let cfg = "$root/.claude/settings.json"
+
+        // Existing entries have wrong matcher ("Write") and wrong type ("prompt").
+        let seed = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Write\",\n        \"hooks\": [\n          {\"type\": \"command\", \"command\": \"btk hook claude\"}\n        ]\n      },\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {\"type\": \"prompt\", \"command\": \"btk hook claude\"}\n        ]\n      }\n    ]\n  }\n}\n"
+        std.sys.write_text(cfg, seed)?
+
+        // Install MUST NOT report already configured; it adds the proper Bash/command entry.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: false,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "claude: updated")
+        }
+        let after_install = std.sys.Fs.read_text(cfg)?
+        let parsed = match btk.json.parse(after_install) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        match parsed {
+            .Object { fields } => {
+                match btk.json.obj_get(fields.view_of(), "hooks") {
+                    .Some(.Object { fields: hf }) => {
+                        match btk.json.obj_get(hf.view_of(), "PreToolUse") {
+                            .Some(.Array { items }) => assert items.len() == 3u64,
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        // Uninstall removes ONLY the Bash/command BTK entry and preserves Write and prompt entries.
+        provide { std.sys.Stdio.Capture } {
+            let opts = btk.init.InitOptions {
+                agent: .Some(.Claude),
+                global: false,
+                dry_run: false,
+                uninstall: true,
+            }
+            assert btk.init.run_init_in(opts, root)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "removed BTK hook")
+        }
+        let after_uninstall = std.sys.Fs.read_text(cfg)?
+        assert std.text.contains(after_uninstall, "\"matcher\": \"Write\"")
+        assert std.text.contains(after_uninstall, "\"type\": \"prompt\"")
+        let parsed2 = match btk.json.parse(after_uninstall) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        match parsed2 {
+            .Object { fields } => {
+                match btk.json.obj_get(fields.view_of(), "hooks") {
+                    .Some(.Object { fields: hf }) => {
+                        match btk.json.obj_get(hf.view_of(), "PreToolUse") {
+                            .Some(.Array { items }) => assert items.len() == 2u64,
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
     }
 }

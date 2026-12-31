@@ -124,10 +124,11 @@ columns, passing-test lines, or boilerplate:
   runs automatically during installation.
 - **Conservative shell rewriting (`btk rewrite` / `btk hook`)**: `btk rewrite`
   intentionally fails closed on pipes, redirections, process/command
-  substitution, compound chains, subshells, leading environment assignments,
-  multiline commands, and shell `test`, leaving them verbatim so shell
-  semantics are never altered. `btk hook` caps `stdin` reads at 8 MiB and fails
-  closed with exit `0` on invalid or oversized payloads.
+  substitution, active `$` parameter expansions, unquoted globs (`*`, `?`,
+  `[`), compound chains, subshells, leading environment assignments, multiline
+  commands, and shell `test`, leaving them verbatim so shell semantics are
+  never altered. `btk hook` caps `stdin` reads at 8 MiB and fails closed with
+  exit `0` on invalid or oversized payloads.
 - **Narrow command scope**: Only `git status`, `git diff`, `git log`,
   `git show`, `git grep`, `ls`, `find`, `grep`, `rg`, and explicit
   `btk test <cmd...>` have filters; all other commands pass through directly.

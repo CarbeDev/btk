@@ -37,6 +37,10 @@ priv fn is_shell_operator_byte(b: u8) -> bool {
         || b == '{'
         || b == '}'
         || b == '`'
+        || b == '$'
+        || b == '*'
+        || b == '?'
+        || b == '['
 }
 
 priv fn is_shell_control_keyword(word: str) -> bool {
@@ -87,8 +91,9 @@ priv fn finish_word(mut cur: std.bytes.Bytes, mut words: Vec<str>) -> bool {
 
 /// Lexes a single simple POSIX-like shell command into argv tokens.
 /// Returns `.None` on any shell syntax that could alter execution semantics:
-/// pipes, redirections, process/command substitution, compound lists, subshells,
-/// braces, newlines, comments, leading environment assignments, or malformed quoting.
+/// pipes, redirections, process/command substitution, active `$` parameter expansions,
+/// unquoted glob metacharacters (`*`, `?`, `[`), compound lists, subshells, braces,
+/// newlines, comments, leading environment assignments, or malformed quoting.
 pub fn lex_simple_command(cmd: str) -> Option<Vec<str>> {
     let n = cmd.len()
     if n == 0u64 {
@@ -124,9 +129,6 @@ pub fn lex_simple_command(cmd: str) -> Option<Vec<str>> {
             return .None
         }
         if is_shell_operator_byte(b) {
-            return .None
-        }
-        if b == '$' && i + 1u64 < n && cmd.byte(i + 1u64) == '(' {
             return .None
         }
         if b == '\\' {
@@ -171,10 +173,7 @@ pub fn lex_simple_command(cmd: str) -> Option<Vec<str>> {
                     closed = true
                     break
                 }
-                if q == '`' {
-                    return .None
-                }
-                if q == '$' && i + 1u64 < n && cmd.byte(i + 1u64) == '(' {
+                if q == '`' || q == '$' {
                     return .None
                 }
                 if q == '\\' {

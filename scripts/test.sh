@@ -695,7 +695,11 @@ for unchanged_cmd in \
     "CLICOLOR_FORCE=1 ls -l" \
     "git diff > out.patch" \
     "btk git status" \
-    'git status "'
+    'git status "' \
+    'find . $ACTION' \
+    'rg -n "$PAT" src' \
+    'ls -la *.txt' \
+    'find . -name *.js'
 do
     expect_status 0 rewrite "$unchanged_cmd"
     printf '%s\n' "$unchanged_cmd" | cmp - "$tmp/out" || fail_line "$LINENO"
@@ -708,7 +712,7 @@ rc=0
 printf '{"tool_name":"Bash","tool_input":{"command":"git status","description":"status"}}\n' \
     | build/btk hook claude >"$tmp/out" 2>"$tmp/err" || rc=$?
 [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
-printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"btk git status","description":"status"}}}\n' \
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"btk git status","description":"status"}}}\n' \
     | cmp - "$tmp/out" || fail_line "$LINENO"
 
 rc=0
@@ -772,11 +776,17 @@ rc=0
 mkdir -p "$init_proj/.claude"
 printf '{\n  "customKey": 123,\n  "hooks": {\n    "PreToolUse": [\n      {"matcher": "Read", "hooks": [{"type": "command", "command": "echo keep"}]}\n    ]\n  }\n}\n' \
     >"$init_proj/.claude/settings.json"
+chmod 0644 "$init_proj/.claude/settings.json"
 (cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent claude) >"$tmp/out" 2>"$tmp/err"
 grep -qF '"btk hook claude"' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
 grep -qF '"customKey": 123' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
 grep -qF '"echo keep"' "$init_proj/.claude/settings.json" || fail_line "$LINENO"
 [[ "$(find "$init_proj/.claude" -maxdepth 1 -name 'settings.json.btk-backup.*' | wc -l | tr -d ' ')" -eq 1 ]] || fail_line "$LINENO"
+# Verify config mode preserved (0644) and backup created with 0600.
+if [[ "$HOST_OS" == "Linux" ]]; then
+    [[ "$(stat -c '%a' "$init_proj/.claude/settings.json")" == "644" ]] || fail_line "$LINENO"
+    [[ "$(stat -c '%a' "$init_proj/.claude"/settings.json.btk-backup.*)" == "600" ]] || fail_line "$LINENO"
+fi
 
 (cd "$init_proj" && HOME="$init_home" "$btk_bin" init --agent claude) >"$tmp/out" 2>"$tmp/err"
 grep -qF 'already configured' "$tmp/out" || fail_line "$LINENO"
@@ -812,7 +822,25 @@ init_path_proj="$tmp/init_path_proj"
 mkdir -p "$init_path_proj"
 (cd "$init_path_proj" && HOME="$init_home" PATH="$init_fake_bin" "$btk_bin" init --dry-run) >"$tmp/out" 2>"$tmp/err"
 grep -qF 'Detected agents: claude (PATH: claude)' "$tmp/out" || fail_line "$LINENO"
-echo 'PASS btk init (guided default, dry-run, install, idempotency, backups, uninstall, global/CODEX_HOME, invalid JSON refusal, PATH detection)'
+
+# Symlinked config directory and symlinked config file are refused without touching external target.
+init_ext="$tmp/init_ext"
+mkdir -p "$init_ext"
+printf '{"external":true}\n' >"$init_ext/settings.json"
+init_sym_dir="$tmp/init_sym_dir"
+init_sym_file="$tmp/init_sym_file"
+mkdir -p "$init_sym_dir" "$init_sym_file/.claude"
+ln -s "$init_ext" "$init_sym_dir/.claude"
+ln -s "$init_ext/settings.json" "$init_sym_file/.claude/settings.json"
+rc=0
+(cd "$init_sym_dir" && HOME="$init_home" "$btk_bin" init --agent claude) >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 1 && -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{"external":true}\n' | cmp - "$init_ext/settings.json" || fail_line "$LINENO"
+rc=0
+(cd "$init_sym_file" && HOME="$init_home" "$btk_bin" init --agent claude) >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 1 && -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{"external":true}\n' | cmp - "$init_ext/settings.json" || fail_line "$LINENO"
+echo 'PASS btk init (guided default, dry-run, install, idempotency, backups, uninstall, global/CODEX_HOME, invalid JSON refusal, PATH detection, symlink refusal)'
 
 tests/differential/run_conformance.sh
 

@@ -1,5 +1,11 @@
 namespace btk.init
 
+/// Maximum config file size accepted by `btk init` (16 MiB).
+priv const MAX_CONFIG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum exclusive backup collision retries within a single second.
+priv const MAX_BACKUP_ATTEMPTS: u64 = 10_000u64
+
 /// Parsed CLI options for `btk init`.
 @derive(std.Eq, std.Show, Copy)
 pub struct InitOptions {
@@ -43,16 +49,6 @@ priv fn join_path(base: str, rel: str) -> str {
     }
 }
 
-priv fn parent_dir(path: str) -> Option<str> {
-    let idx = std.text.rfind(path, "/") catch {
-        NotFound => return .None,
-    }
-    if idx == 0u64 {
-        return .Some("/")
-    }
-    .Some(path[0u64..idx].clone())
-}
-
 priv fn env_str_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
     match std.os.env_bytes(name) {
         .Some(b) => {
@@ -68,8 +64,8 @@ priv fn env_str_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
-priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+priv fn real_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
         std.sys.IoError { .. } => return false,
     }
     st.kind is .Dir
@@ -109,40 +105,226 @@ priv fn command_on_path(bin: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-/// Resolves the target JSON configuration path for `agent` in project or global scope.
-pub fn config_path_for(agent: btk.hook.HookAgent, global: bool, project_dir: str) -> std.Result<str, str> needs { std.sys.Env } {
+/// Resolves the ordered list of agent config directories to validate and create.
+priv fn config_dirs_for(
+    agent: btk.hook.HookAgent,
+    global: bool,
+    project_dir: str,
+) -> std.Result<Vec<str>, str> needs { std.sys.Env } {
+    let dirs: Vec<str> = Vec.with_capacity(2u64)
     if !global {
-        return match agent {
-            .Claude => .Ok(join_path(project_dir, ".claude/settings.json")),
-            .Codex => .Ok(join_path(project_dir, ".codex/hooks.json")),
-            .Antigravity => .Ok(join_path(project_dir, ".agents/hooks.json")),
+        match agent {
+            .Claude => dirs.push(join_path(project_dir, ".claude")),
+            .Codex => dirs.push(join_path(project_dir, ".codex")),
+            .Antigravity => dirs.push(join_path(project_dir, ".agents")),
         }
+        return .Ok(dirs)
     }
     match agent {
         .Codex => {
             if env_str_non_empty("CODEX_HOME") is .Some(codex_home) {
-                return .Ok(join_path(codex_home, "hooks.json"))
+                dirs.push(strip_trailing_slashes(codex_home))
+                return .Ok(dirs)
             }
             let home = match env_str_non_empty("HOME") {
                 .Some(h) => h,
                 .None => return .Err("btk init: HOME environment variable is not set"),
             }
-            .Ok(join_path(home, ".codex/hooks.json"))
+            dirs.push(join_path(home, ".codex"))
+            .Ok(dirs)
         },
         .Claude => {
             let home = match env_str_non_empty("HOME") {
                 .Some(h) => h,
                 .None => return .Err("btk init: HOME environment variable is not set"),
             }
-            .Ok(join_path(home, ".claude/settings.json"))
+            dirs.push(join_path(home, ".claude"))
+            .Ok(dirs)
         },
         .Antigravity => {
             let home = match env_str_non_empty("HOME") {
                 .Some(h) => h,
                 .None => return .Err("btk init: HOME environment variable is not set"),
             }
-            .Ok(join_path(home, ".gemini/config/hooks.json"))
+            dirs.push(join_path(home, ".gemini"))
+            dirs.push(join_path(home, ".gemini/config"))
+            .Ok(dirs)
         },
+    }
+}
+
+/// Resolves the target JSON configuration path for `agent` in project or global scope.
+pub fn config_path_for(agent: btk.hook.HookAgent, global: bool, project_dir: str) -> std.Result<str, str> needs { std.sys.Env } {
+    let dirs = match config_dirs_for(agent, global, project_dir) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg),
+    }
+    let last_dir = dirs[dirs.len() - 1u64]
+    match agent {
+        .Claude => .Ok(join_path(last_dir, "settings.json")),
+        .Codex => .Ok(join_path(last_dir, "hooks.json")),
+        .Antigravity => .Ok(join_path(last_dir, "hooks.json")),
+    }
+}
+
+/// Validates with `lstat` that no existing agent config directory is a symlink or non-directory.
+priv fn validate_config_dirs(dirs: [str]) -> std.Result<(), str> needs { std.sys.Fs } {
+    for d in dirs {
+        let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(d)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        }
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Err("btk init: refusing to use symlinked config directory '$d'")
+                }
+                if !(st.kind is .Dir) {
+                    return .Err("btk init: config directory path '$d' is not a directory")
+                }
+            },
+            .Err(err) => {
+                if err.kind is .NotFound {
+                    continue
+                }
+                return .Err("btk init: failed to inspect config directory '$d': $err")
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Ensures every agent config directory exists as a real (non-symlink) directory.
+priv fn ensure_config_dirs(dirs: [str]) -> std.Result<(), str> needs { std.sys.Fs } {
+    match validate_config_dirs(dirs) {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    for d in dirs {
+        let mk_res: std.Result<(), std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(d)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        }
+        match mk_res {
+            .Ok(()) => {},
+            .Err(err) => return .Err("btk init: failed to create directory '$d': $err"),
+        }
+    }
+    validate_config_dirs(dirs)
+}
+
+/// Checks target config path with `lstat`: refuses symlinks and non-regular files (e.g. dirs, FIFOs).
+/// Returns `.Ok(true)` if a regular file exists, `.Ok(false)` if missing.
+priv fn inspect_config_file(path: str) -> std.Result<bool, str> needs { std.sys.Fs } {
+    let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+    }
+    match st_res {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Err("btk init: refusing to modify symlinked config file '$path'")
+            }
+            if !(st.kind is .File) {
+                return .Err("btk init: refusing to modify non-regular file '$path'")
+            }
+            .Ok(true)
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Ok(false)
+            }
+            .Err("btk init: failed to inspect '$path': $err")
+        },
+    }
+}
+
+priv fn close_fd_best_effort(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reads an existing regular file without following symlinks and without blocking on FIFOs.
+priv fn read_regular_file_nofollow(path: str) -> std.Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let open_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+    }
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(err) => return .Err("btk init: failed to open '$path': $err"),
+    }
+    let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+    }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                let _closed = close_fd_best_effort(move fd)
+                return .Err("btk init: refusing to read non-regular file '$path'")
+            }
+            if st.len > MAX_CONFIG_BYTES {
+                let _closed = close_fd_best_effort(move fd)
+                return .Err("btk init: refusing to modify '$path': file exceeds 16 MiB limit")
+            }
+        },
+        .Err(err) => {
+            let _closed = close_fd_best_effort(move fd)
+            return .Err("btk init: failed to stat '$path': $err")
+        },
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let rd_res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_some(fd, mut buf)?)
+        } catch {
+            std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+        }
+        match rd_res {
+            .Ok(n) => {
+                if buf.len() > MAX_CONFIG_BYTES {
+                    let _closed = close_fd_best_effort(move fd)
+                    return .Err("btk init: refusing to modify '$path': file exceeds 16 MiB limit")
+                }
+                if n == 0u64 {
+                    break
+                }
+            },
+            .Err(err) => {
+                let _closed = close_fd_best_effort(move fd)
+                return .Err("btk init: failed to read '$path': $err")
+            },
+        }
+    }
+    let _closed = close_fd_best_effort(move fd)
+    .Ok(buf.into_vec())
+}
+
+priv fn expected_matcher(agent: btk.hook.HookAgent) -> str {
+    match agent {
+        .Claude => "Bash",
+        .Codex => "Bash",
+        .Antigravity => "run_command",
     }
 }
 
@@ -195,9 +377,23 @@ priv fn make_antigravity_entry() -> btk.json.JsonValue {
     btk.json.object_val(move entry)
 }
 
+priv fn entry_matcher_matches(fields: [btk.json.JsonField], want_matcher: str) -> bool {
+    match btk.json.obj_get_str(fields, "matcher") {
+        .Some(m) => m == want_matcher,
+        .None => false,
+    }
+}
+
 priv fn hook_obj_matches(val: btk.json.JsonValue, target_cmd: str) -> bool {
     match val {
         .Object { fields } => {
+            let type_ok = match btk.json.obj_get_str(fields.view_of(), "type") {
+                .Some(t) => t == "command",
+                .None => false,
+            }
+            if !type_ok {
+                return false
+            }
             match btk.json.obj_get_str(fields.view_of(), "command") {
                 .Some(c) => c == target_cmd,
                 .None => false,
@@ -207,10 +403,13 @@ priv fn hook_obj_matches(val: btk.json.JsonValue, target_cmd: str) -> bool {
     }
 }
 
-priv fn pretooluse_has_btk(items: [btk.json.JsonValue], target_cmd: str) -> bool {
+priv fn pretooluse_has_btk(items: [btk.json.JsonValue], want_matcher: str, target_cmd: str) -> bool {
     for i in 0u64..items.len {
         match items[i] {
             .Object { fields } => {
+                if !entry_matcher_matches(fields.view_of(), want_matcher) {
+                    continue
+                }
                 match btk.json.obj_get(fields.view_of(), "hooks") {
                     .Some(.Array { items: hooks_items }) => {
                         for k in 0u64..hooks_items.len() {
@@ -228,13 +427,22 @@ priv fn pretooluse_has_btk(items: [btk.json.JsonValue], target_cmd: str) -> bool
     false
 }
 
-/// Removes matching BTK hook entries from a `PreToolUse` array, returning `(new_items, changed)`.
-priv fn remove_btk_from_pretooluse(items: [btk.json.JsonValue], target_cmd: str) -> (Vec<btk.json.JsonValue>, bool) {
+/// Removes matching BTK hook entries (matching expected matcher, `type == "command"`,
+/// and exact hook command) from a `PreToolUse` array, returning `(new_items, changed)`.
+priv fn remove_btk_from_pretooluse(
+    items: [btk.json.JsonValue],
+    want_matcher: str,
+    target_cmd: str,
+) -> (Vec<btk.json.JsonValue>, bool) {
     let out: Vec<btk.json.JsonValue> = Vec.with_capacity(items.len)
     let changed = false
     for i in 0u64..items.len {
         match items[i] {
             .Object { fields } => {
+                if !entry_matcher_matches(fields.view_of(), want_matcher) {
+                    out.push(btk.json.clone_value(items[i]))
+                    continue
+                }
                 match btk.json.obj_get(fields.view_of(), "hooks") {
                     .Some(.Array { items: hooks_items }) => {
                         let kept_hooks: Vec<btk.json.JsonValue> = Vec.with_capacity(hooks_items.len())
@@ -277,6 +485,7 @@ priv fn plan_hooks_install(
     move root_fields: Vec<btk.json.JsonField>,
     existed: bool,
 ) -> std.Result<PlanOutcome, str> {
+    let want_matcher = expected_matcher(agent)
     let target_cmd = expected_hook_command(agent)
     let container_key = match agent {
         .Antigravity => "btk",
@@ -295,7 +504,7 @@ priv fn plan_hooks_install(
         .None => Vec.new(),
     }
 
-    if pretooluse_has_btk(pre_items.view_of(), target_cmd) {
+    if pretooluse_has_btk(pre_items.view_of(), want_matcher, target_cmd) {
         return .Ok(.AlreadyConfigured)
     }
 
@@ -320,6 +529,7 @@ priv fn plan_hooks_uninstall(
     agent: btk.hook.HookAgent,
     move root_fields: Vec<btk.json.JsonField>,
 ) -> std.Result<PlanOutcome, str> {
+    let want_matcher = expected_matcher(agent)
     let target_cmd = expected_hook_command(agent)
     let container_key = match agent {
         .Antigravity => "btk",
@@ -338,7 +548,7 @@ priv fn plan_hooks_uninstall(
         .None => return .Ok(.NotConfigured),
     }
 
-    let (new_pre, changed) = remove_btk_from_pretooluse(pre_items.view_of(), target_cmd)
+    let (new_pre, changed) = remove_btk_from_pretooluse(pre_items.view_of(), want_matcher, target_cmd)
     if !changed {
         return .Ok(.NotConfigured)
     }
@@ -388,21 +598,88 @@ priv fn utc_timestamp_stamp() -> str needs { std.sys.Clock } {
     "$yr$mo$dy-$hr$mi$sc"
 }
 
-priv fn choose_backup_path(target: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+/// Creates a backup file exclusively (`O_WRONLY | O_CREAT | O_EXCL`, mode `0600`),
+/// retrying with `.1`, `.2`, ... ONLY on `EEXIST`, and writes the original bytes.
+priv fn write_exclusive_backup(
+    target: str,
+    bytes: [u8],
+) -> std.Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
     let ts = utc_timestamp_stamp()
     let base = "$target.btk-backup.$ts"
-    if !std.sys.Fs.exists(base)? {
-        return base
-    }
-    let seq: u64 = 1u64
-    while true {
-        let cand = "$base.$seq"
-        if !std.sys.Fs.exists(cand)? {
-            return cand
+    let seq: u64 = 0u64
+    while seq < MAX_BACKUP_ATTEMPTS {
+        let cand = if seq == 0u64 { base.clone() } else { "$base.$seq" }
+        let os_cand = std.path.OsPath.from_str(cand)
+        let open_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(os_cand, .CreateNew, 384u32)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
         }
-        seq += 1u64
+        match open_res {
+            .Ok(fd) => {
+                let write_res: std.Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, .Ordered)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+                }
+                let close_res: std.Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+                }
+                match write_res {
+                    .Err(err) => {
+                        let _removed = remove_best_effort(cand)
+                        return .Err("btk init: failed to write backup '$cand': $err")
+                    },
+                    .Ok(()) => {},
+                }
+                match close_res {
+                    .Err(err) => {
+                        let _removed = remove_best_effort(cand)
+                        return .Err("btk init: failed to close backup '$cand': $err")
+                    },
+                    .Ok(()) => return .Ok(cand),
+                }
+            },
+            .Err(err) => {
+                if err.kind is .Exists {
+                    seq += 1u64
+                    continue
+                }
+                return .Err("btk init: failed to create backup '$cand': $err")
+            },
+        }
     }
-    base
+    .Err("btk init: exhausted backup filename attempts for '$target'")
+}
+
+/// Atomically writes `content` to `path` via Blood's exclusive temp-file + `fchmod` + `fsync` + `rename`
+/// (`std.sys.Fs.write` -> `std.os.save_atomic`), after verifying config dirs and target are non-symlinks.
+priv fn write_config_atomic(
+    dirs: [str],
+    path: str,
+    content: str,
+) -> std.Result<(), str> needs { std.sys.Fs } {
+    match validate_config_dirs(dirs) {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    match inspect_config_file(path) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let out_bytes = btk.filters.str_to_bytes(content)
+    std.sys.Fs.write(path, out_bytes) catch {
+        std.sys.IoError { kind, path: ep } => {
+            let err = std.sys.IoError { kind, path: ep }
+            return .Err("btk init: failed to write '$path': $err")
+        },
+    }
+    .Ok(())
 }
 
 priv fn write_codex_note(global: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -418,27 +695,33 @@ priv fn apply_single_agent(
     opts: InitOptions,
     project_dir: str,
 ) -> std.Result<(), str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dirs = match config_dirs_for(agent, opts.global, project_dir) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg),
+    }
     let path = match config_path_for(agent, opts.global, project_dir) {
         .Ok(p) => p,
         .Err(msg) => return .Err(msg),
     }
     let name = btk.hook.agent_name(agent)
-    let existed = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { kind, path: ep } => {
-            let err = std.sys.IoError { kind, path: ep }
-            return .Err("btk init: failed to inspect '$path': $err")
-        },
+
+    // Reject symlinked config directories and symlinked/non-regular target files before reading or writing.
+    match validate_config_dirs(dirs.view_of()) {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let existed = match inspect_config_file(path) {
+        .Ok(e) => e,
+        .Err(msg) => return .Err(msg),
     }
 
     let orig_bytes: Vec<u8> = Vec.new()
     let root_fields: Vec<btk.json.JsonField> = Vec.new()
 
     if existed {
-        orig_bytes = std.sys.Fs.read(path) catch {
-            std.sys.IoError { kind, path: ep } => {
-                let err = std.sys.IoError { kind, path: ep }
-                return .Err("btk init: failed to read '$path': $err")
-            },
+        orig_bytes = match read_regular_file_nofollow(path) {
+            .Ok(b) => b,
+            .Err(msg) => return .Err(msg),
         }
         let parsed = match btk.json.parse_bytes(orig_bytes.view_of()) {
             .Ok(v) => v,
@@ -503,22 +786,13 @@ priv fn apply_single_agent(
                 }
                 return .Ok(())
             }
-            if parent_dir(path) is .Some(dir) {
-                if dir != "." {
-                    std.sys.Fs.make_dir_all(dir) catch {
-                        std.sys.IoError { kind, path: ep } => {
-                            let err = std.sys.IoError { kind, path: ep }
-                            return .Err("btk init: failed to create directory '$dir': $err")
-                        },
-                    }
-                }
+            match ensure_config_dirs(dirs.view_of()) {
+                .Ok(()) => {},
+                .Err(msg) => return .Err(msg),
             }
-            let out_bytes = btk.filters.str_to_bytes(content)
-            std.sys.Fs.write(path, out_bytes) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to write '$path': $err")
-                },
+            match write_config_atomic(dirs.view_of(), path, content) {
+                .Ok(()) => {},
+                .Err(msg) => return .Err(msg),
             }
             std.sys.Stdio.write_out("$name: created $path\n")?
             if agent is .Codex {
@@ -534,24 +808,13 @@ priv fn apply_single_agent(
                 }
                 return .Ok(())
             }
-            let backup_path = choose_backup_path(path) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to choose backup path for '$path': $err")
-                },
+            let backup_path = match write_exclusive_backup(path, orig_bytes.view_of()) {
+                .Ok(bp) => bp,
+                .Err(msg) => return .Err(msg),
             }
-            std.sys.Fs.write(backup_path, orig_bytes) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to write backup '$backup_path': $err")
-                },
-            }
-            let out_bytes = btk.filters.str_to_bytes(content)
-            std.sys.Fs.write(path, out_bytes) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to write '$path': $err")
-                },
+            match write_config_atomic(dirs.view_of(), path, content) {
+                .Ok(()) => {},
+                .Err(msg) => return .Err(msg),
             }
             std.sys.Stdio.write_out("$name: updated $path (backup: $backup_path)\n")?
             if agent is .Codex {
@@ -564,24 +827,13 @@ priv fn apply_single_agent(
                 std.sys.Stdio.write_out("[dry-run] $name: remove BTK hook from $path\n")?
                 return .Ok(())
             }
-            let backup_path = choose_backup_path(path) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to choose backup path for '$path': $err")
-                },
+            let backup_path = match write_exclusive_backup(path, orig_bytes.view_of()) {
+                .Ok(bp) => bp,
+                .Err(msg) => return .Err(msg),
             }
-            std.sys.Fs.write(backup_path, orig_bytes) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to write backup '$backup_path': $err")
-                },
-            }
-            let out_bytes = btk.filters.str_to_bytes(content)
-            std.sys.Fs.write(path, out_bytes) catch {
-                std.sys.IoError { kind, path: ep } => {
-                    let err = std.sys.IoError { kind, path: ep }
-                    return .Err("btk init: failed to write '$path': $err")
-                },
+            match write_config_atomic(dirs.view_of(), path, content) {
+                .Ok(()) => {},
+                .Err(msg) => return .Err(msg),
             }
             std.sys.Stdio.write_out("$name: removed BTK hook from $path (backup: $backup_path)\n")?
             .Ok(())
@@ -592,7 +844,7 @@ priv fn apply_single_agent(
 priv fn detect_agents(project_dir: str) -> Vec<DetectedAgent> needs { std.sys.Env, std.sys.Fs } {
     let found: Vec<DetectedAgent> = Vec.new()
 
-    let has_claude_dir = dir_exists(join_path(project_dir, ".claude"))
+    let has_claude_dir = real_dir_exists(join_path(project_dir, ".claude"))
     let has_claude_bin = command_on_path("claude")
     if has_claude_dir && has_claude_bin {
         found.push(DetectedAgent { agent: .Claude, reason: "project .claude/ and PATH" })
@@ -602,7 +854,7 @@ priv fn detect_agents(project_dir: str) -> Vec<DetectedAgent> needs { std.sys.En
         found.push(DetectedAgent { agent: .Claude, reason: "PATH: claude" })
     }
 
-    let has_codex_dir = dir_exists(join_path(project_dir, ".codex"))
+    let has_codex_dir = real_dir_exists(join_path(project_dir, ".codex"))
     let has_codex_bin = command_on_path("codex")
     if has_codex_dir && has_codex_bin {
         found.push(DetectedAgent { agent: .Codex, reason: "project .codex/ and PATH" })
@@ -612,7 +864,7 @@ priv fn detect_agents(project_dir: str) -> Vec<DetectedAgent> needs { std.sys.En
         found.push(DetectedAgent { agent: .Codex, reason: "PATH: codex" })
     }
 
-    let has_agy_dir = dir_exists(join_path(project_dir, ".agents"))
+    let has_agy_dir = real_dir_exists(join_path(project_dir, ".agents"))
     let has_agy_bin = command_on_path("agy")
     if has_agy_dir && has_agy_bin {
         found.push(DetectedAgent { agent: .Antigravity, reason: "project .agents/ and PATH" })

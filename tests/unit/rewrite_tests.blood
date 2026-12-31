@@ -21,7 +21,10 @@ test "rewrite positive commands match active BTK filters and preserve quoting an
     assert_rewritten("git grep -n \"foo\"", "btk git grep -n \"foo\"")
     assert_rewritten("ls -la", "btk ls -la")
     assert_rewritten("find src -type f -name '*.blood'", "btk find src -type f -name '*.blood'")
+    assert_rewritten("find src -type f -name \"*.js\"", "btk find src -type f -name \"*.js\"")
     assert_rewritten("grep -rn \"foo\" src", "btk grep -rn \"foo\" src")
+    assert_rewritten("grep -rn '\\$$HOME' src", "btk grep -rn '\\$$HOME' src")
+    assert_rewritten("grep -rn '$$FOO' src", "btk grep -rn '$$FOO' src")
     assert_rewritten("rg -n --hidden \"foo\" src", "btk rg -n --hidden \"foo\" src")
     assert_rewritten("rg -n \"foo|bar\" src", "btk rg -n \"foo|bar\" src")
     assert_rewritten("git -C /tmp/repo status", "btk git -C /tmp/repo status")
@@ -30,6 +33,7 @@ test "rewrite positive commands match active BTK filters and preserve quoting an
     assert_rewritten("rg -n \"foo\\$$bar\" src", "btk rg -n \"foo\\$$bar\" src")
     assert_rewritten("rg -n \"a\\\"b\" src", "btk rg -n \"a\\\"b\" src")
     assert_rewritten("rg -n foo\\|bar src", "btk rg -n foo\\|bar src")
+    assert_rewritten("ls -la \\*.txt", "btk ls -la \\*.txt")
 }
 
 test "rewrite eval regressions remain unchanged" {
@@ -98,4 +102,16 @@ test "rewrite fails closed on leading env vars, existing btk, shell test, malfor
     assert_unchanged("cat README.md")
     assert_unchanged("echo \"git status\"")
     assert_unchanged("python3 -c \"print(1)\"")
+}
+
+test "rewrite fails closed on active parameter expansions and unquoted globs" {
+    assert_unchanged("find . $$ACTION")
+    assert_unchanged("find . $${ACTION}")
+    assert_unchanged("rg -n $$PAT src")
+    assert_unchanged("rg -n \"$$PAT\" src")
+    assert_unchanged("rg -n \"$${PAT}\" src")
+    assert_unchanged("ls -la *.txt")
+    assert_unchanged("find . -name *.js")
+    assert_unchanged("ls -la file?.txt")
+    assert_unchanged("ls -la file[0-9].txt")
 }
