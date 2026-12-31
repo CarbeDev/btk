@@ -12,7 +12,7 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 5u64 * 1024u64 * 1024u64
 /// Maximum bounded retries when acquiring `stats.lock` non-blockingly so recording never hangs
 /// a command if another process holds the lock indefinitely.
 priv const LOCK_FAST_SPINS: u64 = 5u64
-priv const LOCK_SLEEP_ATTEMPTS: u64 = 100u64
+priv const LOCK_SLEEP_ATTEMPTS: u64 = 40u64
 
 /// Safety cap when reading a single stats file (16 MiB).
 pub const MAX_READ_STATS_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64

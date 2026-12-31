@@ -160,6 +160,7 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
     let recognized = false
     let has_entries = false
     let in_rebase = false
+    let is_unborn = false
     let expect_diverged_counts = false
 
     for line in lines {
@@ -191,7 +192,15 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
             out.push_line("clean")
             continue
         }
-        if line == "nothing to commit (create/copy files and use \"git add\" to track)" || line == "nothing to commit" {
+        if line == "nothing to commit (create/copy files and use \"git add\" to track)" {
+            recognized = true
+            out.push_line("clean (no commits yet)")
+            continue
+        }
+        if line == "nothing to commit" {
+            if !is_unborn {
+                return .Passthrough { reason: .UnsupportedFormat }
+            }
             recognized = true
             out.push_line("clean (no commits yet)")
             continue
@@ -271,6 +280,7 @@ pub fn filter_status(input: btk.filters.FilterInput) -> btk.filters.FilterOutcom
         }
         if line == "No commits yet" || line == "Initial commit" {
             recognized = true
+            is_unborn = true
             out.push_line(line)
             continue
         }
