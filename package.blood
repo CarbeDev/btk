@@ -1,1 +1,1 @@
-Package { name: "btk", entry: "btk.main" }
+Package { name: "btk", entry: "btk.main", ffi: Ffi {} }

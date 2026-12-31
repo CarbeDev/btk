@@ -63,16 +63,48 @@ test "hook antigravity rewrites command and CommandLine, omits decision, and ret
 }
 
 test "hook run_hook reads stdin via Stdio layer and always exits 0" {
-    provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}")
-        let rc = btk.hook.run_hook(.Claude)?
-        assert rc == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"command\":\"btk git status\"}}}\n"
+    let empty_env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move empty_env) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}")
+            let rc = btk.hook.run_hook(.Claude)?
+            assert rc == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"command\":\"btk git status\"}}}\n"
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{malformed")
+            let rc = btk.hook.run_hook(.Antigravity)?
+            assert rc == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+        }
     }
-    provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text("{malformed")
-        let rc = btk.hook.run_hook(.Antigravity)?
-        assert rc == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+}
+
+test "hook run_hook honors BTK_NO_REWRITE=1 for claude, codex, and antigravity" {
+    let disabled_env = std.sys.EnvMap.from([("BTK_NO_REWRITE", "1")])?
+    provide { std.sys.Env.Fixed(move disabled_env) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}")
+            assert btk.hook.run_hook(.Claude)? == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git diff\"}}")
+            assert btk.hook.run_hook(.Codex)? == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"command\":\"git status\"}}}")
+            assert btk.hook.run_hook(.Antigravity)? == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+        }
+    }
+    let zero_env = std.sys.EnvMap.from([("BTK_NO_REWRITE", "0")])?
+    provide { std.sys.Env.Fixed(move zero_env) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}")
+            assert btk.hook.run_hook(.Claude)? == 0u8
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text()?, "btk git status")
+        }
     }
 }

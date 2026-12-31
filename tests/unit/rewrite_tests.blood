@@ -115,3 +115,19 @@ test "rewrite fails closed on active parameter expansions and unquoted globs" {
     assert_unchanged("ls -la file?.txt")
     assert_unchanged("ls -la file[0-9].txt")
 }
+
+test "rewrite honors BTK_NO_REWRITE=1 env bypass" {
+    let disabled = std.sys.EnvMap.from([("BTK_NO_REWRITE", "1")])?
+    provide { std.sys.Env.Fixed(move disabled) } {
+        let res = btk.rewrite.rewrite_command_with_env("git status")
+        assert !res.rewritten
+        assert res.command == "git status"
+    }
+    let enabled = std.sys.EnvMap.from([("BTK_NO_REWRITE", "0")])?
+    provide { std.sys.Env.Fixed(move enabled) } {
+        let res = btk.rewrite.rewrite_command_with_env("git status")
+        assert res.rewritten
+        assert res.command == "btk git status"
+    }
+    assert_unchanged("stats --json")
+}

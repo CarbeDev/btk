@@ -5,6 +5,45 @@ All notable changes to BTK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`btk stats [--since <duration|date>] [--json]` and `btk stats --reset`**:
+  Local-only sanitized compression statistics stored as compact `< 512`-byte
+  JSONL records under `${XDG_DATA_HOME:-$HOME/.local/share}/btk/stats.jsonl`
+  (`0700` directory, `0600` file, single `O_APPEND | O_NOFOLLOW` write for
+  concurrent-agent safety, strict 5 MiB rotation to a single `stats.jsonl.1`
+  archive that stops recording if rotation cannot safely reclaim space,
+  absolute-only XDG/HOME resolution and canonical `--reset` path checks,
+  symlink refusal, `SIGXFSZ`/`SIGPIPE`-safe writes with signal restoration, and
+  silent non-interference on storage errors). Records UTC timestamp, filter id,
+  strictly allowlisted sanitized command shape (flag values, paths, patterns,
+  URLs, and credentials stripped; unknown flags/commands store filter id only),
+  captured/emitted bytes, approximate `ceil(bytes / 4)` tokens, outcome
+  (`filtered`/`fallback`/`passthrough` + fallback reason category), exit code,
+  and duration in ms. Reports totals, per-filter breakdown, fallback/passthrough
+  rate, and separate expansion metrics (Invariant 12). Never records `btk
+  rewrite`, `btk hook`, `btk init`, `btk stats`, `--help`, or `--version`.
+- **Stats opt-out and config (`BTK_NO_STATS=1` and `btk/config`)**: Disable
+  recording per session via `BTK_NO_STATS=1` or persistently via
+  `stats = false` in `${XDG_CONFIG_HOME:-$HOME/.config}/btk/config` (missing
+  config means enabled; invalid, unreadable, oversized, or symlinked config
+  fails safe by disabling recording without breaking commands).
+- **Per-session hook rewrite bypass (`BTK_NO_REWRITE=1`)**: Causes `btk rewrite`
+  and `btk hook <claude|codex|antigravity>` to return commands unchanged for
+  benchmarking or debugging without editing hook configs or affecting explicit
+  `btk <command>` filtering.
+- **Privacy documentation (`docs/PRIVACY.md`)**: Documents the exact JSONL
+  record schema, storage paths, rotation/concurrency assumptions, opt-out
+  controls, and `btk stats --reset` scope.
+
+### Changed
+
+- Updated Invariant 10 in `AGENTS.md` to permit local sanitized stats metadata
+  under the XDG data directory with opt-out and bounded rotation while still
+  forbidding raw command output and full argument history.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

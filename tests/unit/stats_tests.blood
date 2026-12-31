@@ -1,0 +1,581 @@
+namespace btk.tests
+
+priv fn stats_word(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn stats_argv(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len)
+    for w in words {
+        out.push(stats_word(w))
+    }
+    out
+}
+
+test "stats sanitization uses strict per-family allowlists and prevents flag/value privacy leaks" {
+    // Filtered git log with author email, grep secret, and pathspec.
+    let log_argv = stats_argv([
+        "git", "-C", "/home/alice/private-repo", "log",
+        "-n", "10", "--author=alice@corp.internal", "--grep", "API_SECRET_TOKEN_123",
+        "--", "src/secrets/keys.pem",
+    ])
+    let log_sub_args: Vec<str> = Vec.new()
+    log_sub_args.push("-n")
+    log_sub_args.push("10")
+    log_sub_args.push("--author=alice@corp.internal")
+    log_sub_args.push("--grep")
+    log_sub_args.push("API_SECRET_TOKEN_123")
+    log_sub_args.push("--")
+    log_sub_args.push("src/secrets/keys.pem")
+    let log_shape = btk.stats.sanitize_shape_filtered(.GitLog, "log", log_sub_args.view_of(), log_argv.view_of())
+    assert log_shape == "git -C <val> log -n <val> --author=<val> --grep <val> -- <arg>"
+    assert !std.text.contains(log_shape, "alice")
+    assert !std.text.contains(log_shape, "API_SECRET")
+    assert !std.text.contains(log_shape, "keys.pem")
+
+    // Filtered rg with attached -g glob and secret pattern and absolute path.
+    let rg_argv = stats_argv(["rg", "-n", "--hidden", "-g*.env", "ghp_1234567890abcdef", "/srv/prod/secrets"])
+    let rg_sub: Vec<str> = Vec.new()
+    rg_sub.push("-n")
+    rg_sub.push("--hidden")
+    rg_sub.push("-g*.env")
+    rg_sub.push("ghp_1234567890abcdef")
+    rg_sub.push("/srv/prod/secrets")
+    let rg_shape = btk.stats.sanitize_shape_filtered(.SearchRg, "rg", rg_sub.view_of(), rg_argv.view_of())
+    assert rg_shape == "rg -n --hidden -g <val> <arg>"
+    assert !std.text.contains(rg_shape, "ghp_")
+    assert !std.text.contains(rg_shape, ".env")
+    assert !std.text.contains(rg_shape, "/srv/prod")
+
+    // Filtered grep with bundled -neSECRET_KEY.
+    let grep_argv = stats_argv(["grep", "-neSK_LIVE_999", "a.txt", "b.txt"])
+    let grep_sub: Vec<str> = Vec.new()
+    grep_sub.push("-neSK_LIVE_999")
+    grep_sub.push("a.txt")
+    grep_sub.push("b.txt")
+    let grep_shape = btk.stats.sanitize_shape_filtered(.SearchGrep, "grep", grep_sub.view_of(), grep_argv.view_of())
+    assert grep_shape == "grep -n -e <val> <arg>"
+    assert !std.text.contains(grep_shape, "SK_LIVE")
+
+    // Filtered find with paths and glob values.
+    let find_argv = stats_argv(["find", "/home/alice/secret", "-type", "f", "-name", "*token*"])
+    let find_sub: Vec<str> = Vec.new()
+    find_sub.push("/home/alice/secret")
+    find_sub.push("-type")
+    find_sub.push("f")
+    find_sub.push("-name")
+    find_sub.push("*token*")
+    let find_shape = btk.stats.sanitize_shape_filtered(.SystemFind, "find", find_sub.view_of(), find_argv.view_of())
+    assert find_shape == "find <arg> -type <val> -name <val>"
+    assert !std.text.contains(find_shape, "token")
+    assert !std.text.contains(find_shape, "alice")
+
+    // Regression: unknown short/value flags `-I`, `-S`, `-G`, attached short values, and unknown
+    // long flags MUST NEVER leak the next token or flag name (drop to filter id).
+    let ls_i_canary = stats_argv(["ls", "-I", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, ls_i_canary.view_of()) == "passthrough"
+    assert btk.stats.sanitize_shape_passthrough(true, ls_i_canary.view_of()) == "bypass"
+
+    let ls_i_attached = stats_argv(["ls", "-Isecret_pattern"])
+    assert btk.stats.sanitize_shape_passthrough(false, ls_i_attached.view_of()) == "passthrough"
+
+    let git_log_s_canary = stats_argv(["git", "log", "-S", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, git_log_s_canary.view_of()) == "passthrough"
+
+    let git_log_s_attached = stats_argv(["git", "log", "-Ssecret_canary"])
+    assert btk.stats.sanitize_shape_passthrough(false, git_log_s_attached.view_of()) == "passthrough"
+
+    let git_log_g_canary = stats_argv(["git", "log", "-G", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, git_log_g_canary.view_of()) == "passthrough"
+
+    let unknown_long_status = stats_argv(["git", "status", "--privatecanary"])
+    assert btk.stats.sanitize_shape_passthrough(false, unknown_long_status.view_of()) == "passthrough"
+
+    let unknown_long_rg = stats_argv(["rg", "-n", "--privatecanary", "src"])
+    assert btk.stats.sanitize_shape_passthrough(false, unknown_long_rg.view_of()) == "passthrough"
+
+    let unknown_long_eq = stats_argv(["git", "diff", "--privatecanary=123"])
+    assert btk.stats.sanitize_shape_passthrough(false, unknown_long_eq.view_of()) == "passthrough"
+
+    // Non-BTK git subcommands (e.g. git push, git clone) always drop to filter id.
+    let push_argv = stats_argv([
+        "git", "-c", "http.extraheader=Authorization: Bearer secret_jwt",
+        "push", "--force", "https://user:superpass@github.com/org/private.git", "main",
+    ])
+    assert btk.stats.sanitize_shape_passthrough(false, push_argv.view_of()) == "passthrough"
+
+    let clone_argv = stats_argv(["git", "clone", "-pMySecretPass", "https://user:pass@example.com/r.git"])
+    assert btk.stats.sanitize_shape_passthrough(false, clone_argv.view_of()) == "passthrough"
+
+    // Allowlisted passthrough/bypass git subcommand keeps only allowlisted flags and placeholders.
+    let passthrough_status = stats_argv(["git", "-c", "color.ui=always", "status", "--porcelain=v2", "secret/file"])
+    assert btk.stats.sanitize_shape_passthrough(false, passthrough_status.view_of()) == "git -c <val> status --porcelain=<val> <arg>"
+
+    let bypass_ls = stats_argv(["ls", "-la", "/home/alice/private"])
+    assert btk.stats.sanitize_shape_passthrough(true, bypass_ls.view_of()) == "bypass ls -la <arg>"
+
+    // Passthrough unknown command with credentials/URL -> only filter id!
+    let curl_argv = stats_argv([
+        "curl", "-u", "admin:hunter2", "-H", "Authorization: Bearer sk-secret",
+        "https://user:pass@api.internal/v1/keys?token=abc",
+    ])
+    assert btk.stats.sanitize_shape_passthrough(false, curl_argv.view_of()) == "passthrough"
+    assert btk.stats.sanitize_shape_passthrough(true, curl_argv.view_of()) == "bypass"
+
+    // Test runner: allowlisted runner + allowlisted flags retain safe shape; unknown flags drop to "test".
+    let cargo_ok = stats_argv(["cargo", "test", "--package", "secret-svc", "--lib"])
+    assert btk.stats.sanitize_shape_test(cargo_ok.view_of()) == "test cargo test --package <val> --lib"
+
+    let cargo_unknown_flag = stats_argv(["cargo", "test", "--token=ghp_123"])
+    assert btk.stats.sanitize_shape_test(cargo_unknown_flag.view_of()) == "test"
+
+    let custom_test = stats_argv(["./scripts/run_secret_prod_tests.sh", "--key=sk-999"])
+    assert btk.stats.sanitize_shape_test(custom_test.view_of()) == "test"
+
+    // Non-UTF-8 bytes in argv fail closed to filter id.
+    let raw_non_utf8: Vec<std.bytes.Bytes> = Vec.new()
+    raw_non_utf8.push(stats_word("git"))
+    raw_non_utf8.push(stats_word("status"))
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(255u8)
+    raw_non_utf8.push(move bad)
+    assert btk.stats.sanitize_shape_passthrough(false, raw_non_utf8.view_of()) == "passthrough"
+}
+
+test "stats record formatting, token approximation, size limit, and strict parsing" {
+    assert btk.stats.approx_tokens(0u64) == 0u64
+    assert btk.stats.approx_tokens(1u64) == 1u64
+    assert btk.stats.approx_tokens(4u64) == 1u64
+    assert btk.stats.approx_tokens(5u64) == 2u64
+    assert btk.stats.approx_tokens(100u64) == 25u64
+    assert btk.stats.approx_tokens(101u64) == 26u64
+
+    let ts = std.time.parse_rfc3339("2026-12-31T12:34:56Z")?
+    let rec = btk.stats.make_record(
+        ts,
+        "git-diff",
+        "git diff --cached <arg>",
+        .Filtered,
+        .None,
+        1000u64,
+        250u64,
+        0u8,
+        12u64,
+    )
+    let line = btk.stats.format_record_jsonl(rec)
+    assert line.len() < btk.stats.MAX_RECORD_LINE_BYTES
+    assert line.ends_with("\n")
+    let trimmed = line[0u64..(line.len() - 1u64)].clone()
+    let parsed = match btk.stats.parse_record_jsonl(trimmed) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert parsed == rec
+
+    // Fallback record with reason round-trips cleanly.
+    let fb = btk.stats.make_record(
+        ts,
+        "rg",
+        "rg -n <arg>",
+        .Fallback,
+        .Some("non_zero_exit"),
+        40u64,
+        40u64,
+        1u8,
+        3u64,
+    )
+    let fb_line = btk.stats.format_record_jsonl(fb)
+    assert fb_line.len() < btk.stats.MAX_RECORD_LINE_BYTES
+    let fb_parsed = match btk.stats.parse_record_jsonl(fb_line[0u64..(fb_line.len() - 1u64)].clone()) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert fb_parsed == fb
+
+    // Oversized synthetic shape falls back to filter id so line always stays <= 512 bytes.
+    let huge = std.bytes.Bytes.with_capacity(600u64)
+    for _i in 0u64..600u64 {
+        huge.push_byte('a')
+    }
+    let big_rec = btk.stats.make_record(
+        ts,
+        "git-status",
+        huge.into_str_lossy(),
+        .Filtered,
+        .None,
+        500u64,
+        100u64,
+        0u8,
+        1u64,
+    )
+    let big_line = btk.stats.format_record_jsonl(big_rec)
+    assert big_line.len() <= btk.stats.MAX_RECORD_LINE_BYTES
+    assert std.text.contains(big_line, "\"shape\":\"git-status\"")
+
+    // Corrupt / truncated / invalid lines return .None.
+    assert btk.stats.parse_record_jsonl("") is .None
+    assert btk.stats.parse_record_jsonl("{truncated") is .None
+    assert btk.stats.parse_record_jsonl("[]") is .None
+    assert btk.stats.parse_record_jsonl("{\"ts\":\"bad\",\"filter\":\"rg\",\"outcome\":\"filtered\",\"raw_bytes\":1,\"emitted_bytes\":1,\"exit\":0,\"duration_ms\":1}") is .None
+    assert btk.stats.parse_record_jsonl("{\"ts\":\"2026-12-31T00:00:00Z\",\"filter\":\"rg\",\"outcome\":\"bogus\",\"raw_bytes\":1,\"emitted_bytes\":1,\"exit\":0,\"duration_ms\":1}") is .None
+    assert btk.stats.parse_record_jsonl("{\"ts\":\"2026-12-31T00:00:00Z\",\"filter\":\"rg\",\"outcome\":\"filtered\",\"raw_bytes\":-5,\"emitted_bytes\":1,\"exit\":0,\"duration_ms\":1}") is .None
+    assert btk.stats.parse_record_jsonl("{\"ts\":\"2026-12-31T00:00:00Z\",\"filter\":\"rg\",\"outcome\":\"filtered\",\"raw_bytes\":10,\"emitted_bytes\":5,\"exit\":300,\"duration_ms\":1}") is .None
+}
+
+test "stats aggregation, breakdown ordering, and invariant 12 expansion reporting" {
+    let ts = std.time.parse_rfc3339("2026-12-31T12:00:00Z")?
+    let recs: Vec<btk.stats.StatsRecord> = Vec.new()
+    recs.push(btk.stats.make_record(ts, "git-diff", "git diff", .Filtered, .None, 1000u64, 250u64, 0u8, 10u64))
+    recs.push(btk.stats.make_record(ts, "git-diff", "git diff", .Fallback, .Some("empty_output"), 0u64, 0u64, 0u8, 2u64))
+    recs.push(btk.stats.make_record(ts, "rg", "rg -n <arg>", .Filtered, .None, 400u64, 100u64, 0u8, 5u64))
+    recs.push(btk.stats.make_record(ts, "passthrough", "passthrough", .Passthrough, .None, 0u64, 0u64, 0u8, 1u64))
+
+    let summary = btk.stats.aggregate(recs.view_of(), 2u64)
+    assert summary.invocations == 4u64
+    assert summary.filtered == 2u64
+    assert summary.fallback == 1u64
+    assert summary.passthrough == 1u64
+    assert summary.fallback_passthrough_pct_tenths == 500u64
+    assert summary.raw_bytes == 1400u64
+    assert summary.emitted_bytes == 350u64
+    assert summary.bytes_saved == 1050u64
+    assert summary.saved_pct_tenths == 750u64
+    assert summary.bytes_expanded == 0u64
+    assert summary.raw_tokens == 350u64
+    assert summary.emitted_tokens == 88u64
+    assert summary.tokens_saved == 262u64
+    assert summary.tokens_expanded == 0u64
+    assert summary.corrupt_lines_skipped == 2u64
+    assert summary.by_filter.len() == 3u64
+    assert summary.by_filter[0u64].filter == "git-diff"
+    assert summary.by_filter[1u64].filter == "passthrough"
+    assert summary.by_filter[2u64].filter == "rg"
+
+    let human = btk.stats.render_human(summary, .None)
+    assert std.text.contains(human, "75.0%")
+    assert std.text.contains(human, "50.0%")
+    assert std.text.contains(human, "ceil(bytes / 4)")
+    let json_text = btk.stats.render_json(summary, .None)
+    assert btk.json.parse(json_text) is .Ok(_)
+
+    // Invariant 12: emitted > raw MUST report expansion separately and NEVER claim negative savings.
+    let exp_recs: Vec<btk.stats.StatsRecord> = Vec.new()
+    exp_recs.push(btk.stats.make_record(ts, "git-status", "git status", .Filtered, .None, 100u64, 150u64, 0u8, 4u64))
+    let exp_summary = btk.stats.aggregate(exp_recs.view_of(), 0u64)
+    assert exp_summary.bytes_saved == 0u64
+    assert exp_summary.saved_pct_tenths == 0u64
+    assert exp_summary.bytes_expanded == 50u64
+    assert exp_summary.expanded_pct_tenths == 500u64
+    assert exp_summary.tokens_saved == 0u64
+    assert exp_summary.tokens_expanded == 13u64
+    let exp_human = btk.stats.render_human(exp_summary, .Some("7d"))
+    assert std.text.contains(exp_human, "expanded 50, +50.0%")
+    assert std.text.contains(exp_human, "saved 0, 0.0%")
+    assert !std.text.contains(exp_human, "-50")
+    let exp_json = btk.stats.render_json(exp_summary, .Some("7d"))
+    assert std.text.contains(exp_json, "\"bytes_saved\": 0")
+    assert std.text.contains(exp_json, "\"bytes_expanded\": 50")
+    assert std.text.contains(exp_json, "\"tokens_saved\": 0")
+    assert std.text.contains(exp_json, "\"tokens_expanded\": 13")
+}
+
+test "stats --since parsing covers durations, dates, RFC3339, and rejects invalid inputs" {
+    assert btk.stats.parse_since("24h") == .Some(.RelativeSeconds { secs: 86400i64 })
+    assert btk.stats.parse_since("7d") == .Some(.RelativeSeconds { secs: 604800i64 })
+    assert btk.stats.parse_since("30d") == .Some(.RelativeSeconds { secs: 2592000i64 })
+    assert btk.stats.parse_since("15m") == .Some(.RelativeSeconds { secs: 900i64 })
+    assert btk.stats.parse_since("2w") == .Some(.RelativeSeconds { secs: 1209600i64 })
+
+    let dec1 = std.time.parse_rfc3339("2026-12-01T00:00:00Z")?
+    assert btk.stats.parse_since("2026-12-01") == .Some(.AbsoluteNs { ns: dec1.ns })
+
+    let exact = std.time.parse_rfc3339("2026-12-15T08:30:00Z")?
+    assert btk.stats.parse_since("2026-12-15T08:30:00Z") == .Some(.AbsoluteNs { ns: exact.ns })
+
+    assert btk.stats.parse_since("") is .None
+    assert btk.stats.parse_since("0d") is .None
+    assert btk.stats.parse_since("-7d") is .None
+    assert btk.stats.parse_since("7x") is .None
+    assert btk.stats.parse_since("2026-13-01") is .None
+    assert btk.stats.parse_since("2026-02-30") is .None
+    assert btk.stats.parse_since("yesterday") is .None
+}
+
+test "stats ignores relative XDG_DATA_HOME, XDG_CONFIG_HOME, and HOME, and refuses non-absolute reset" {
+    assert btk.stats.is_safe_abs_path("/tmp/btk")
+    assert !btk.stats.is_safe_abs_path("")
+    assert !btk.stats.is_safe_abs_path(".")
+    assert !btk.stats.is_safe_abs_path("./btk")
+    assert !btk.stats.is_safe_abs_path("relative/path")
+    assert !btk.stats.is_safe_abs_path("/tmp/../etc")
+    assert !btk.stats.is_safe_abs_path("/tmp/..")
+
+    // Relative XDG_DATA_HOME falls back to absolute HOME.
+    let e1 = std.sys.EnvMap.from([
+        ("XDG_DATA_HOME", "."),
+        ("XDG_CONFIG_HOME", "./cfg"),
+        ("HOME", "/tmp/abs-home"),
+    ])?
+    provide { std.sys.Env.Fixed(move e1) } {
+        assert btk.stats.stats_dir_from_env() == .Some("/tmp/abs-home/.local/share/btk")
+        assert btk.stats.config_dir_from_env() == .Some("/tmp/abs-home/.config/btk")
+    }
+
+    // Relative XDG and relative HOME -> disabled (.None).
+    let e2 = std.sys.EnvMap.from([
+        ("XDG_DATA_HOME", "relative/data"),
+        ("XDG_CONFIG_HOME", "relative/cfg"),
+        ("HOME", "relative/home"),
+    ])?
+    provide { std.sys.Env.Fixed(move e2) } {
+        assert btk.stats.stats_dir_from_env() is .None
+        assert btk.stats.config_dir_from_env() is .None
+    }
+
+    // reset_stats_in_dir refuses relative and traversal paths.
+    provide { std.sys.Host } {
+        assert btk.stats.reset_stats_in_dir(".") is .Refused { .. }
+        assert btk.stats.reset_stats_in_dir("./btk") is .Refused { .. }
+        assert btk.stats.reset_stats_in_dir("/tmp/../tmp/btk") is .Refused { .. }
+    }
+}
+
+test "stats config parsing and BTK_NO_STATS opt-out" {
+    assert btk.stats.parse_config_enabled("")
+    assert btk.stats.parse_config_enabled("# comment\n  # indented\n\n")
+    assert btk.stats.parse_config_enabled("stats = true\n")
+    assert btk.stats.parse_config_enabled("stats = 1\n")
+    assert !btk.stats.parse_config_enabled("stats = false\n")
+    assert !btk.stats.parse_config_enabled("stats=0\n")
+    assert !btk.stats.parse_config_enabled("stats = off\n")
+    assert !btk.stats.parse_config_enabled("stats = no\n")
+    assert !btk.stats.parse_config_enabled("stats = maybe\n")
+    assert !btk.stats.parse_config_enabled("unknown_key = true\n")
+    assert !btk.stats.parse_config_enabled("garbage without equals\n")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("btk-stats-cfg")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let cfg_home = "$root/cfg"
+        std.sys.Fs.make_dir_all("$cfg_home/btk")?
+
+        let env1 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
+        provide { std.sys.Env.Fixed(move env1) } {
+            assert btk.stats.stats_enabled()
+        }
+
+        let env2 = std.sys.EnvMap.from([
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+            ("BTK_NO_STATS", "1"),
+        ])?
+        provide { std.sys.Env.Fixed(move env2) } {
+            assert !btk.stats.stats_enabled()
+        }
+
+        std.sys.write_text("$cfg_home/btk/config", "# opt out\nstats = false\n")?
+        let env3 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
+        provide { std.sys.Env.Fixed(move env3) } {
+            assert !btk.stats.stats_enabled()
+        }
+
+        std.sys.write_text("$cfg_home/btk/config", "stats = invalid_value\n")?
+        let env4 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
+        provide { std.sys.Env.Fixed(move env4) } {
+            assert !btk.stats.stats_enabled()
+        }
+
+        std.sys.write_text("$root/real_cfg", "stats = true\n")?
+        std.sys.Fs.remove("$cfg_home/btk/config")?
+        std.sys.Fs.symlink("$root/real_cfg", "$cfg_home/btk/config")?
+        let env5 = std.sys.EnvMap.from([("XDG_CONFIG_HOME", cfg_home.clone())])?
+        provide { std.sys.Env.Fixed(move env5) } {
+            assert !btk.stats.stats_enabled()
+        }
+    }
+}
+
+test "stats storage appends with 0700/0600, rotates before exceeding bound, filters --since, skips corrupt lines, and resets safely" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("btk-stats-store")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let stats_dir = "$root/data/btk"
+
+        let t_old = std.time.parse_rfc3339("2026-12-01T00:00:00Z")?
+        let t_new = std.time.parse_rfc3339("2026-12-30T12:00:00Z")?
+        let r1 = btk.stats.make_record(t_old, "git-status", "git status", .Filtered, .None, 400u64, 100u64, 0u8, 2u64)
+        let r2 = btk.stats.make_record(t_new, "git-diff", "git diff", .Filtered, .None, 800u64, 200u64, 0u8, 5u64)
+        let r3 = btk.stats.make_record(t_new, "rg", "rg -n <arg>", .Fallback, .Some("non_zero_exit"), 0u64, 0u64, 1u8, 3u64)
+
+        let l1 = btk.stats.format_record_jsonl(r1)
+        let l2 = btk.stats.format_record_jsonl(r2)
+        let l3 = btk.stats.format_record_jsonl(r3)
+
+        // With max_bytes = 300, r1 fits (~185 B), r2 rotates r1 -> stats.jsonl.1 and writes r2 to fresh stats.jsonl,
+        // and r3 rotates r2 -> stats.jsonl.1 and writes r3 (so neither file ever exceeds 300 B).
+        // Use max_bytes = 420 so r1+r2 fit in stats.jsonl (~370 B), then r3 rotates r1+r2 -> stats.jsonl.1.
+        assert btk.stats.append_line_in_dir(stats_dir, l1, 420u64)
+        let dst = std.sys.Fs.lstat(stats_dir)?
+        assert (dst.mode & 511u16) == 448u16
+        let fst = std.sys.Fs.lstat("$stats_dir/stats.jsonl")?
+        assert (fst.mode & 511u16) == 384u16
+
+        assert btk.stats.append_line_in_dir(stats_dir, l2, 420u64)
+        assert !std.sys.Fs.exists("$stats_dir/stats.jsonl.1")?
+        assert btk.stats.append_line_in_dir(stats_dir, l3, 420u64)
+        assert std.sys.Fs.exists("$stats_dir/stats.jsonl.1")?
+        assert std.sys.Fs.exists("$stats_dir/stats.jsonl")?
+        assert std.sys.Fs.lstat("$stats_dir/stats.jsonl.1")?.len <= 420u64
+        assert std.sys.Fs.lstat("$stats_dir/stats.jsonl")?.len <= 420u64
+
+        // Inject a corrupt line into active file; valid records still parse and corrupt line is counted.
+        assert btk.stats.append_line_in_dir(stats_dir, "{corrupt json line\n", 1048576u64)
+
+        let all = btk.stats.read_records_from_dir(stats_dir, .None)
+        assert !all.symlink_refused
+        assert all.records.len() == 3u64
+        assert all.corrupt_lines == 1u64
+
+        let cutoff = std.time.parse_rfc3339("2026-12-15T00:00:00Z")?
+        let recent = btk.stats.read_records_from_dir(stats_dir, .Some(cutoff.ns))
+        assert recent.records.len() == 2u64
+        assert recent.records[0u64].filter == "git-diff"
+        assert recent.records[1u64].filter == "rg"
+
+        // Place an unrelated file in stats_dir and verify --reset only deletes stats.jsonl & stats.jsonl.1.
+        std.sys.write_text("$stats_dir/keep.txt", "do not delete\n")?
+        match btk.stats.reset_stats_in_dir(stats_dir) {
+            .Removed { paths } => assert paths.len() == 2u64,
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists("$stats_dir/stats.jsonl")?
+        assert !std.sys.Fs.exists("$stats_dir/stats.jsonl.1")?
+        assert std.sys.Fs.read_text("$stats_dir/keep.txt")? == "do not delete\n"
+    }
+}
+
+test "stats refuses symlinks and stops recording when rotation cannot reclaim space" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("btk-stats-sym")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+
+        let external_dir = "$root/external"
+        std.sys.Fs.make_dir_all(external_dir)?
+        let external_file = "$external_dir/victim.txt"
+        std.sys.write_text(external_file, "ORIGINAL\n")?
+
+        let ts = std.time.parse_rfc3339("2026-12-31T00:00:00Z")?
+        let line = btk.stats.format_record_jsonl(
+            btk.stats.make_record(ts, "git-status", "git status", .Filtered, .None, 200u64, 50u64, 0u8, 1u64),
+        )
+
+        // 1. Symlinked stats directory -> append skipped, read refused, reset refused.
+        let sym_dir = "$root/sym_btk"
+        std.sys.Fs.symlink(external_dir, sym_dir)?
+        assert !btk.stats.append_line_in_dir(sym_dir, line, 1048576u64)
+        assert !std.sys.Fs.exists("$external_dir/stats.jsonl")?
+        assert btk.stats.read_records_from_dir(sym_dir, .None).symlink_refused
+        assert btk.stats.reset_stats_in_dir(sym_dir) is .Refused { .. }
+
+        // 2. Symlinked active stats.jsonl -> append skipped, victim untouched, read & reset refused.
+        let dir2 = "$root/dir2"
+        std.sys.Fs.make_dir_all(dir2)?
+        std.sys.Fs.symlink(external_file, "$dir2/stats.jsonl")?
+        assert !btk.stats.append_line_in_dir(dir2, line, 1048576u64)
+        assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+        assert btk.stats.read_records_from_dir(dir2, .None).symlink_refused
+        assert btk.stats.reset_stats_in_dir(dir2) is .Refused { .. }
+        assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+
+        // 3. Dangling symlink stats.jsonl -> append skipped, dangling target never created.
+        let dir3 = "$root/dir3"
+        std.sys.Fs.make_dir_all(dir3)?
+        let dangling_target = "$external_dir/never_create.txt"
+        std.sys.Fs.symlink(dangling_target, "$dir3/stats.jsonl")?
+        assert !btk.stats.append_line_in_dir(dir3, line, 1048576u64)
+        assert !std.sys.Fs.exists(dangling_target)?
+
+        // 4. Failed rotation (symlinked stats.jsonl.1): once active hits max_bytes, recording STOPS
+        // instead of growing unbounded past max_bytes, and victim is untouched.
+        let dir4 = "$root/dir4"
+        std.sys.Fs.make_dir_all(dir4)?
+        std.sys.Fs.symlink(external_file, "$dir4/stats.jsonl.1")?
+        let bound = line.len() + 20u64
+        // First record fits within bound.
+        assert btk.stats.append_line_in_dir(dir4, line, bound)
+        let size_after_first = std.sys.Fs.lstat("$dir4/stats.jsonl")?.len
+        assert size_after_first == line.len()
+        // Subsequent records require rotation, which fails because stats.jsonl.1 is a symlink:
+        // recording MUST stop and active file MUST NOT grow past bound!
+        assert !btk.stats.append_line_in_dir(dir4, line, bound)
+        assert !btk.stats.append_line_in_dir(dir4, line, bound)
+        assert std.sys.Fs.lstat("$dir4/stats.jsonl")?.len == size_after_first
+        assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+        assert btk.stats.reset_stats_in_dir(dir4) is .Refused { .. }
+        assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+
+        // 5. Symlinked stats.lock -> append skipped, external target untouched.
+        let dir5 = "$root/dir5"
+        std.sys.Fs.make_dir_all(dir5)?
+        std.sys.Fs.symlink(external_file, "$dir5/stats.lock")?
+        assert !btk.stats.append_line_in_dir(dir5, line, 1048576u64)
+        assert !std.sys.Fs.exists("$dir5/stats.jsonl")?
+        assert std.sys.Fs.read_text(external_file)? == "ORIGINAL\n"
+
+        // 6. Directory at stats.jsonl -> append skipped cleanly without error.
+        let dir6 = "$root/dir6"
+        std.sys.Fs.make_dir_all("$dir6/stats.jsonl")?
+        assert !btk.stats.append_line_in_dir(dir6, line, 1048576u64)
+    }
+}
+
+test "stats append restores distinct SIGXFSZ and SIGPIPE dispositions accurately" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("btk-stats-sig")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.r#test.TempDir.path(dir)
+        let stats_dir = "$root/btk"
+        let sig_xfsz: i32 = 25i32
+        let sig_err: u64 = 18446744073709551615u64
+
+        let orig_xfsz = std.sys.ProcSys.signal(sig_xfsz, std.os.SIG_DFL)
+        let orig_pipe = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+        defer {
+            if orig_xfsz != sig_err {
+                let _rx = std.sys.ProcSys.signal(sig_xfsz, orig_xfsz)
+            }
+            if orig_pipe != sig_err {
+                let _rp = std.sys.ProcSys.signal(std.os.SIGPIPE, orig_pipe)
+            }
+        }
+
+        let ts = std.time.parse_rfc3339("2026-12-31T00:00:00Z")?
+        let line = btk.stats.format_record_jsonl(
+            btk.stats.make_record(ts, "git-status", "git status", .Filtered, .None, 200u64, 50u64, 0u8, 1u64),
+        )
+
+        // Case 1: SIGXFSZ=SIG_DFL, SIGPIPE=SIG_IGN -> both must retain their exact dispositions after append.
+        assert btk.stats.append_line_in_dir(stats_dir, line, 1048576u64)
+        let got_xfsz_1 = std.sys.ProcSys.signal(sig_xfsz, std.os.SIG_IGN)
+        let got_pipe_1 = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+        assert got_xfsz_1 == std.os.SIG_DFL
+        assert got_pipe_1 == std.os.SIG_IGN
+
+        // Case 2: SIGXFSZ=SIG_IGN, SIGPIPE=SIG_DFL -> both must retain their exact dispositions after append.
+        assert btk.stats.append_line_in_dir(stats_dir, line, 1048576u64)
+        let got_xfsz_2 = std.sys.ProcSys.signal(sig_xfsz, std.os.SIG_DFL)
+        let got_pipe_2 = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+        assert got_xfsz_2 == std.os.SIG_IGN
+        assert got_pipe_2 == std.os.SIG_DFL
+    }
+}

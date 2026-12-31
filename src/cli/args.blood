@@ -2,7 +2,7 @@ namespace btk.cli
 
 pub const VERSION_LINE: str = "btk 0.3.0\n"
 
-pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass | test | rewrite | hook | init] <command> [args...]\n"
+pub const USAGE_LINE: str = "usage: btk [--help | --version] [bypass | test | rewrite | hook | init | stats] <command> [args...]\n"
 
 pub const BYPASS_USAGE: str = "btk: bypass requires a command\nusage: btk bypass <command> [args...]\n"
 
@@ -14,7 +14,9 @@ pub const HOOK_USAGE: str = "btk: hook requires an agent (claude, codex, or anti
 
 pub const INIT_USAGE: str = "usage: btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]\n"
 
-pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk test <command> [args...]    Run test command (omit recognized passing-test lines)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk rewrite \"<command>\"         Conservatively rewrite a shell command to use btk\n  btk hook <claude|codex|antigravity>\n                                  Run built-in PreToolUse hook handler (reads JSON on stdin)\n  btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]\n                                  Install or remove BTK's agent hook configuration\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  git show     (standard commit header + unified diff)\n  git grep     (line-numbered -n repository search)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n  test <cmd>   (fail-closed Cargo / Go / TAP / Node / pytest / Jest / Vitest passing-line filter)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
+pub const STATS_USAGE: str = "usage: btk stats [--since <duration|date>] [--json] | btk stats --reset\n"
+
+pub const HELP_TEXT: str = "BTK — Blood Token Killer (Less noise. More context.)\n\nUsage:\n  btk <command> [args...]         Run command (filter supported output)\n  btk test <command> [args...]    Run test command (omit recognized passing-test lines)\n  btk bypass <command> [args...]  Run command directly without filtering\n  btk rewrite \"<command>\"         Conservatively rewrite a shell command to use btk\n  btk hook <claude|codex|antigravity>\n                                  Run built-in PreToolUse hook handler (reads JSON on stdin)\n  btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]\n                                  Install or remove BTK's agent hook configuration\n  btk stats [--since <duration|date>] [--json]\n                                  Show local sanitized compression statistics (e.g. 24h, 7d, 30d, YYYY-MM-DD)\n  btk stats --reset               Delete recorded local stats files\n  btk --help, -h                  Show this help\n  btk --version, -V               Show version\n\nEnvironment:\n  BTK_NO_STATS=1                  Disable local stats recording for this session\n  BTK_NO_REWRITE=1                Bypass btk rewrite and btk hook (leaves btk <cmd> filtering active)\n\nFiltered commands:\n  git status   (standard long format)\n  git diff     (standard unified diff)\n  git log      (standard default format)\n  git show     (standard commit header + unified diff)\n  git grep     (line-numbered -n repository search)\n  ls           (standard long / directory-grouped listings)\n  find         (read-only listing predicates, directory-grouped)\n  grep         (line-numbered -n multi-file / directory / -H search)\n  rg           (line-numbered -n search with explicit path operands)\n  test <cmd>   (fail-closed Cargo / Go / TAP / Node / pytest / Jest / Vitest passing-line filter)\n\nAll other commands, stdin-reading searches, side-effect actions, and\nmachine-readable flags pass through directly.\n"
 
 /// Execution decision produced by CLI argument parsing.
 pub enum Dispatch {
@@ -24,7 +26,8 @@ pub enum Dispatch {
     Rewrite { raw_command: std.bytes.Bytes },
     Hook { agent: btk.hook.HookAgent },
     Init { options: btk.init.InitOptions },
-    Passthrough { argv: Vec<std.bytes.Bytes> },
+    Stats { options: btk.stats.StatsOptions },
+    Passthrough { argv: Vec<std.bytes.Bytes>, is_bypass: bool },
     Filtered {
         filter: btk.registry.FilterId,
         subcommand: str,
@@ -198,6 +201,59 @@ priv fn parse_init_args(argv: [std.bytes.Bytes]) -> Option<btk.init.InitOptions>
     })
 }
 
+priv fn parse_stats_args(argv: [std.bytes.Bytes]) -> std.Result<btk.stats.StatsOptions, str> {
+    let since: Option<str> = .None
+    let json = false
+    let reset = false
+    let i: u64 = 1u64
+    while i < argv.len {
+        let tok = match decode_arg(argv[i]) {
+            .Some(s) => s,
+            .None => return .Err(STATS_USAGE),
+        }
+        if tok == "--json" {
+            json = true
+            i += 1u64
+        } else if tok == "--reset" {
+            reset = true
+            i += 1u64
+        } else if tok == "--since" {
+            if since is .Some(_) || i + 1u64 >= argv.len {
+                return .Err(STATS_USAGE)
+            }
+            let val = match decode_arg(argv[i + 1u64]) {
+                .Some(s) => s,
+                .None => return .Err(STATS_USAGE),
+            }
+            if btk.stats.parse_since(val) is .None {
+                return .Err("btk stats: invalid --since value '$val' (expected e.g. 24h, 7d, 30d, or YYYY-MM-DD)\n$STATS_USAGE")
+            }
+            since = .Some(val)
+            i += 2u64
+        } else if tok.starts_with("--since=") {
+            if since is .Some(_) {
+                return .Err(STATS_USAGE)
+            }
+            let val = tok[8u64..tok.len()].clone()
+            if btk.stats.parse_since(val) is .None {
+                return .Err("btk stats: invalid --since value '$val' (expected e.g. 24h, 7d, 30d, or YYYY-MM-DD)\n$STATS_USAGE")
+            }
+            since = .Some(val)
+            i += 1u64
+        } else {
+            return .Err("btk stats: unknown argument '$tok'\n$STATS_USAGE")
+        }
+    }
+    if reset && (json || since is .Some(_)) {
+        return .Err("btk stats: --reset cannot be combined with --since or --json\n$STATS_USAGE")
+    }
+    .Ok(btk.stats.StatsOptions {
+        since,
+        json,
+        reset,
+    })
+}
+
 /// Classifies raw POSIX argv (excluding BTK's own argv[0]) into an execution plan.
 pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
     if argv.is_empty() {
@@ -205,7 +261,7 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
     }
     let first = match decode_arg(argv[0u64]) {
         .Some(s) => s,
-        .None => return .Passthrough { argv },
+        .None => return .Passthrough { argv, is_bypass: false },
     }
     if first == "--help" || first == "-h" {
         return .ShowHelp
@@ -218,7 +274,7 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
             return .UsageError { message: BYPASS_USAGE }
         }
         let rest = slice_tail(argv.view_of(), 1u64)
-        return .Passthrough { argv: rest }
+        return .Passthrough { argv: rest, is_bypass: true }
     }
     if first == "test" {
         if argv.len() < 2u64 {
@@ -259,6 +315,12 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
             .None => .UsageError { message: INIT_USAGE },
         }
     }
+    if first == "stats" {
+        return match parse_stats_args(argv.view_of()) {
+            .Ok(options) => .Stats { options },
+            .Err(message) => .UsageError { message },
+        }
+    }
     if is_program_name(first, "git") {
         if classify_git(argv.view_of()) is .Some(m) {
             return .Filtered {
@@ -278,7 +340,7 @@ pub fn parse(move argv: Vec<std.bytes.Bytes>) -> Dispatch {
             }
         }
     }
-    .Passthrough { argv }
+    .Passthrough { argv, is_bypass: false }
 }
 
 priv fn env_is_non_empty(name: str) -> bool needs { std.sys.Env } {
@@ -335,40 +397,40 @@ pub fn apply_host_guards(move dispatch: Dispatch) -> Dispatch needs { std.sys.En
                         || env_is_non_empty("QUOTING_STYLE")
                         || env_is_non_empty("CLICOLOR_FORCE")
                     {
-                        return .Passthrough { argv }
+                        return .Passthrough { argv, is_bypass: false }
                     }
                 },
                 .SearchGrep => {
                     if env_is_non_empty("GREP_OPTIONS") {
-                        return .Passthrough { argv }
+                        return .Passthrough { argv, is_bypass: false }
                     }
                     let cfg = match btk.filters.search.parse_grep_args(subcommand_args.view_of()) {
                         .Some(c) => c,
-                        .None => return .Passthrough { argv },
+                        .None => return .Passthrough { argv, is_bypass: false },
                     }
                     if !search_paths_safe_on_host(cfg.paths.view_of()) {
-                        return .Passthrough { argv }
+                        return .Passthrough { argv, is_bypass: false }
                     }
                     if btk.filters.search.grep_single_dir_check_path(subcommand_args.view_of()) is .Some(p) {
                         if !is_real_directory(p) {
-                            return .Passthrough { argv }
+                            return .Passthrough { argv, is_bypass: false }
                         }
                     }
                 },
                 .SearchRg => {
                     if env_is_non_empty("RIPGREP_CONFIG_PATH") {
-                        return .Passthrough { argv }
+                        return .Passthrough { argv, is_bypass: false }
                     }
                     let cfg = match btk.filters.search.parse_rg_args(subcommand_args.view_of()) {
                         .Some(c) => c,
-                        .None => return .Passthrough { argv },
+                        .None => return .Passthrough { argv, is_bypass: false },
                     }
                     if !search_paths_safe_on_host(cfg.paths.view_of()) {
-                        return .Passthrough { argv }
+                        return .Passthrough { argv, is_bypass: false }
                     }
                     if btk.filters.search.rg_single_dir_check_path(subcommand_args.view_of()) is .Some(p) {
                         if !is_real_directory(p) {
-                            return .Passthrough { argv }
+                            return .Passthrough { argv, is_bypass: false }
                         }
                     }
                 },

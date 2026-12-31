@@ -181,8 +181,9 @@ pub fn process_payload(agent: HookAgent, payload: [u8]) -> str {
 }
 
 /// Reads bounded stdin (up to 8 MiB), processes the hook payload, writes stdout, and exits `0`.
+/// Honors `BTK_NO_REWRITE=1` as a per-session bypass returning the unchanged no-op response.
 /// Never fails or blocks the calling agent on malformed or oversized input.
-pub fn run_hook(agent: HookAgent) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_hook(agent: HookAgent) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let raw = std.sys.Stdio.read_all_bytes(MAX_HOOK_STDIN_BYTES) catch {
         std.sys.IoError { .. } => {
             let fallback = empty_response(agent)
@@ -191,6 +192,13 @@ pub fn run_hook(agent: HookAgent) -> u8 needs { std.sys.Stdio } fails { std.sys.
             }
             return 0u8
         },
+    }
+    if btk.rewrite.rewrite_disabled_by_env() {
+        let fallback = empty_response(agent)
+        if fallback.len() > 0u64 {
+            std.sys.Stdio.write_out(fallback)?
+        }
+        return 0u8
     }
     let out = process_payload(agent, raw.view_of())
     if out.len() > 0u64 {

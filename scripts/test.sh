@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
 unset RIPGREP_CONFIG_PATH GREP_OPTIONS TIME_STYLE QUOTING_STYLE CLICOLOR_FORCE
 scripts/build.sh
 BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood test
@@ -29,6 +31,9 @@ run_with_mem_limit() {
 
 tmp=$(mktemp -d)
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp/xdg_data"
+export XDG_CONFIG_HOME="$tmp/xdg_config"
+unset BTK_NO_STATS BTK_NO_REWRITE
 
 # Probe actual tool flag capabilities rather than grepping version banners
 # (macOS BSD grep prints "BSD grep, GNU compatible" yet lacks --dereference-recursive).
@@ -841,6 +846,377 @@ rc=0
 [[ "$rc" -eq 1 && -s "$tmp/err" ]] || fail_line "$LINENO"
 printf '{"external":true}\n' | cmp - "$init_ext/settings.json" || fail_line "$LINENO"
 echo 'PASS btk init (guided default, dry-run, install, idempotency, backups, uninstall, global/CODEX_HOME, invalid JSON refusal, PATH detection, symlink refusal)'
+
+# --- btk stats and BTK_NO_REWRITE=1 black-box CLI suite ---
+file_mode() {
+    if [[ "$HOST_OS" == "Linux" ]]; then
+        stat -c '%a' "$1"
+    else
+        stat -f '%Lp' "$1"
+    fi
+}
+
+stats_data="$tmp/stats_data"
+stats_cfg="$tmp/stats_cfg"
+mkdir -p "$stats_data" "$stats_cfg"
+
+# 1. Usage errors (exit 2) for unknown flags, invalid --since, and conflicting --reset.
+expect_status 2 stats --unknown-flag
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats --help
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats extra-arg
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats --since
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats --since bogus
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats --reset --json
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats --reset --since 7d
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+
+# 2. Empty history returns friendly message and valid JSON with exit 0.
+rc=0
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF 'No BTK stats recorded yet.' "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --json >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF '"empty": true' "$tmp/out" || fail_line "$LINENO"
+grep -qF '"invocations": 0' "$tmp/out" || fail_line "$LINENO"
+
+# 3. Non-recorded commands (rewrite, hook, init, stats, --help, --version) must NOT create stats files.
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" --help >/dev/null
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" --version >/dev/null
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" rewrite "git status" >/dev/null
+printf '{"tool_name":"Bash","tool_input":{"command":"git status"}}\n' \
+    | XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" hook claude >/dev/null
+(cd "$init_proj" && HOME="$init_home" XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" init --agent claude --dry-run >/dev/null)
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats >/dev/null
+[[ ! -e "$stats_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+
+# 4. Recorded runs preserve exact stdout, stderr, exit codes (including failing commands), permissions, and privacy.
+stats_repo="$tmp/stats_repo"
+mkdir -p "$stats_repo"
+git -C "$stats_repo" init -q -b main
+git -C "$stats_repo" config user.name "Test"
+git -C "$stats_repo" config user.email "test@example.com"
+printf 'one\n' >"$stats_repo/a.txt"
+git -C "$stats_repo" add a.txt
+git -C "$stats_repo" commit -q -m "Initial"
+printf 'untracked\n' >"$stats_repo/secret_filename_xyz.txt"
+
+rc=0
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" status >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+if ! grep -qF 'branch: main' "$tmp/out"; then
+    echo "Unexpected btk git status output:" >&2
+    cat "$tmp/out" >&2
+    fail_line "$LINENO"
+fi
+
+rc=0
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" bypass printf 'bypass-ok\n' >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'bypass-ok\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" sh -c 'printf "fail-out\n"; printf "fail-err\n" >&2; exit 42' >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 42 ]] || fail_line "$LINENO"
+printf 'fail-out\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+printf 'fail-err\n' | cmp - "$tmp/err" || fail_line "$LINENO"
+
+rc=0
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" rg -n "SECRET_TOKEN_99999" "$stats_repo" >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 1 && ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+# Verify 0700 dir, 0600 file, 4 records, and zero secrets/paths in stats.jsonl.
+[[ -f "$stats_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+[[ "$(file_mode "$stats_data/btk")" == "700" ]] || fail_line "$LINENO"
+[[ "$(file_mode "$stats_data/btk/stats.jsonl")" == "600" ]] || fail_line "$LINENO"
+[[ "$(wc -l <"$stats_data/btk/stats.jsonl" | tr -d '[:space:]')" -eq 4 ]] || fail_line "$LINENO"
+! grep -qF 'SECRET_TOKEN_99999' "$stats_data/btk/stats.jsonl" || fail_line "$LINENO"
+! grep -qF "$stats_repo" "$stats_data/btk/stats.jsonl" || fail_line "$LINENO"
+! grep -qF 'fail-out' "$stats_data/btk/stats.jsonl" || fail_line "$LINENO"
+
+# Human summary, --json, and --since filtering.
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF 'Invocations:' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'Fallback/passthrough:' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'git-status' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'bypass' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'passthrough' "$tmp/out" || fail_line "$LINENO"
+
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --since 24h --json >"$tmp/stats.json" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF '"invocations": 4' "$tmp/stats.json" || fail_line "$LINENO"
+if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["invocations"] == 4, d
+assert d["filtered"] == 1, d
+assert d["fallback"] == 1, d
+assert d["passthrough"] == 2, d
+assert d["bytes_saved"] > 0, d
+assert d["bytes_expanded"] == 0, d
+' "$tmp/stats.json" || fail_line "$LINENO"
+fi
+
+# Future --since yields empty history exit 0.
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --since 2099-01-01 >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF 'No BTK stats recorded since 2099-01-01.' "$tmp/out" || fail_line "$LINENO"
+
+# 5. Opt-out via BTK_NO_STATS=1, config `stats = false`, invalid config, and unwritable dir (silent failure).
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" BTK_NO_STATS=1 "$btk_bin" printf 'no-stats\n' >"$tmp/out" 2>"$tmp/err"
+[[ "$(wc -l <"$stats_data/btk/stats.jsonl" | tr -d '[:space:]')" -eq 4 ]] || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+mkdir -p "$stats_cfg/btk"
+printf '# disable stats\nstats = false\n' >"$stats_cfg/btk/config"
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'cfg-off\n' >"$tmp/out" 2>"$tmp/err"
+[[ "$(wc -l <"$stats_data/btk/stats.jsonl" | tr -d '[:space:]')" -eq 4 ]] || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+printf 'totally invalid config syntax\n' >"$stats_cfg/btk/config"
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'cfg-bad\n' >"$tmp/out" 2>"$tmp/err"
+printf 'cfg-bad\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ "$(wc -l <"$stats_data/btk/stats.jsonl" | tr -d '[:space:]')" -eq 4 ]] || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+rm -f "$stats_cfg/btk/config"
+
+# Unwritable stats directory never breaks command output or exit code.
+ro_data="$tmp/stats_ro"
+mkdir -p "$ro_data/btk"
+chmod 0500 "$ro_data/btk"
+rc=0
+XDG_DATA_HOME="$ro_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" status >"$tmp/out" 2>"$tmp/err" || rc=$?
+chmod 0700 "$ro_data/btk"
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF 'branch: main' "$tmp/out" || fail_line "$LINENO"
+
+# 6. Symlink refusal on recording and --reset.
+sym_ext="$tmp/stats_sym_ext"
+mkdir -p "$sym_ext"
+printf 'PROTECTED\n' >"$sym_ext/target.txt"
+sym_data_dir="$tmp/stats_sym_dir"
+sym_data_file="$tmp/stats_sym_file"
+mkdir -p "$sym_data_dir" "$sym_data_file/btk"
+ln -s "$sym_ext" "$sym_data_dir/btk"
+ln -s "$sym_ext/target.txt" "$sym_data_file/btk/stats.jsonl"
+
+XDG_DATA_HOME="$sym_data_dir" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'sym1\n' >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" && ! -e "$sym_ext/stats.jsonl" ]] || fail_line "$LINENO"
+XDG_DATA_HOME="$sym_data_file" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'sym2\n' >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'PROTECTED\n' | cmp - "$sym_ext/target.txt" || fail_line "$LINENO"
+
+rc=0
+XDG_DATA_HOME="$sym_data_file" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --reset >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 1 && -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'PROTECTED\n' | cmp - "$sym_ext/target.txt" || fail_line "$LINENO"
+
+# 7. Concurrent writers produce 20 valid non-interleaved JSONL records.
+conc_data="$tmp/stats_conc"
+mkdir -p "$conc_data"
+pids=()
+for idx in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    XDG_DATA_HOME="$conc_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" status >/dev/null &
+    pids+=($!)
+done
+for pid in "${pids[@]}"; do
+    wait "$pid" || fail_line "$LINENO"
+done
+[[ "$(wc -l <"$conc_data/btk/stats.jsonl" | tr -d '[:space:]')" -eq 20 ]] || fail_line "$LINENO"
+XDG_DATA_HOME="$conc_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --json >"$tmp/conc.json" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF '"invocations": 20' "$tmp/conc.json" || fail_line "$LINENO"
+grep -qF '"corrupt_lines_skipped": 0' "$tmp/conc.json" || fail_line "$LINENO"
+
+# 8. Invariant 12: synthetic expanded record reports expansion separately and never negative savings.
+exp_data="$tmp/stats_exp"
+mkdir -p "$exp_data/btk"
+printf '{"v":1,"ts":"2026-12-31T00:00:00Z","filter":"git-status","shape":"git status","outcome":"filtered","raw_bytes":100,"emitted_bytes":140,"raw_tokens":25,"emitted_tokens":35,"exit":0,"duration_ms":2}\n' \
+    >"$exp_data/btk/stats.jsonl"
+XDG_DATA_HOME="$exp_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --json >"$tmp/exp.json" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF '"bytes_saved": 0' "$tmp/exp.json" || fail_line "$LINENO"
+grep -qF '"bytes_expanded": 40' "$tmp/exp.json" || fail_line "$LINENO"
+grep -qF '"tokens_saved": 0' "$tmp/exp.json" || fail_line "$LINENO"
+grep -qF '"tokens_expanded": 10' "$tmp/exp.json" || fail_line "$LINENO"
+XDG_DATA_HOME="$exp_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats >"$tmp/out" 2>"$tmp/err"
+grep -qF 'expanded 40, +40.0%' "$tmp/out" || fail_line "$LINENO"
+! grep -qF -- '-40' "$tmp/out" || fail_line "$LINENO"
+
+# 9. --reset deletes only stats.jsonl and stats.jsonl.1, leaving unrelated files intact.
+printf '{"v":1,"ts":"2026-12-30T00:00:00Z","filter":"ls","shape":"ls -la","outcome":"filtered","raw_bytes":200,"emitted_bytes":100,"raw_tokens":50,"emitted_tokens":25,"exit":0,"duration_ms":1}\n' \
+    >"$stats_data/btk/stats.jsonl.1"
+printf 'KEEP_ME\n' >"$stats_data/btk/unrelated.txt"
+XDG_DATA_HOME="$stats_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" stats --reset >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF 'stats.jsonl' "$tmp/out" || fail_line "$LINENO"
+grep -qF 'stats.jsonl.1' "$tmp/out" || fail_line "$LINENO"
+[[ ! -e "$stats_data/btk/stats.jsonl" && ! -e "$stats_data/btk/stats.jsonl.1" ]] || fail_line "$LINENO"
+printf 'KEEP_ME\n' | cmp - "$stats_data/btk/unrelated.txt" || fail_line "$LINENO"
+
+# 10. BTK_NO_REWRITE=1 bypasses btk rewrite and btk hook, without disabling btk <cmd> filtering.
+rc=0
+BTK_NO_REWRITE=1 "$btk_bin" rewrite "git status" >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'git status\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+rc=0
+printf '{"tool_name":"Bash","tool_input":{"command":"git status"}}\n' \
+    | BTK_NO_REWRITE=1 "$btk_bin" hook claude >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+rc=0
+printf '{"tool_name":"Bash","tool_input":{"command":"git diff"}}\n' \
+    | BTK_NO_REWRITE=1 "$btk_bin" hook codex >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/out" && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+rc=0
+printf '{"toolCall":{"name":"run_command","args":{"command":"git status"}}}\n' \
+    | BTK_NO_REWRITE=1 "$btk_bin" hook antigravity >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf '{}\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+
+# Filtering itself remains active when BTK_NO_REWRITE=1.
+rc=0
+BTK_NO_REWRITE=1 BTK_NO_STATS=1 "$btk_bin" git -C "$stats_repo" status >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -q '^branch: main$' "$tmp/out" || fail_line "$LINENO"
+
+# 11. Privacy regression: unknown short/value flags (-I, -S) and unknown long flags never leak into stats.jsonl.
+priv_data="$tmp/stats_priv"
+mkdir -p "$priv_data"
+XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" ls -I --privatecanary "$stats_repo" >/dev/null 2>&1 || true
+XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" log -S --privatecanary >/dev/null 2>&1 || true
+XDG_DATA_HOME="$priv_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" git -C "$stats_repo" status --privatecanary >/dev/null 2>&1 || true
+[[ -f "$priv_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+! grep -qF 'privatecanary' "$priv_data/btk/stats.jsonl" || fail_line "$LINENO"
+
+# 12. SIGXFSZ regression (`ulimit -f 0`): recording failure must NEVER kill btk or change exit code.
+# Capture via pipe (command substitution) so stdout/stderr are pipes (not subject to RLIMIT_FSIZE),
+# while BTK's regular stats.jsonl write hits RLIMIT_FSIZE=0 and must survive SIGXFSZ cleanly.
+xfsz_data="$tmp/stats_xfsz"
+mkdir -p "$xfsz_data"
+rc=0
+xfsz_out="$( (ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" sh -c 'echo hello; exit 17') 2>&1 )" || rc=$?
+[[ "$rc" -eq 17 ]] || fail_line "$LINENO"
+[[ "$xfsz_out" == "hello" ]] || fail_line "$LINENO"
+
+rc=0
+xfsz_ls="$( (ulimit -f 0; XDG_DATA_HOME="$xfsz_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" ls -la "$stats_repo") 2>&1 )" || rc=$?
+[[ "$rc" -eq 0 ]] || fail_line "$LINENO"
+printf '%s\n' "$xfsz_ls" | grep -qF 'a.txt' || fail_line "$LINENO"
+
+# 13. Bounded growth regression: 5 MiB active file + symlinked stats.jsonl.1 stops recording instead of growing past 5 MiB.
+bound_data="$tmp/stats_bound"
+mkdir -p "$bound_data/btk"
+bound_victim="$tmp/stats_bound_victim.txt"
+printf 'VICTIM\n' >"$bound_victim"
+dd if=/dev/zero bs=1048576 count=5 of="$bound_data/btk/stats.jsonl" 2>/dev/null
+ln -s "$bound_victim" "$bound_data/btk/stats.jsonl.1"
+before_bound_sz="$(byte_size "$bound_data/btk/stats.jsonl")"
+[[ "$before_bound_sz" -eq 5242880 ]] || fail_line "$LINENO"
+for _i in 1 2 3; do
+    XDG_DATA_HOME="$bound_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'bounded\n' >"$tmp/out" 2>"$tmp/err"
+    printf 'bounded\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+    [[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+done
+after_bound_sz="$(byte_size "$bound_data/btk/stats.jsonl")"
+[[ "$after_bound_sz" -eq "$before_bound_sz" ]] || fail_line "$LINENO"
+printf 'VICTIM\n' | cmp - "$bound_victim" || fail_line "$LINENO"
+
+# 14. Relative XDG_DATA_HOME regression: `XDG_DATA_HOME=. btk stats --reset` must NOT delete ./btk/stats.jsonl.
+rel_proj="$tmp/rel_proj"
+rel_home="$tmp/rel_home"
+mkdir -p "$rel_proj/btk" "$rel_home"
+printf 'PROJECT_DATA\n' >"$rel_proj/btk/stats.jsonl"
+(cd "$rel_proj" && HOME="$rel_home" XDG_DATA_HOME=. "$btk_bin" stats --reset) >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
+(cd "$rel_proj" && env -u HOME XDG_DATA_HOME=. "$btk_bin" stats --reset) >"$tmp/out" 2>"$tmp/err"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
+(cd "$rel_proj" && HOME="$rel_home" XDG_DATA_HOME=. "$btk_bin" printf 'rel-ok\n') >"$tmp/out" 2>"$tmp/err"
+printf 'PROJECT_DATA\n' | cmp - "$rel_proj/btk/stats.jsonl" || fail_line "$LINENO"
+[[ -f "$rel_home/.local/share/btk/stats.jsonl" ]] || fail_line "$LINENO"
+
+# 15. FIFO / non-regular stats.jsonl & stats.lock regression: must NEVER hang or alter exit code.
+run_with_timeout_2s() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 2 "$@"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import subprocess, sys
+try:
+    p = subprocess.run(sys.argv[1:], timeout=2.0)
+    sys.exit(p.returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+' "$@"
+    else
+        "$@"
+    fi
+}
+
+fifo_data="$tmp/stats_fifo"
+mkdir -p "$fifo_data/btk"
+mkfifo "$fifo_data/btk/stats.jsonl"
+rc=0
+(XDG_DATA_HOME="$fifo_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo hello; exit 17') >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 17 ]] || fail_line "$LINENO"
+printf 'hello\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+fifo_lock_data="$tmp/stats_fifo_lock"
+mkdir -p "$fifo_lock_data/btk"
+mkfifo "$fifo_lock_data/btk/stats.lock"
+rc=0
+(XDG_DATA_HOME="$fifo_lock_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo lockfifo; exit 19') >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 19 ]] || fail_line "$LINENO"
+printf 'lockfifo\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" && ! -e "$fifo_lock_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+
+dir_as_file_data="$tmp/stats_dir_as_file"
+mkdir -p "$dir_as_file_data/btk/stats.jsonl"
+rc=0
+(XDG_DATA_HOME="$dir_as_file_data" XDG_CONFIG_HOME="$stats_cfg" run_with_timeout_2s "$btk_bin" sh -c 'echo dirfile; exit 23') >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 23 ]] || fail_line "$LINENO"
+printf 'dirfile\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+# 16. Concurrent 20-writer rotation bound regression: with 200 bytes remaining before 5 MiB and a
+# symlinked stats.jsonl.1, synchronized concurrent writers must NEVER push stats.jsonl past 5 MiB.
+conc_bound_data="$tmp/stats_conc_bound"
+mkdir -p "$conc_bound_data/btk"
+conc_victim="$tmp/stats_conc_victim.txt"
+printf 'CONC_VICTIM\n' >"$conc_victim"
+dd if=/dev/zero bs=1024 count=5119 of="$conc_bound_data/btk/stats.jsonl" 2>/dev/null
+dd if=/dev/zero bs=1 count=824 >>"$conc_bound_data/btk/stats.jsonl" 2>/dev/null
+# Exact size: 5119*1024 + 824 = 5,242,680 bytes (200 bytes remaining before 5,242,880).
+[[ "$(byte_size "$conc_bound_data/btk/stats.jsonl")" -eq 5242680 ]] || fail_line "$LINENO"
+ln -s "$conc_victim" "$conc_bound_data/btk/stats.jsonl.1"
+cb_pids=()
+for idx in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    XDG_DATA_HOME="$conc_bound_data" XDG_CONFIG_HOME="$stats_cfg" "$btk_bin" printf 'cb\n' >/dev/null 2>"$tmp/cb_err_$idx" &
+    cb_pids+=($!)
+done
+for pid in "${cb_pids[@]}"; do
+    wait "$pid" || fail_line "$LINENO"
+done
+final_conc_sz="$(byte_size "$conc_bound_data/btk/stats.jsonl")"
+[[ "$final_conc_sz" -le 5242880 ]] || fail_line "$LINENO"
+printf 'CONC_VICTIM\n' | cmp - "$conc_victim" || fail_line "$LINENO"
+
+echo 'PASS btk stats (recording, 0700/0600, opt-out, config, symlinks, concurrency, --since, --json, expansion, --reset, privacy allowlists, SIGXFSZ, bounded rotation, relative XDG, FIFO non-blocking, concurrent 5MiB bound) and BTK_NO_REWRITE=1'
 
 tests/differential/run_conformance.sh
 

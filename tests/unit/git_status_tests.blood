@@ -33,6 +33,47 @@ test "git status filters clean repository with and without upstream" {
         },
         .Passthrough { .. } => assert false,
     }
+
+    // Hint-free footers when `advice.statusHints = false` (e.g. macOS CI / user global gitconfig).
+    let no_hints_untracked = "On branch main\nUntracked files:\n\tsecret_filename_xyz.txt\n\nnothing added to commit but untracked files present\n"
+    match btk.filters.git.filter_status(status_input(no_hints_untracked, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "branch: main\nuntracked:\n  secret_filename_xyz.txt\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    let no_hints_unstaged = "On branch main\nChanges not staged for commit:\n\tmodified:   app.blood\n\nno changes added to commit\n"
+    match btk.filters.git.filter_status(status_input(no_hints_unstaged, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "branch: main\nunstaged:\n  M app.blood\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
+
+    // Ambiguous hint-free "nothing to commit" on a repo with commits (e.g. `-uno` + `advice.statusHints=false`)
+    // MUST fail closed to passthrough and NEVER claim "(no commits yet)".
+    let committed_hidden_untracked = "On branch main\nYour branch is up to date with 'origin/main'.\n\nnothing to commit\n"
+    assert btk.filters.git.filter_status(status_input(committed_hidden_untracked, ["-uno"], .Code { code: 0u8 }))
+        == .Passthrough { reason: .UnsupportedFormat }
+
+    // Real unborn repo with `advice.statusHints=false`: recognized as unborn (never UnsupportedFormat);
+    // plain 50-byte form falls back via OutputExpanded (Invariant 12), while longer form compresses with
+    // "clean (no commits yet)".
+    let unborn_no_hints_short = "On branch main\n\nNo commits yet\n\nnothing to commit\n"
+    assert btk.filters.git.filter_status(status_input(unborn_no_hints_short, [], .Code { code: 0u8 }))
+        == .Passthrough { reason: .OutputExpanded }
+
+    let unborn_no_hints_upstream = "On branch main\nYour branch is up to date with 'origin/main'.\n\nNo commits yet\n\nnothing to commit\n"
+    match btk.filters.git.filter_status(status_input(unborn_no_hints_upstream, [], .Code { code: 0u8 })) {
+        .Filtered { stdout, .. } => {
+            let s = std.text.from_utf8_slice(stdout.view_of())?
+            assert s == "branch: main\nup to date with 'origin/main'.\nNo commits yet\nclean (no commits yet)\n"
+        },
+        .Passthrough { .. } => assert false,
+    }
 }
 
 test "git status preserves exact leading whitespace in filenames and rename destinations" {

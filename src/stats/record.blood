@@ -1,0 +1,305 @@
+namespace btk.stats
+
+/// Maximum encoded JSONL record size (well below POSIX PIPE_BUF = 512 minimum / 4096 on Linux & macOS).
+pub const MAX_RECORD_LINE_BYTES: u64 = 512u64
+
+/// Schema version written into each JSONL stats record.
+pub const RECORD_SCHEMA_VERSION: u64 = 1u64
+
+/// Execution outcome of a recorded BTK target command invocation.
+@derive(std.Eq, std.Show, Copy)
+pub enum Outcome {
+    Filtered,
+    Passthrough,
+    Fallback,
+}
+
+/// One local sanitized invocation record persisted as a single JSONL line.
+@derive(std.Eq, std.Show)
+pub struct StatsRecord {
+    pub ts_ns: i64,
+    pub ts_rfc3339: str,
+    pub filter: str,
+    pub shape: str,
+    pub outcome: Outcome,
+    pub reason: Option<str>,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub raw_tokens: u64,
+    pub emitted_tokens: u64,
+    pub exit_code: u8,
+    pub duration_ms: u64,
+}
+
+/// Byte-based approximate token estimator: `ceil(bytes / 4)`.
+/// Clearly an approximation (not a model-specific tokenizer).
+pub fn approx_tokens(bytes: u64) -> u64 {
+    if bytes == 0u64 {
+        0u64
+    } else {
+        ((bytes - 1u64) / 4u64) + 1u64
+    }
+}
+
+/// Canonical lowercase string for an `Outcome`.
+pub fn outcome_name(outcome: Outcome) -> str {
+    match outcome {
+        .Filtered => "filtered",
+        .Passthrough => "passthrough",
+        .Fallback => "fallback",
+    }
+}
+
+/// Parses a lowercase outcome string back into an `Outcome`.
+pub fn parse_outcome(s: str) -> Option<Outcome> {
+    if s == "filtered" {
+        .Some(.Filtered)
+    } else if s == "passthrough" {
+        .Some(.Passthrough)
+    } else if s == "fallback" {
+        .Some(.Fallback)
+    } else {
+        .None
+    }
+}
+
+/// Formats a UTC wall timestamp truncated to whole seconds (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_seconds(ts: std.time.Timestamp) -> (i64, str) {
+    let rem = ts.ns % 1_000_000_000i64
+    let whole_ns = if rem < 0i64 {
+        ts.ns - rem - 1_000_000_000i64
+    } else {
+        ts.ns - rem
+    }
+    let formatted = std.time.format_rfc3339(std.time.Timestamp { ns: whole_ns })
+    (whole_ns, formatted)
+}
+
+/// Constructs a `StatsRecord` with automatic `ceil(bytes / 4)` token approximations.
+pub fn make_record(
+    wall: std.time.Timestamp,
+    filter: str,
+    shape: str,
+    outcome: Outcome,
+    reason: Option<str>,
+    raw_bytes: u64,
+    emitted_bytes: u64,
+    exit_code: u8,
+    duration_ms: u64,
+) -> StatsRecord {
+    let (ts_ns, ts_rfc3339) = format_utc_seconds(wall)
+    StatsRecord {
+        ts_ns,
+        ts_rfc3339,
+        filter: filter.clone(),
+        shape: shape.clone(),
+        outcome,
+        reason: match reason {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        },
+        raw_bytes,
+        emitted_bytes,
+        raw_tokens: approx_tokens(raw_bytes),
+        emitted_tokens: approx_tokens(emitted_bytes),
+        exit_code,
+        duration_ms,
+    }
+}
+
+priv fn build_record_json_line(rec: StatsRecord, shape_override: Option<str>) -> str {
+    let fields: Vec<btk.json.JsonField> = Vec.with_capacity(12u64)
+    fields.push(btk.json.JsonField {
+        key: "v",
+        value: btk.json.num_val("$RECORD_SCHEMA_VERSION"),
+    })
+    fields.push(btk.json.JsonField {
+        key: "ts",
+        value: btk.json.str_val(rec.ts_rfc3339),
+    })
+    fields.push(btk.json.JsonField {
+        key: "filter",
+        value: btk.json.str_val(rec.filter),
+    })
+    let shape_val = match shape_override {
+        .Some(s) => s,
+        .None => rec.shape.clone(),
+    }
+    fields.push(btk.json.JsonField {
+        key: "shape",
+        value: btk.json.str_val(shape_val),
+    })
+    fields.push(btk.json.JsonField {
+        key: "outcome",
+        value: btk.json.str_val(outcome_name(rec.outcome)),
+    })
+    match rec.reason {
+        .Some(r) => {
+            if r.len() > 0u64 {
+                fields.push(btk.json.JsonField {
+                    key: "reason",
+                    value: btk.json.str_val(r),
+                })
+            }
+        },
+        .None => {},
+    }
+    fields.push(btk.json.JsonField {
+        key: "raw_bytes",
+        value: btk.json.num_val("${rec.raw_bytes}"),
+    })
+    fields.push(btk.json.JsonField {
+        key: "emitted_bytes",
+        value: btk.json.num_val("${rec.emitted_bytes}"),
+    })
+    fields.push(btk.json.JsonField {
+        key: "raw_tokens",
+        value: btk.json.num_val("${rec.raw_tokens}"),
+    })
+    fields.push(btk.json.JsonField {
+        key: "emitted_tokens",
+        value: btk.json.num_val("${rec.emitted_tokens}"),
+    })
+    fields.push(btk.json.JsonField {
+        key: "exit",
+        value: btk.json.num_val("${rec.exit_code}"),
+    })
+    fields.push(btk.json.JsonField {
+        key: "duration_ms",
+        value: btk.json.num_val("${rec.duration_ms}"),
+    })
+    let encoded = btk.json.to_compact(btk.json.object_val(move fields))
+    "$encoded\n"
+}
+
+/// Formats `rec` as a single compact JSONL line ending with `\n`, guaranteed to be `< 512` bytes
+/// (falls back to storing only `rec.filter` in `shape` if the serialized line would exceed the limit).
+pub fn format_record_jsonl(rec: StatsRecord) -> str {
+    let line = build_record_json_line(rec, .None)
+    if line.len() <= MAX_RECORD_LINE_BYTES {
+        return line
+    }
+    build_record_json_line(rec, .Some(rec.filter.clone()))
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if !btk.filters.is_ascii_digits(s) {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = 1844674407370955161u64
+    for i in 0u64..s.len() {
+        let d = (s.byte(i) - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > 5u64) {
+            return .None
+        }
+        acc = (acc * 10u64) + d
+    }
+    .Some(acc)
+}
+
+priv fn obj_get_u64(fields: [btk.json.JsonField], key: str) -> Option<u64> {
+    match btk.json.obj_get(fields, key) {
+        .Some(.Number { raw }) => parse_u64_strict(raw),
+        _ => .None,
+    }
+}
+
+/// Parses one JSONL line into a `StatsRecord`, returning `.None` for corrupt, truncated, or invalid lines.
+pub fn parse_record_jsonl(line: str) -> Option<StatsRecord> {
+    if line.len() == 0u64 || line.len() > 4096u64 {
+        return .None
+    }
+    let root = match btk.json.parse(line) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let fields = match root {
+        .Object { fields: f } => f,
+        _ => return .None,
+    }
+    let fv = fields.view_of()
+
+    let ts_str = match btk.json.obj_get_str(fv, "ts") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let ts_parsed = std.time.parse_rfc3339(ts_str) catch {
+        std.Malformed { .. } => return .None,
+    }
+
+    let filter = match btk.json.obj_get_str(fv, "filter") {
+        .Some(s) => {
+            if s.len() == 0u64 || s.len() > 64u64 {
+                return .None
+            }
+            s
+        },
+        .None => return .None,
+    }
+
+    let shape = match btk.json.obj_get_str(fv, "shape") {
+        .Some(s) => s,
+        .None => filter.clone(),
+    }
+
+    let outcome_str = match btk.json.obj_get_str(fv, "outcome") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let outcome = match parse_outcome(outcome_str) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+
+    let reason: Option<str> = match btk.json.obj_get(fv, "reason") {
+        .Some(.Str { value }) => if value.len() > 0u64 { .Some(value) } else { .None },
+        .Some(.Null) | .None => .None,
+        _ => return .None,
+    }
+
+    let raw_bytes = match obj_get_u64(fv, "raw_bytes") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let emitted_bytes = match obj_get_u64(fv, "emitted_bytes") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let raw_tokens = match obj_get_u64(fv, "raw_tokens") {
+        .Some(v) => v,
+        .None => approx_tokens(raw_bytes),
+    }
+    let emitted_tokens = match obj_get_u64(fv, "emitted_tokens") {
+        .Some(v) => v,
+        .None => approx_tokens(emitted_bytes),
+    }
+    let exit_u64 = match obj_get_u64(fv, "exit") {
+        .Some(v) => {
+            if v > 255u64 {
+                return .None
+            }
+            v
+        },
+        .None => return .None,
+    }
+    let duration_ms = match obj_get_u64(fv, "duration_ms") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+
+    .Some(StatsRecord {
+        ts_ns: ts_parsed.ns,
+        ts_rfc3339: ts_str,
+        filter,
+        shape,
+        outcome,
+        reason,
+        raw_bytes,
+        emitted_bytes,
+        raw_tokens,
+        emitted_tokens,
+        exit_code: exit_u64.to_u8(),
+        duration_ms,
+    })
+}

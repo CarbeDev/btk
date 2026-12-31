@@ -20,7 +20,7 @@ other commands on safe zero-buffering passthrough.
 7. Leave machine-readable data unchanged unless explicitly supported and tested.
 8. Never truncate silently.
 9. Use safe passthrough for interactive or unsupported commands.
-10. Store no raw command or output history by default.
+10. Store no raw output or full argument history; local sanitized stats metadata (filter id, sanitized command shape, byte/token counts, outcome, exit code, duration) is allowed under XDG data dir with opt-out and bounded rotation.
 11. Require no RTK runtime.
 12. Never claim negative token savings. Report expansion separately.
 

@@ -1,0 +1,687 @@
+namespace btk.stats
+
+/// Parsed CLI options for `btk stats`.
+@derive(std.Eq, std.Show)
+pub struct StatsOptions {
+    pub since: Option<str>,
+    pub json: bool,
+    pub reset: bool,
+}
+
+/// Parsed `--since` window specification.
+@derive(std.Eq, std.Show, Copy)
+pub enum SinceSpec {
+    RelativeSeconds { secs: i64 },
+    AbsoluteNs { ns: i64 },
+}
+
+/// Aggregated statistics for one filter/command family.
+@derive(std.Eq, std.Show)
+pub struct FilterSummary {
+    pub filter: str,
+    pub invocations: u64,
+    pub filtered: u64,
+    pub fallback: u64,
+    pub passthrough: u64,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub bytes_saved: u64,
+    pub saved_pct_tenths: u64,
+    pub bytes_expanded: u64,
+    pub expanded_pct_tenths: u64,
+    pub raw_tokens: u64,
+    pub emitted_tokens: u64,
+    pub tokens_saved: u64,
+    pub tokens_expanded: u64,
+    pub total_duration_ms: u64,
+}
+
+/// Overall aggregated BTK statistics across all matching records.
+@derive(std.Eq, std.Show)
+pub struct StatsSummary {
+    pub invocations: u64,
+    pub filtered: u64,
+    pub fallback: u64,
+    pub passthrough: u64,
+    pub fallback_passthrough_pct_tenths: u64,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub bytes_saved: u64,
+    pub saved_pct_tenths: u64,
+    pub bytes_expanded: u64,
+    pub expanded_pct_tenths: u64,
+    pub raw_tokens: u64,
+    pub emitted_tokens: u64,
+    pub tokens_saved: u64,
+    pub tokens_expanded: u64,
+    pub total_duration_ms: u64,
+    pub corrupt_lines_skipped: u64,
+    pub by_filter: Vec<FilterSummary>,
+}
+
+/// Maximum relative duration accepted by `--since` (100 years in seconds) to avoid i64 overflow.
+priv const MAX_SINCE_SECONDS: u64 = 100u64 * 365u64 * 86400u64
+
+priv fn parse_positive_u64(s: str) -> Option<u64> {
+    if !btk.filters.is_ascii_digits(s) {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = 1844674407370955161u64
+    for i in 0u64..s.len() {
+        let d = (s.byte(i) - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > 5u64) {
+            return .None
+        }
+        acc = (acc * 10u64) + d
+    }
+    if acc == 0u64 {
+        return .None
+    }
+    .Some(acc)
+}
+
+/// Parses `--since <duration|date>`.
+/// Supports relative durations (`<N>m`, `<N>h`, `<N>d`, `<N>w`, e.g. `24h`, `7d`, `30d`),
+/// UTC calendar dates (`YYYY-MM-DD`, interpreted as `00:00:00Z`), and RFC 3339 timestamps.
+pub fn parse_since(raw: str) -> Option<SinceSpec> {
+    let n = raw.len()
+    if n < 2u64 {
+        return .None
+    }
+    // 1. Relative duration: `<positive-digits><m|h|d|w>`
+    let unit = raw.byte(n - 1u64)
+    if unit == 'm' || unit == 'h' || unit == 'd' || unit == 'w' {
+        let num_str = raw[0u64..(n - 1u64)].clone()
+        if parse_positive_u64(num_str) is .Some(val) {
+            let mult: u64 = if unit == 'm' {
+                60u64
+            } else if unit == 'h' {
+                3600u64
+            } else if unit == 'd' {
+                86400u64
+            } else {
+                604800u64
+            }
+            if val > MAX_SINCE_SECONDS / mult {
+                return .None
+            }
+            return .Some(.RelativeSeconds { secs: (val * mult).to_i64() })
+        }
+    }
+    // 2. Calendar date: `YYYY-MM-DD` (strictly 10 ASCII bytes) -> UTC midnight
+    if n == 10u64 && raw.byte(4u64) == '-' && raw.byte(7u64) == '-' {
+        let dt_res: std.Result<std.time.Date, std.Malformed> = try {
+            .Ok(std.time.parse_date(raw)?)
+        } catch {
+            std.Malformed { at } => .Err(std.Malformed { at }),
+        }
+        if dt_res is .Ok(d) {
+            let days = std.time.days_from_civil(d)
+            let secs = days * 86400i64
+            // Guard i64 nanosecond range (~1678..2262)
+            if secs < -9000000000i64 || secs > 9000000000i64 {
+                return .None
+            }
+            return .Some(.AbsoluteNs { ns: secs * 1_000_000_000i64 })
+        }
+    }
+    // 3. Full RFC 3339 timestamp
+    if n >= 20u64 {
+        let ts_res: std.Result<std.time.Timestamp, std.Malformed> = try {
+            .Ok(std.time.parse_rfc3339(raw)?)
+        } catch {
+            std.Malformed { at } => .Err(std.Malformed { at }),
+        }
+        if ts_res is .Ok(ts) {
+            return .Some(.AbsoluteNs { ns: ts.ns })
+        }
+    }
+    .None
+}
+
+/// Converts a `SinceSpec` into an inclusive UTC nanosecond cutoff relative to `now`.
+pub fn resolve_since_cutoff(spec: SinceSpec, now: std.time.Timestamp) -> i64 {
+    match spec {
+        .RelativeSeconds { secs } => now.ns - (secs * 1_000_000_000i64),
+        .AbsoluteNs { ns } => ns,
+    }
+}
+
+priv fn pct_tenths(num: u64, denom: u64) -> u64 {
+    if denom == 0u64 || num == 0u64 {
+        return 0u64
+    }
+    // Avoid u64 overflow for huge totals by scaling down if needed.
+    if num <= 18_000_000_000_000_000u64 {
+        ((num * 1000u64) + (denom / 2u64)) / denom
+    } else {
+        let scaled_denom = denom / 1000u64
+        if scaled_denom == 0u64 { 0u64 } else { num / scaled_denom }
+    }
+}
+
+priv fn format_pct_tenths(tenths: u64) -> str {
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn format_commas(n: u64) -> str {
+    let raw = "$n"
+    let len = raw.len()
+    if len <= 3u64 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(len + (len / 3u64))
+    let first_group = len % 3u64
+    let pos: u64 = 0u64
+    if first_group > 0u64 {
+        for i in 0u64..first_group {
+            out.push_byte(raw.byte(i))
+        }
+        pos = first_group
+    }
+    while pos < len {
+        if pos > 0u64 {
+            out.push_byte(',')
+        }
+        for k in 0u64..3u64 {
+            out.push_byte(raw.byte(pos + k))
+        }
+        pos += 3u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn str_less_than(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb {
+            return ca < cb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn finalize_filter_row(
+    filter: str,
+    invocations: u64,
+    filtered: u64,
+    fallback: u64,
+    passthrough: u64,
+    raw_bytes: u64,
+    emitted_bytes: u64,
+    raw_tokens: u64,
+    emitted_tokens: u64,
+    total_duration_ms: u64,
+) -> FilterSummary {
+    let bytes_saved = if raw_bytes > emitted_bytes { raw_bytes - emitted_bytes } else { 0u64 }
+    let bytes_expanded = if emitted_bytes > raw_bytes { emitted_bytes - raw_bytes } else { 0u64 }
+    let tokens_saved = if raw_tokens > emitted_tokens { raw_tokens - emitted_tokens } else { 0u64 }
+    let tokens_expanded = if emitted_tokens > raw_tokens { emitted_tokens - raw_tokens } else { 0u64 }
+    FilterSummary {
+        filter: filter.clone(),
+        invocations,
+        filtered,
+        fallback,
+        passthrough,
+        raw_bytes,
+        emitted_bytes,
+        bytes_saved,
+        saved_pct_tenths: pct_tenths(bytes_saved, raw_bytes),
+        bytes_expanded,
+        expanded_pct_tenths: pct_tenths(bytes_expanded, raw_bytes),
+        raw_tokens,
+        emitted_tokens,
+        tokens_saved,
+        tokens_expanded,
+        total_duration_ms,
+    }
+}
+
+priv fn sort_filter_rows(mut rows: Vec<FilterSummary>) {
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let prev = rows[j - 1u64]
+            let cur = rows[j]
+            let swap_needed = if cur.invocations != prev.invocations {
+                cur.invocations > prev.invocations
+            } else {
+                str_less_than(cur.filter, prev.filter)
+            }
+            if !swap_needed {
+                break
+            }
+            let a = FilterSummary {
+                filter: prev.filter.clone(),
+                invocations: prev.invocations,
+                filtered: prev.filtered,
+                fallback: prev.fallback,
+                passthrough: prev.passthrough,
+                raw_bytes: prev.raw_bytes,
+                emitted_bytes: prev.emitted_bytes,
+                bytes_saved: prev.bytes_saved,
+                saved_pct_tenths: prev.saved_pct_tenths,
+                bytes_expanded: prev.bytes_expanded,
+                expanded_pct_tenths: prev.expanded_pct_tenths,
+                raw_tokens: prev.raw_tokens,
+                emitted_tokens: prev.emitted_tokens,
+                tokens_saved: prev.tokens_saved,
+                tokens_expanded: prev.tokens_expanded,
+                total_duration_ms: prev.total_duration_ms,
+            }
+            let b = FilterSummary {
+                filter: cur.filter.clone(),
+                invocations: cur.invocations,
+                filtered: cur.filtered,
+                fallback: cur.fallback,
+                passthrough: cur.passthrough,
+                raw_bytes: cur.raw_bytes,
+                emitted_bytes: cur.emitted_bytes,
+                bytes_saved: cur.bytes_saved,
+                saved_pct_tenths: cur.saved_pct_tenths,
+                bytes_expanded: cur.bytes_expanded,
+                expanded_pct_tenths: cur.expanded_pct_tenths,
+                raw_tokens: cur.raw_tokens,
+                emitted_tokens: cur.emitted_tokens,
+                tokens_saved: cur.tokens_saved,
+                tokens_expanded: cur.tokens_expanded,
+                total_duration_ms: cur.total_duration_ms,
+            }
+            let _r1 = std.Vec.replace(mut rows, j - 1u64, move b) catch { NotFound => break }
+            let _r2 = std.Vec.replace(mut rows, j, move a) catch { NotFound => break }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Aggregates parsed records into overall totals and per-filter breakdowns.
+/// Enforces Invariant 12: never claims negative savings; expansion (`emitted > raw`) is
+/// tracked and reported separately.
+pub fn aggregate(records: [StatsRecord], corrupt_lines_skipped: u64) -> StatsSummary {
+    let invocations: u64 = 0u64
+    let filtered: u64 = 0u64
+    let fallback: u64 = 0u64
+    let passthrough: u64 = 0u64
+    let raw_bytes: u64 = 0u64
+    let emitted_bytes: u64 = 0u64
+    let raw_tokens: u64 = 0u64
+    let emitted_tokens: u64 = 0u64
+    let total_duration_ms: u64 = 0u64
+
+    // Per-filter accumulators (number of distinct filter ids is tiny, <= ~15).
+    let names: Vec<str> = Vec.new()
+    let f_inv: Vec<u64> = Vec.new()
+    let f_filt: Vec<u64> = Vec.new()
+    let f_fall: Vec<u64> = Vec.new()
+    let f_pass: Vec<u64> = Vec.new()
+    let f_raw_b: Vec<u64> = Vec.new()
+    let f_emit_b: Vec<u64> = Vec.new()
+    let f_raw_t: Vec<u64> = Vec.new()
+    let f_emit_t: Vec<u64> = Vec.new()
+    let f_dur: Vec<u64> = Vec.new()
+
+    for i in 0u64..records.len {
+        let r = records[i]
+        invocations += 1u64
+        match r.outcome {
+            .Filtered => filtered += 1u64,
+            .Fallback => fallback += 1u64,
+            .Passthrough => passthrough += 1u64,
+        }
+        raw_bytes += r.raw_bytes
+        emitted_bytes += r.emitted_bytes
+        raw_tokens += r.raw_tokens
+        emitted_tokens += r.emitted_tokens
+        total_duration_ms += r.duration_ms
+
+        let found: Option<u64> = .None
+        for k in 0u64..names.len() {
+            if names[k] == r.filter {
+                found = .Some(k)
+                break
+            }
+        }
+        let idx = match found {
+            .Some(k) => k,
+            .None => {
+                let k = names.len()
+                names.push(r.filter.clone())
+                f_inv.push(0u64)
+                f_filt.push(0u64)
+                f_fall.push(0u64)
+                f_pass.push(0u64)
+                f_raw_b.push(0u64)
+                f_emit_b.push(0u64)
+                f_raw_t.push(0u64)
+                f_emit_t.push(0u64)
+                f_dur.push(0u64)
+                k
+            },
+        }
+        let _u0 = std.Vec.replace(mut f_inv, idx, f_inv[idx] + 1u64) catch { NotFound => 0u64 }
+        match r.outcome {
+            .Filtered => {
+                let _u = std.Vec.replace(mut f_filt, idx, f_filt[idx] + 1u64) catch { NotFound => 0u64 }
+            },
+            .Fallback => {
+                let _u = std.Vec.replace(mut f_fall, idx, f_fall[idx] + 1u64) catch { NotFound => 0u64 }
+            },
+            .Passthrough => {
+                let _u = std.Vec.replace(mut f_pass, idx, f_pass[idx] + 1u64) catch { NotFound => 0u64 }
+            },
+        }
+        let _u1 = std.Vec.replace(mut f_raw_b, idx, f_raw_b[idx] + r.raw_bytes) catch { NotFound => 0u64 }
+        let _u2 = std.Vec.replace(mut f_emit_b, idx, f_emit_b[idx] + r.emitted_bytes) catch { NotFound => 0u64 }
+        let _u3 = std.Vec.replace(mut f_raw_t, idx, f_raw_t[idx] + r.raw_tokens) catch { NotFound => 0u64 }
+        let _u4 = std.Vec.replace(mut f_emit_t, idx, f_emit_t[idx] + r.emitted_tokens) catch { NotFound => 0u64 }
+        let _u5 = std.Vec.replace(mut f_dur, idx, f_dur[idx] + r.duration_ms) catch { NotFound => 0u64 }
+    }
+
+    let by_filter: Vec<FilterSummary> = Vec.with_capacity(names.len())
+    for k in 0u64..names.len() {
+        by_filter.push(finalize_filter_row(
+            names[k].clone(),
+            f_inv[k],
+            f_filt[k],
+            f_fall[k],
+            f_pass[k],
+            f_raw_b[k],
+            f_emit_b[k],
+            f_raw_t[k],
+            f_emit_t[k],
+            f_dur[k],
+        ))
+    }
+    sort_filter_rows(mut by_filter)
+
+    let bytes_saved = if raw_bytes > emitted_bytes { raw_bytes - emitted_bytes } else { 0u64 }
+    let bytes_expanded = if emitted_bytes > raw_bytes { emitted_bytes - raw_bytes } else { 0u64 }
+    let tokens_saved = if raw_tokens > emitted_tokens { raw_tokens - emitted_tokens } else { 0u64 }
+    let tokens_expanded = if emitted_tokens > raw_tokens { emitted_tokens - raw_tokens } else { 0u64 }
+
+    StatsSummary {
+        invocations,
+        filtered,
+        fallback,
+        passthrough,
+        fallback_passthrough_pct_tenths: pct_tenths(fallback + passthrough, invocations),
+        raw_bytes,
+        emitted_bytes,
+        bytes_saved,
+        saved_pct_tenths: pct_tenths(bytes_saved, raw_bytes),
+        bytes_expanded,
+        expanded_pct_tenths: pct_tenths(bytes_expanded, raw_bytes),
+        raw_tokens,
+        emitted_tokens,
+        tokens_saved,
+        tokens_expanded,
+        total_duration_ms,
+        corrupt_lines_skipped,
+        by_filter,
+    }
+}
+
+priv fn push_left_padded(mut out: std.bytes.Bytes, text: str, width: u64) {
+    if text.len() < width {
+        for _i in 0u64..(width - text.len()) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_str(text)
+}
+
+priv fn push_right_padded(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    if text.len() < width {
+        for _i in 0u64..(width - text.len()) {
+            out.push_byte(' ')
+        }
+    }
+}
+
+/// Renders a human-readable summary table for `btk stats`.
+pub fn render_human(summary: StatsSummary, since_label: Option<str>) -> str {
+    if summary.invocations == 0u64 {
+        return match since_label {
+            .Some(lbl) => "No BTK stats recorded since $lbl.\n",
+            .None => "No BTK stats recorded yet.\n",
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    match since_label {
+        .Some(lbl) => out.push_str("BTK Stats (since $lbl)\n"),
+        .None => out.push_str("BTK Stats (all time)\n"),
+    }
+
+    let fp_count = summary.fallback + summary.passthrough
+    let fp_pct = format_pct_tenths(summary.fallback_passthrough_pct_tenths)
+    out.push_str("  Invocations:          ${format_commas(summary.invocations)} (filtered: ${format_commas(summary.filtered)}, fallback: ${format_commas(summary.fallback)}, passthrough: ${format_commas(summary.passthrough)})\n")
+    out.push_str("  Fallback/passthrough: $fp_pct% (${format_commas(fp_count)}/${format_commas(summary.invocations)})\n")
+
+    let saved_pct = format_pct_tenths(summary.saved_pct_tenths)
+    if summary.bytes_expanded > 0u64 {
+        let exp_pct = format_pct_tenths(summary.expanded_pct_tenths)
+        out.push_str("  Bytes:                ${format_commas(summary.raw_bytes)} raw -> ${format_commas(summary.emitted_bytes)} emitted (saved 0, 0.0%; expanded ${format_commas(summary.bytes_expanded)}, +$exp_pct%)\n")
+    } else {
+        out.push_str("  Bytes:                ${format_commas(summary.raw_bytes)} raw -> ${format_commas(summary.emitted_bytes)} emitted (saved ${format_commas(summary.bytes_saved)}, $saved_pct%)\n")
+    }
+
+    if summary.tokens_expanded > 0u64 {
+        out.push_str("  Est. tokens (~B/4):   ${format_commas(summary.raw_tokens)} raw -> ${format_commas(summary.emitted_tokens)} emitted (saved 0; expanded ${format_commas(summary.tokens_expanded)})\n")
+    } else {
+        out.push_str("  Est. tokens (~B/4):   ${format_commas(summary.raw_tokens)} raw -> ${format_commas(summary.emitted_tokens)} emitted (saved ${format_commas(summary.tokens_saved)})\n")
+    }
+
+    if summary.corrupt_lines_skipped > 0u64 {
+        out.push_str("  Corrupt lines skipped: ${format_commas(summary.corrupt_lines_skipped)}\n")
+    }
+    out.push_str("  Note: token estimates use ceil(bytes / 4) (approximation, not a tokenizer).\n")
+    out.push_str("        Direct passthrough/bypass streams are inherited unbuffered (0 captured bytes).\n\n")
+
+    out.push_str("By filter:\n")
+    out.push_str("  ")
+    push_right_padded(mut out, "FILTER", 13u64)
+    push_left_padded(mut out, "RUNS", 6u64)
+    push_left_padded(mut out, "FILT", 6u64)
+    push_left_padded(mut out, "FALL", 6u64)
+    push_left_padded(mut out, "PASS", 6u64)
+    push_left_padded(mut out, "RAW B", 11u64)
+    push_left_padded(mut out, "EMIT B", 11u64)
+    push_left_padded(mut out, "SAVED B", 11u64)
+    push_left_padded(mut out, "SAVED%", 8u64)
+    push_left_padded(mut out, "~TOK SAVED", 12u64)
+    out.push_byte(10u8)
+
+    let has_expanded_rows = false
+    for i in 0u64..summary.by_filter.len() {
+        let r = summary.by_filter[i]
+        if r.bytes_expanded > 0u64 || r.tokens_expanded > 0u64 {
+            has_expanded_rows = true
+        }
+        out.push_str("  ")
+        push_right_padded(mut out, r.filter, 13u64)
+        push_left_padded(mut out, format_commas(r.invocations), 6u64)
+        push_left_padded(mut out, format_commas(r.filtered), 6u64)
+        push_left_padded(mut out, format_commas(r.fallback), 6u64)
+        push_left_padded(mut out, format_commas(r.passthrough), 6u64)
+        push_left_padded(mut out, format_commas(r.raw_bytes), 11u64)
+        push_left_padded(mut out, format_commas(r.emitted_bytes), 11u64)
+        push_left_padded(mut out, format_commas(r.bytes_saved), 11u64)
+        push_left_padded(mut out, "${format_pct_tenths(r.saved_pct_tenths)}%", 8u64)
+        push_left_padded(mut out, format_commas(r.tokens_saved), 12u64)
+        out.push_byte(10u8)
+    }
+
+    if has_expanded_rows {
+        out.push_str("\nExpansion (emitted > raw; reported separately from savings):\n")
+        for i in 0u64..summary.by_filter.len() {
+            let r = summary.by_filter[i]
+            if r.bytes_expanded > 0u64 || r.tokens_expanded > 0u64 {
+                let exp_pct = format_pct_tenths(r.expanded_pct_tenths)
+                out.push_str("  ${r.filter}: +${format_commas(r.bytes_expanded)} B (+$exp_pct%), +${format_commas(r.tokens_expanded)} ~tokens\n")
+            }
+        }
+    }
+
+    out.into_str_lossy()
+}
+
+priv fn filter_row_to_json(r: FilterSummary) -> btk.json.JsonValue {
+    let f: Vec<btk.json.JsonField> = Vec.with_capacity(16u64)
+    f.push(btk.json.JsonField { key: "filter", value: btk.json.str_val(r.filter) })
+    f.push(btk.json.JsonField { key: "invocations", value: btk.json.num_val("${r.invocations}") })
+    f.push(btk.json.JsonField { key: "filtered", value: btk.json.num_val("${r.filtered}") })
+    f.push(btk.json.JsonField { key: "fallback", value: btk.json.num_val("${r.fallback}") })
+    f.push(btk.json.JsonField { key: "passthrough", value: btk.json.num_val("${r.passthrough}") })
+    f.push(btk.json.JsonField { key: "raw_bytes", value: btk.json.num_val("${r.raw_bytes}") })
+    f.push(btk.json.JsonField { key: "emitted_bytes", value: btk.json.num_val("${r.emitted_bytes}") })
+    f.push(btk.json.JsonField { key: "bytes_saved", value: btk.json.num_val("${r.bytes_saved}") })
+    f.push(btk.json.JsonField { key: "saved_pct", value: btk.json.num_val(format_pct_tenths(r.saved_pct_tenths)) })
+    f.push(btk.json.JsonField { key: "bytes_expanded", value: btk.json.num_val("${r.bytes_expanded}") })
+    f.push(btk.json.JsonField { key: "expanded_pct", value: btk.json.num_val(format_pct_tenths(r.expanded_pct_tenths)) })
+    f.push(btk.json.JsonField { key: "raw_tokens", value: btk.json.num_val("${r.raw_tokens}") })
+    f.push(btk.json.JsonField { key: "emitted_tokens", value: btk.json.num_val("${r.emitted_tokens}") })
+    f.push(btk.json.JsonField { key: "tokens_saved", value: btk.json.num_val("${r.tokens_saved}") })
+    f.push(btk.json.JsonField { key: "tokens_expanded", value: btk.json.num_val("${r.tokens_expanded}") })
+    f.push(btk.json.JsonField { key: "total_duration_ms", value: btk.json.num_val("${r.total_duration_ms}") })
+    btk.json.object_val(move f)
+}
+
+/// Renders machine-readable JSON for `btk stats --json`.
+pub fn render_json(summary: StatsSummary, since_label: Option<str>) -> str {
+    let root: Vec<btk.json.JsonField> = Vec.with_capacity(20u64)
+    root.push(btk.json.JsonField { key: "schema_version", value: btk.json.num_val("$RECORD_SCHEMA_VERSION") })
+    root.push(btk.json.JsonField {
+        key: "token_method",
+        value: btk.json.str_val("ceil(bytes/4) approximation"),
+    })
+    match since_label {
+        .Some(lbl) => root.push(btk.json.JsonField { key: "since", value: btk.json.str_val(lbl) }),
+        .None => root.push(btk.json.JsonField { key: "since", value: .Null }),
+    }
+    root.push(btk.json.JsonField { key: "empty", value: .Bool { value: summary.invocations == 0u64 } })
+    root.push(btk.json.JsonField { key: "invocations", value: btk.json.num_val("${summary.invocations}") })
+    root.push(btk.json.JsonField { key: "filtered", value: btk.json.num_val("${summary.filtered}") })
+    root.push(btk.json.JsonField { key: "fallback", value: btk.json.num_val("${summary.fallback}") })
+    root.push(btk.json.JsonField { key: "passthrough", value: btk.json.num_val("${summary.passthrough}") })
+    root.push(btk.json.JsonField {
+        key: "fallback_passthrough_pct",
+        value: btk.json.num_val(format_pct_tenths(summary.fallback_passthrough_pct_tenths)),
+    })
+    root.push(btk.json.JsonField { key: "raw_bytes", value: btk.json.num_val("${summary.raw_bytes}") })
+    root.push(btk.json.JsonField { key: "emitted_bytes", value: btk.json.num_val("${summary.emitted_bytes}") })
+    root.push(btk.json.JsonField { key: "bytes_saved", value: btk.json.num_val("${summary.bytes_saved}") })
+    root.push(btk.json.JsonField { key: "saved_pct", value: btk.json.num_val(format_pct_tenths(summary.saved_pct_tenths)) })
+    root.push(btk.json.JsonField { key: "bytes_expanded", value: btk.json.num_val("${summary.bytes_expanded}") })
+    root.push(btk.json.JsonField {
+        key: "expanded_pct",
+        value: btk.json.num_val(format_pct_tenths(summary.expanded_pct_tenths)),
+    })
+    root.push(btk.json.JsonField { key: "raw_tokens", value: btk.json.num_val("${summary.raw_tokens}") })
+    root.push(btk.json.JsonField { key: "emitted_tokens", value: btk.json.num_val("${summary.emitted_tokens}") })
+    root.push(btk.json.JsonField { key: "tokens_saved", value: btk.json.num_val("${summary.tokens_saved}") })
+    root.push(btk.json.JsonField { key: "tokens_expanded", value: btk.json.num_val("${summary.tokens_expanded}") })
+    root.push(btk.json.JsonField { key: "total_duration_ms", value: btk.json.num_val("${summary.total_duration_ms}") })
+    root.push(btk.json.JsonField {
+        key: "corrupt_lines_skipped",
+        value: btk.json.num_val("${summary.corrupt_lines_skipped}"),
+    })
+
+    let arr: Vec<btk.json.JsonValue> = Vec.with_capacity(summary.by_filter.len())
+    for i in 0u64..summary.by_filter.len() {
+        arr.push(filter_row_to_json(summary.by_filter[i]))
+    }
+    root.push(btk.json.JsonField { key: "by_filter", value: btk.json.array_val(move arr) })
+
+    "${btk.json.to_pretty(btk.json.object_val(move root))}\n"
+}
+
+/// Runs `btk stats` with the provided options against `dir`.
+pub fn run_stats_in_dir(
+    options: StatsOptions,
+    dir: str,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if options.reset {
+        return match reset_stats_in_dir(dir) {
+            .Removed { paths } => {
+                if paths.is_empty() {
+                    std.sys.Stdio.write_out("No BTK stats files to remove.\n")?
+                } else {
+                    for i in 0u64..paths.len() {
+                        std.sys.Stdio.write_out("Removed ${paths[i]}\n")?
+                    }
+                }
+                0u8
+            },
+            .Refused { message } => {
+                std.sys.Stdio.write_err_bytes(message)?
+                1u8
+            },
+            .IoFailure { message } => {
+                std.sys.Stdio.write_err_bytes(message)?
+                1u8
+            },
+        }
+    }
+
+    let since_ns: Option<i64> = match options.since {
+        .Some(raw) => {
+            match parse_since(raw) {
+                .Some(spec) => .Some(resolve_since_cutoff(spec, std.sys.Clock.wall())),
+                .None => {
+                    std.sys.Stdio.write_err_bytes("btk stats: invalid --since value '$raw' (expected e.g. 24h, 7d, 30d, or YYYY-MM-DD)\n")?
+                    return 2u8
+                },
+            }
+        },
+        .None => .None,
+    }
+
+    let read = read_records_from_dir(dir, since_ns)
+    if read.symlink_refused {
+        std.sys.Stdio.write_err_bytes("btk stats: refusing to follow symlinked stats directory or file in '$dir'\n")?
+        return 1u8
+    }
+
+    let summary = aggregate(read.records.view_of(), read.corrupt_lines)
+    let output = if options.json {
+        render_json(summary, options.since)
+    } else {
+        render_human(summary, options.since)
+    }
+    std.sys.Stdio.write_out(output)?
+    0u8
+}
+
+/// Entry point for `btk stats`.
+pub fn run_stats(
+    options: StatsOptions,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = match stats_dir_from_env() {
+        .Some(d) => d,
+        .None => {
+            if options.reset {
+                std.sys.Stdio.write_out("No BTK stats files to remove.\n")?
+                return 0u8
+            }
+            let empty = aggregate([], 0u64)
+            let output = if options.json {
+                render_json(empty, options.since)
+            } else {
+                render_human(empty, options.since)
+            }
+            std.sys.Stdio.write_out(output)?
+            return 0u8
+        },
+    }
+    run_stats_in_dir(options, dir)?
+}
