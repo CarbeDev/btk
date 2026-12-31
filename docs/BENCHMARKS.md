@@ -18,7 +18,8 @@
 > Actions CI on **Linux `x86_64`** (`ubuntu-24.04`), **Linux `aarch64`**
 > (`ubuntu-24.04-arm`), and **macOS Apple Silicon (`darwin-arm64`, `macos-15`)**
 > in [release run 52799831680](https://github.com/CarbeDev/btk/actions/runs/52799831680)
-> on tag `v0.1.0` (with subsequent CI verification across PRs through `v0.4.0`).
+> on tag `v0.1.0` (with subsequent CI verification across PRs through `0.4.0`
+> release preparation).
 
 ## Reproduction
 
@@ -85,11 +86,11 @@ other hosts). `build/btk` is a standalone Blood binary with **zero Python,
   time measured around direct `posix_spawn` + `wait4` (zero extra wrapper
   process). Overhead is separated into:
   - `btk bypass - raw`: BTK process startup + direct inherited-stream
-    passthrough overhead.
+    passthrough + default local stats append overhead.
   - `btk - raw`: total BTK capture + pure Blood filter + host `lstat`
-    verification + local stats append overhead.
+    verification + default local stats append overhead.
   - `btk - btk bypass`: incremental capture + filter + verification cost above
-    passthrough.
+    `btk bypass` (both arms include default local stats recording).
 - **Token metrics**:
   - **Estimated tokens**: `ceil(chars / 4)` where `chars` is decoded UTF-8
     character count (`0` for empty output).
@@ -198,10 +199,11 @@ never drops entries, paths, commits, hunks, match lines, test failures, or
 Key observations (all ranges computed directly from the table above):
 
 - **Wrapper vs. filter overhead**: `btk bypass` adds **+1.22 to +1.71 ms**
-  median overhead over raw command execution. Full capture + pure Blood
-  filtering + host `lstat` verification + local stats recording (`btk`) adds
-  **-0.17 to +1.50 ms** on top of `btk bypass` (**+1.40 to +2.98 ms** total
-  median overhead over raw).
+  median overhead over raw command execution (including default local stats
+  recording). Full capture + pure Blood filtering + host `lstat` verification
+  (`btk`) adds **-0.17 to +1.50 ms** on top of `btk bypass` (both arms include
+  default local stats recording; **+1.40 to +2.98 ms** total median overhead
+  over raw).
 - **Latency vs. `rtk-oss`**: Across all 13 cases, BTK runs **2.0x to 4.4x
   faster** end-to-end than `rtk-oss` (`16.33 / 8.16 = 2.00x` on `rg (flags)`
   to `22.93 / 5.17 = 4.43x` on `git show`), with **3.7x to 9.8x lower added
@@ -283,13 +285,17 @@ No synthetic benchmark cases failed or were skipped on Linux `x86_64`.
        `btk git status` (`branch: main\nunstaged:\n  M a.txt\n...`).
      - **Hooks off** (`BTK_NO_REWRITE=1`): plain `git status` executed unrewritten
        (`On branch main\nChanges not staged for commit:...`).
-- **Antigravity (`gemini-helium`) — BLOCKED**:
-  - `agy` CLI (`1.6.1`) is signed out on Foundry
-    (`Error: Please sign in to view available models. Launch the CLI without arguments to sign in.`).
-  - Additionally, Foundry's system `btk` is `0.3.0` (predating `BTK_NO_REWRITE=1`)
-    and T3 Code does not expose per-session `BTK_NO_REWRITE=1` / `PATH`
-    injection into Antigravity's hook process. No Antigravity runs were executed
-    or fabricated.
+- **Antigravity (`gemini-helium`) — Controlled A/B Comparison BLOCKED**:
+  - `gemini-helium` is accessible through T3 Code (while standalone `agy` CLI
+    `1.6.1` is signed out on Foundry), so model availability itself is not the
+    blocker.
+  - However, a controlled `hooks_on` vs. `hooks_off` (`BTK_NO_REWRITE=1`)
+    comparison cannot be run without editing system/hook configs because T3 Code
+    does not expose per-session environment injection (`BTK_NO_REWRITE=1` or
+    per-session `PATH` override) into Antigravity's hook subprocess, and
+    Foundry's system-installed `/run/current-system/sw/bin/btk` is `0.3.0`
+    (which predates `BTK_NO_REWRITE=1`). No Antigravity runs were executed or
+    fabricated.
 
 ### Codex (`gpt-6-luna`) A/B Results (`n = 5` sessions per arm; `n = 1` per task)
 
@@ -333,10 +339,12 @@ and all failure lines verbatim) and 2 `btk bypass` calls.
    output tokens. In `t4_fix_bug`, the `hooks_on` session ran an overly broad
    repo-wide search (`btk rg -n "suggestion|help" tests/help.suggestion.test.js .`,
    which BTK compressed by **27.1%** from `151,959 B` to `110,717 B`, saving
-   `41.2 KiB` vs. raw) and later chose an incomplete fix condition in
-   `lib/suggestSimilar.js` (stopping while `node --test` still exited `1`,
-   unrelated to BTK), whereas `hooks_off` ran a narrower search over `lib tests`
-   and found the working fix.
+   `41,242 B` / `40.3 KiB` vs. raw) and later stopped after applying an
+   incomplete fix condition in `lib/suggestSimilar.js` while `node --test` still
+   exited `1` (BTK preserved the failing test output and exit code verbatim),
+   whereas `hooks_off` ran a narrower search over `lib tests` and found the
+   working fix. With `n = 1` stochastic run per task, this outcome cannot
+   establish or rule out causality between the arm and the failure.
 2. **Foundry `~/.codex/AGENTS.md` confounder explains the `0/23` hook-rewrite
    fraction**: Because Foundry's live `~/.codex/AGENTS.md` tells Codex to use
    `btk`, the model **self-prefixed** `btk` on both hook-eligible simple
@@ -349,17 +357,19 @@ and all failure lines verbatim) and 2 `btk bypass` calls.
 3. **Observed compression on actual filtered commands**: On the two real-session
    commands whose filters engaged (`t2` `rg -n` and `t4` `rg -n`), BTK reduced
    stdout by **16.8%** (`3,087 -> 2,567 B`, `784 -> 678` `o200k_base` tokens,
-   `-13.5%`) and **27.1%** (`151,959 -> 110,717 B`), respectively, with zero
-   data loss or exit-code mismatches. Meanwhile, 10 model-authored `btk` calls
-   used passthrough flags (`--short`, `--stat`, `--format=...`, `btk bypass`)
-   and passed through cleanly.
-4. **Conclusion**: These `n = 5` real sessions confirm safe end-to-end hook
-   operation, `BTK_NO_REWRITE=1` propagation in Codex with `btk 0.4.0`, and real
-   per-command compression when filtered commands run, but **do not** support
-   any claim of aggregate session-level token or API cost reduction at this
-   sample size — especially when the agent already reads BTK instructions in
-   `AGENTS.md` and frequently uses compound shell commands and custom `--format`
-   / `--short` flags.
+   `-13.5%`) and **27.1%** (`151,959 -> 110,717 B`, saving `41,242 B` /
+   `40.3 KiB`), respectively, with zero data loss or exit-code mismatches.
+   Meanwhile, 10 model-authored `btk` calls used passthrough flags (`--short`,
+   `--stat`, `--format=...`, `btk bypass`) and passed through cleanly.
+4. **Conclusion**: Automatic hook rewriting and per-session `BTK_NO_REWRITE=1`
+   bypass in Codex with `btk 0.4.0` were established by the **separate
+   controlled probe** above, not by the 5-task sessions (where `0/23` `hooks_on`
+   commands were rewritten by the hook because Codex self-prefixed `btk` under
+   `~/.codex/AGENTS.md` or ran compound/non-rewritable commands). The `n = 5`
+   sessions confirm real per-command compression on the two filtered `rg -n`
+   commands and clean passthrough/fallback on the rest, but **do not** establish
+   end-to-end hook rewriting in multi-step sessions or support any claim of
+   aggregate session-level token or API cost reduction at this sample size.
 
 ## Cross-Platform Portability & macOS Behavior
 
@@ -403,5 +413,9 @@ test harnesses are Bash 3.2 and BSD-userland compatible (no `declare -A`, POSIX
   collect local numbers.
 - **Linux `aarch64`**: Build and full test suite passed in GitHub Actions CI
   (`ubuntu-24.04-arm`), but benchmarks were not measured on `aarch64`.
-- **Antigravity (`gemini-helium`) real-session A/B**: Blocked on Foundry
-  (`agy 1.6.1` signed out; system `btk` is `0.3.0`, predating `BTK_NO_REWRITE=1`).
+- **Antigravity (`gemini-helium`) real-session A/B**: Controlled `hooks_on` vs.
+  `hooks_off` comparison is blocked on Foundry without editing system/hook
+  configs (`gemini-helium` is available via T3 Code, but T3 Code does not expose
+  per-session env injection into the Antigravity hook subprocess, standalone
+  `agy 1.6.1` CLI is signed out, and system `btk` is `0.3.0`, predating
+  `BTK_NO_REWRITE=1`).
