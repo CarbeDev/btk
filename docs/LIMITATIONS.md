@@ -119,16 +119,20 @@ columns, passing-test lines, or boilerplate:
   caveats in [BENCHMARKS.md](BENCHMARKS.md).
 - **No raw history persistence or BTK-specific config file**: BTK stores no raw
   command or output history and has no BTK-specific configuration file. Opt-in
-  agent hook integration (`btk init`) edits only the explicit agent config file
-  requested (with timestamped backups and strict JSON validation) and never
-  runs automatically during installation.
+  agent hook integration (`btk init`) is idempotent, edits only the explicit
+  agent config file requested (with timestamped `0600` backups and strict JSON
+  validation), and never runs automatically during installation. For Codex CLI,
+  Codex skips untrusted non-managed hooks until reviewed via `/hooks`, and
+  project hooks (`.codex/hooks.json`) load only in trusted projects.
 - **Conservative shell rewriting (`btk rewrite` / `btk hook`)**: `btk rewrite`
-  intentionally fails closed on pipes, redirections, process/command
-  substitution, active `$` parameter expansions, unquoted globs (`*`, `?`,
-  `[`), compound chains, subshells, leading environment assignments, multiline
-  commands, and shell `test`, leaving them verbatim so shell semantics are
-  never altered. `btk hook` caps `stdin` reads at 8 MiB and fails closed with
-  exit `0` on invalid or oversized payloads.
+  only rewrites single simple commands and intentionally fails closed on pipes,
+  redirections, process/command substitution, active `$VAR` parameter
+  expansions, unquoted globs (`*`, `?`, `[`), compound chains, subshells,
+  heredocs, leading environment assignments, multiline commands, and shell
+  `test`, leaving them verbatim so shell semantics are never altered. `btk hook`
+  caps `stdin` reads at 8 MiB and fails closed with exit `0` on invalid or
+  oversized payloads; the Claude hook omits `permissionDecision` and the
+  Antigravity hook omits `decision` so agent approval policies remain intact.
 - **Narrow command scope**: Only `git status`, `git diff`, `git log`,
   `git show`, `git grep`, `ls`, `find`, `grep`, `rg`, and explicit
   `btk test <cmd...>` have filters; all other commands pass through directly.

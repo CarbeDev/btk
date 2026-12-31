@@ -78,10 +78,18 @@ Run `btk bypass <cmd> [args...]` (or call `<cmd>` directly) for:
 To enable automatic, fail-closed `PreToolUse` command rewriting in supported
 agents (opt-in; never modified automatically during installation):
 
-- Preview or install hooks with `btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]`.
-- Test how a command will be handled with `btk rewrite "<command>"` (pipes,
-  redirections, chains, process/command substitution, env prefixes, and
-  unsupported flags remain unchanged).
+- Preview, install, or remove hooks with
+  `btk init [--agent claude|codex|antigravity] [-g|--global] [--dry-run] [--uninstall]`
+  (project scope by default, `-g` for user-global; idempotent; writes
+  timestamped `0600` backups before modifying existing JSON configs). For Codex
+  CLI, Codex skips untrusted non-managed hooks until reviewed via `/hooks`, and
+  project hooks (`.codex/hooks.json`) load only in trusted projects.
+- Test how a command will be handled with `btk rewrite "<command>"` (only
+  single simple commands matching an active filter are rewritten; pipes,
+  redirections, process/command substitution, `$VAR` expansions, unquoted
+  globs, chains, heredocs, env-assignment prefixes, and unsupported flags
+  remain unchanged).
 - Built-in hook handler `btk hook <claude|codex|antigravity>` reads bounded
-  JSON on `stdin` and always fails closed with exit `0` on unchanged or invalid
-  payloads.
+  JSON (up to 8 MiB) on `stdin` and always fails closed with exit `0` on
+  unchanged or invalid payloads (Claude omits `permissionDecision`; Antigravity
+  omits `decision`).

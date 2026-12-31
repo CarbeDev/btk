@@ -2078,7 +2078,7 @@ def run_self_tests() -> int:
         "metadata": {
             "host": {"os": "Linux", "os_pretty": "Test", "kernel": "0", "arch": "x86_64", "cpu": "Test", "cores": 1, "ram_gib": 1.0},
             "blood_version": "0.0.28",
-            "btk_version": "0.2.0",
+            "btk_version": "0.3.0",
             "rtk_available": False,
             "rtk_version": "BLOCKED",
             "rtk_pinned_commit": RTK_PINNED_COMMIT,
