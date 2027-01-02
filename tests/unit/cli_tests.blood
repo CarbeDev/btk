@@ -16,14 +16,22 @@ priv fn make_argv(words: [str]) -> Vec<std.bytes.Bytes> {
 
 test "cli handles empty args, help, version, and does not swallow target flags" {
     assert btk.cli.parse(make_argv([])) is .UsageError { .. }
-    assert btk.cli.parse(make_argv(["--help"])) is .ShowHelp
-    assert btk.cli.parse(make_argv(["-h"])) is .ShowHelp
+    match btk.cli.parse(make_argv(["--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.HELP_TEXT,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.HELP_TEXT,
+        _ => assert false,
+    }
     assert btk.cli.parse(make_argv(["--version"])) is .ShowVersion
     assert btk.cli.parse(make_argv(["-V"])) is .ShowVersion
 
     assert btk.cli.parse(make_argv(["git", "--help"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["git", "-h"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["git", "--version"])) is .Passthrough { .. }
     assert btk.cli.parse(make_argv(["ls", "--help"])) is .Passthrough { .. }
+    assert btk.cli.parse(make_argv(["ls", "-h"])) is .Filtered { filter: .SystemLs, .. }
 }
 
 test "cli parses stats subcommand flags and rejects unknown or conflicting flags" {
@@ -60,8 +68,27 @@ test "cli parses stats subcommand flags and rejects unknown or conflicting flags
         _ => assert false,
     }
 
+    match btk.cli.parse(make_argv(["stats", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.STATS_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["stats", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.STATS_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["stats", "--json", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.STATS_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["stats", "--reset", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.STATS_HELP,
+        _ => assert false,
+    }
+
     assert btk.cli.parse(make_argv(["stats", "--unknown"])) is .UsageError { .. }
-    assert btk.cli.parse(make_argv(["stats", "--help"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--help", "--unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--unknown", "--help"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["stats", "--since", "--help"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["stats", "extra"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["stats", "--since"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["stats", "--since", "bogus"])) is .UsageError { .. }
@@ -73,6 +100,15 @@ test "cli parses stats subcommand flags and rejects unknown or conflicting flags
 test "cli bypass routes directly to passthrough and preserves raw bytes" {
     assert btk.cli.parse(make_argv(["bypass"])) is .UsageError { .. }
 
+    match btk.cli.parse(make_argv(["bypass", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.BYPASS_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["bypass", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.BYPASS_HELP,
+        _ => assert false,
+    }
+
     match btk.cli.parse(make_argv(["bypass", "git", "status"])) {
         .Passthrough { argv, is_bypass } => {
             assert is_bypass
@@ -83,11 +119,22 @@ test "cli bypass routes directly to passthrough and preserves raw bytes" {
         _ => assert false,
     }
 
-    match btk.cli.parse(make_argv(["bypass", "--help"])) {
+    match btk.cli.parse(make_argv(["bypass", "git", "--help"])) {
         .Passthrough { argv, is_bypass } => {
             assert is_bypass
-            assert argv.len() == 1u64
-            assert argv[0u64].to_str()? == "--help"
+            assert argv.len() == 2u64
+            assert argv[0u64].to_str()? == "git"
+            assert argv[1u64].to_str()? == "--help"
+        },
+        _ => assert false,
+    }
+
+    match btk.cli.parse(make_argv(["bypass", "ls", "-h"])) {
+        .Passthrough { argv, is_bypass } => {
+            assert is_bypass
+            assert argv.len() == 2u64
+            assert argv[0u64].to_str()? == "ls"
+            assert argv[1u64].to_str()? == "-h"
         },
         _ => assert false,
     }
@@ -159,6 +206,37 @@ test "cli dispatches supported git subcommands and safe global flags" {
 
 test "cli test subcommand requires command, dispatches to TestRunner, and preserves raw argv bytes" {
     assert btk.cli.parse(make_argv(["test"])) is .UsageError { .. }
+
+    match btk.cli.parse(make_argv(["test", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.TEST_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["test", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.TEST_HELP,
+        _ => assert false,
+    }
+
+    match btk.cli.parse(make_argv(["test", "ls", "-h"])) {
+        .Filtered { filter, subcommand, argv, .. } => {
+            assert filter == .TestRunner
+            assert subcommand == "test"
+            assert argv.len() == 2u64
+            assert argv[0u64].to_str()? == "ls"
+            assert argv[1u64].to_str()? == "-h"
+        },
+        _ => assert false,
+    }
+
+    match btk.cli.parse(make_argv(["test", "git", "--help"])) {
+        .Filtered { filter, subcommand, argv, .. } => {
+            assert filter == .TestRunner
+            assert subcommand == "test"
+            assert argv.len() == 2u64
+            assert argv[0u64].to_str()? == "git"
+            assert argv[1u64].to_str()? == "--help"
+        },
+        _ => assert false,
+    }
 
     match btk.cli.parse(make_argv(["test", "cargo", "test", "--lib"])) {
         .Filtered { filter, subcommand, argv, .. } => {
@@ -429,24 +507,68 @@ test "cli dispatches rewrite, hook, and init subcommands and rejects invalid usa
     // rewrite
     assert btk.cli.parse(make_argv(["rewrite"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["rewrite", "git status", "extra"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["rewrite", "--help", "extra"])) is .UsageError { .. }
+    match btk.cli.parse(make_argv(["rewrite", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.REWRITE_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["rewrite", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.REWRITE_HELP,
+        _ => assert false,
+    }
     match btk.cli.parse(make_argv(["rewrite", "git status"])) {
         .Rewrite { raw_command } => assert raw_command.to_str()? == "git status",
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["rewrite", "git --help"])) {
+        .Rewrite { raw_command } => assert raw_command.to_str()? == "git --help",
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["rewrite", "--unknown"])) {
+        .Rewrite { raw_command } => assert raw_command.to_str()? == "--unknown",
         _ => assert false,
     }
 
     // hook
     assert btk.cli.parse(make_argv(["hook"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["hook", "unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["hook", "--unknown"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["hook", "claude", "extra"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["hook", "--help", "extra"])) is .UsageError { .. }
+    match btk.cli.parse(make_argv(["hook", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.HOOK_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["hook", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.HOOK_HELP,
+        _ => assert false,
+    }
     assert btk.cli.parse(make_argv(["hook", "claude"])) is .Hook { agent: .Claude }
     assert btk.cli.parse(make_argv(["hook", "codex"])) is .Hook { agent: .Codex }
     assert btk.cli.parse(make_argv(["hook", "antigravity"])) is .Hook { agent: .Antigravity }
 
     // init
-    assert btk.cli.parse(make_argv(["init", "--help"])) is .UsageError { .. }
-    assert btk.cli.parse(make_argv(["init", "-h"])) is .UsageError { .. }
+    match btk.cli.parse(make_argv(["init", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.INIT_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["init", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.INIT_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["init", "--global", "--help"])) {
+        .ShowHelp { text } => assert text == btk.cli.INIT_HELP,
+        _ => assert false,
+    }
+    match btk.cli.parse(make_argv(["init", "--agent", "claude", "-h"])) {
+        .ShowHelp { text } => assert text == btk.cli.INIT_HELP,
+        _ => assert false,
+    }
     assert btk.cli.parse(make_argv(["init", "--unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--help", "--unknown"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--unknown", "--help"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["init", "--agent"])) is .UsageError { .. }
+    assert btk.cli.parse(make_argv(["init", "--agent", "--help"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["init", "--agent", "nope"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["init", "--agent=nope"])) is .UsageError { .. }
     assert btk.cli.parse(make_argv(["init", "--agent", "claude", "--agent", "codex"])) is .UsageError { .. }

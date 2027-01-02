@@ -5,6 +5,21 @@ All notable changes to BTK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Support `--help` and `-h` on all BTK-own subcommands (`stats`, `init`,
+  `hook`, `rewrite`, `bypass`, and `test`), printing subcommand usage and brief
+  options to `stdout` and exiting `0` without writing stats, modifying configs,
+  or executing a child command.
+- For `btk bypass` and `btk test`, treat `--help`/`-h` as BTK help only when it
+  is the immediate argument to the subcommand (`btk bypass --help`,
+  `btk test -h`), passing `--help`/`-h` for wrapped commands (such as
+  `btk bypass git --help`, `btk test ls -h`, and `btk ls -h`) through unchanged.
+- For `btk rewrite`, display subcommand help only on an exact `--help`/`-h`
+  argument while keeping all other single-string inputs verbatim.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
@@ -124,6 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   benchmark harness, release packaging with SHA-256 checksums, and Homebrew
   formula template.
 
+[Unreleased]: https://github.com/CarbeDev/btk/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/CarbeDev/btk/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CarbeDev/btk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CarbeDev/btk/compare/v0.1.0...v0.2.0

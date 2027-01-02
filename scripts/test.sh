@@ -94,13 +94,16 @@ grep -q "BTK" "$tmp/out"
 [[ ! -s $tmp/err ]]
 expect_status 0 -h
 grep -q "BTK" "$tmp/out"
+[[ ! -s $tmp/err ]]
 expect_status 0 --version
 grep -q "^btk " "$tmp/out"
 [[ ! -s $tmp/err ]]
 expect_status 0 -V
 grep -q "^btk " "$tmp/out"
+[[ ! -s $tmp/err ]]
 expect_status 0 bypass printf '%s\n' '--help'
 printf -- '--help\n' | cmp - "$tmp/out"
+[[ ! -s $tmp/err ]]
 echo 'PASS --help/-h, --version/-V, and bypass passthrough'
 
 # Black-box checks for git global flags, non-UTF-8 diff fallback, and M2 command passthrough.
@@ -666,20 +669,91 @@ expect_status 2 rewrite
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 rewrite "git status" extra
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 rewrite --help extra
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 hook
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 hook unknown
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 hook --unknown
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 hook claude extra
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
-expect_status 2 init --help
-[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
-expect_status 2 init -h
+expect_status 2 hook --help extra
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 init --unknown-flag
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 init --help --unknown-flag
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+expect_status 2 init --agent --help
+[[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
 expect_status 2 init --agent bogus
 [[ -s $tmp/err && ! -s $tmp/out ]] || fail_line "$LINENO"
+
+# Subcommand --help / -h checks: stdout usage, empty stderr, exit 0, no stats/config/child side effects.
+help_data="$tmp/help_data"
+help_cfg="$tmp/help_cfg"
+help_home="$tmp/help_home"
+help_proj="$tmp/help_proj"
+mkdir -p "$help_data" "$help_cfg" "$help_home" "$help_proj"
+
+for hflag in --help -h; do
+    rc=0
+    (cd "$help_proj" && HOME="$help_home" XDG_DATA_HOME="$help_data" XDG_CONFIG_HOME="$help_cfg" "$btk_bin" "$hflag") </dev/null >"$tmp/out" 2>"$tmp/err" || rc=$?
+    [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+    grep -qF "BTK" "$tmp/out" || fail_line "$LINENO"
+
+    for sub in init hook rewrite bypass test stats; do
+        rc=0
+        (cd "$help_proj" && HOME="$help_home" XDG_DATA_HOME="$help_data" XDG_CONFIG_HOME="$help_cfg" "$btk_bin" "$sub" "$hflag") </dev/null >"$tmp/out" 2>"$tmp/err" || rc=$?
+        [[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+        grep -qF "usage: btk $sub" "$tmp/out" || fail_line "$LINENO"
+    done
+done
+
+# Showing help must not write stats or create/modify config files.
+[[ ! -e "$help_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+[[ ! -e "$help_proj/.claude" && ! -e "$help_proj/.codex" && ! -e "$help_proj/.agents" ]] || fail_line "$LINENO"
+[[ ! -e "$help_home/.claude" && ! -e "$help_home/.codex" && ! -e "$help_home/.gemini" ]] || fail_line "$LINENO"
+
+# `btk stats --reset --help` must print help and NOT delete existing stats.
+mkdir -p "$help_data/btk"
+printf '{"v":1,"ts":"2026-12-31T00:00:00Z","filter":"git-status","shape":"git status","outcome":"filtered","raw_bytes":100,"emitted_bytes":50,"raw_tokens":25,"emitted_tokens":13,"exit":0,"duration_ms":1}\n' \
+    >"$help_data/btk/stats.jsonl"
+rc=0
+XDG_DATA_HOME="$help_data" XDG_CONFIG_HOME="$help_cfg" "$btk_bin" stats --reset --help >"$tmp/out" 2>"$tmp/err" || rc=$?
+[[ "$rc" -eq 0 && ! -s "$tmp/err" ]] || fail_line "$LINENO"
+grep -qF "usage: btk stats" "$tmp/out" || fail_line "$LINENO"
+[[ -f "$help_data/btk/stats.jsonl" ]] || fail_line "$LINENO"
+
+# Wrapped commands must receive --help / -h unchanged (never swallowed as BTK help).
+git --help </dev/null >"$tmp/raw_git_help.out" 2>"$tmp/raw_git_help.err"
+expect_status 0 git --help
+cmp -s "$tmp/raw_git_help.out" "$tmp/out" || fail_line "$LINENO"
+cmp -s "$tmp/raw_git_help.err" "$tmp/err" || fail_line "$LINENO"
+expect_status 0 bypass git --help
+cmp -s "$tmp/raw_git_help.out" "$tmp/out" || fail_line "$LINENO"
+cmp -s "$tmp/raw_git_help.err" "$tmp/err" || fail_line "$LINENO"
+
+ls -h "$tmp/repo" >"$tmp/raw_ls_h.out" 2>"$tmp/raw_ls_h.err"
+expect_status 0 ls -h "$tmp/repo"
+cmp -s "$tmp/raw_ls_h.out" "$tmp/out" || fail_line "$LINENO"
+cmp -s "$tmp/raw_ls_h.err" "$tmp/err" || fail_line "$LINENO"
+expect_status 0 test ls -h "$tmp/repo"
+cmp -s "$tmp/raw_ls_h.out" "$tmp/out" || fail_line "$LINENO"
+cmp -s "$tmp/raw_ls_h.err" "$tmp/err" || fail_line "$LINENO"
+expect_status 0 test printf '%s\n' '-h'
+printf -- '-h\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+
+# `btk rewrite` keeps verbatim inputs containing --help / -h intact.
+expect_status 0 rewrite 'git --help'
+printf 'git --help\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+expect_status 0 rewrite 'ls -h'
+printf 'btk ls -h\n' | cmp - "$tmp/out" || fail_line "$LINENO"
+[[ ! -s "$tmp/err" ]] || fail_line "$LINENO"
+echo 'PASS subcommand --help/-h (stdout, exit 0, no side effects) and wrapped command passthrough'
 
 # 1. btk rewrite positive cases and fail-closed eval regressions.
 expect_status 0 rewrite 'git status'
@@ -863,7 +937,9 @@ mkdir -p "$stats_data" "$stats_cfg"
 # 1. Usage errors (exit 2) for unknown flags, invalid --since, and conflicting --reset.
 expect_status 2 stats --unknown-flag
 [[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
-expect_status 2 stats --help
+expect_status 2 stats --help --unknown-flag
+[[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
+expect_status 2 stats --since --help
 [[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
 expect_status 2 stats extra-arg
 [[ -s "$tmp/err" && ! -s "$tmp/out" ]] || fail_line "$LINENO"
