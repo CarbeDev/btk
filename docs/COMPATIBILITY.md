@@ -34,12 +34,17 @@ suite (`tests/differential/run_conformance.sh`) is listed as supported below.
 
 ## Global CLI Rules
 
-- `--help` / `-h` and `--version` / `-V` are handled only as the **first**
-  argument to `btk`. Target flags such as `btk git --help` or `btk ls --help`
-  pass through unchanged.
+- Top-level `--help` / `-h` and `--version` / `-V` are handled as the **first**
+  argument to `btk`, and `--help` / `-h` prints subcommand usage to `stdout`
+  with exit `0` on BTK's own subcommands (`init`, `hook`, `rewrite`, `stats`,
+  and as the immediate argument to `bypass` and `test`). Target flags such as
+  `btk git --help`, `btk ls --help`, `btk ls -h`, `btk bypass git --help`, and
+  `btk test ls -h` pass through unchanged to the underlying command. For
+  `btk rewrite`, only an exact `--help` / `-h` argument displays help; other
+  single-string inputs remain verbatim.
 - `btk` with no arguments, bare `btk bypass` / `btk test` / `btk rewrite` /
-  `btk hook`, unknown hook agents, or invalid `btk init` flags (including
-  `btk init --help` / `-h`) write usage to `stderr` and exit `2`.
+  `btk hook`, unknown hook agents, or invalid `btk init` / `btk stats` flags
+  write usage to `stderr` and exit `2`.
 - **Git global flags before the subcommand**:
   - Supported for filtering: `-C <dir>`, `--no-pager`.
   - Passthrough: `-c <k=v>`, `-p` / `--paginate`, `--git-dir`, `--work-tree`,

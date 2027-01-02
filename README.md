@@ -119,9 +119,14 @@ build/btk --version
 build/btk printf '%s\n' 'two words; echo INJECTED'
 ```
 
-`--help`/`-h` and `--version`/`-V` are recognized only as the first argument to
-`btk` and never swallow target command flags (for example, `btk git --help`
-and `btk ls --help` pass through directly). `btk bypass <cmd> [args...]` runs
+Top-level `--help`/`-h` and `--version`/`-V` are recognized as the first
+argument to `btk`, and `--help`/`-h` is also supported on BTK's own subcommands
+(`init`, `hook`, `rewrite`, `stats`, and as the immediate argument to `bypass`
+and `test`). BTK never swallows target command flags (for example,
+`btk git --help`, `btk ls --help`, `btk ls -h`, `btk bypass git --help`, and
+`btk test ls -h` pass through to the underlying command). For `btk rewrite`,
+only an exact `--help`/`-h` argument displays subcommand help; all other
+single-string inputs are treated verbatim. `btk bypass <cmd> [args...]` runs
 `<cmd>` directly via inherited streams without filtering. `btk test <cmd> [args...]`
 runs `<cmd>` directly once and filters only strictly recognized passing-test
 lines from plain `stdout` while preserving failures, `stderr`, and the exact
